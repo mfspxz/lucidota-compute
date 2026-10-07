@@ -26,7 +26,7 @@ green; otherwise the merge is refused loudly and nothing changes.
 | G1 naming | branch is `war-<task>`, exists, and is registered |
 | G2 tests | **full** test suite passes at the branch tip (disposable worktree, nothing touches your checkout) |
 | G3 ownership | diff vs `main` touches only owned files (+ append-only ledger) |
-| G4 ledger | `falsification.jsonl` hash chain verifies at the branch tip |
+| G4 ledger | `falsification.jsonl` hash chain verifies at the branch tip **and** at the trial-merge result (a textually clean merge can still break the chain) |
 | G5 conflicts | `git merge-tree` vs `main` shows zero conflicts |
 | G6 freshness | branch contains the current `main` tip |
 

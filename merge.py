@@ -16,6 +16,8 @@ Gates:
     G3 ownership   branch diff touches only files owned by this task
                    (+ falsification.jsonl, which is append-only for everyone)
     G4 ledger      falsification.jsonl hash chain verifies at the branch tip
+                   AND at the trial-merge result (a clean textual merge can
+                   still break the chain)
     G5 conflicts   git merge-tree vs main shows zero conflicts
     G6 freshness   branch contains the current main tip (rebase if not)
 
@@ -183,38 +185,59 @@ def gate_ledger(branch: str) -> bool:
 
 
 def gate_conflicts(branch: str) -> bool:
-    """Exact conflict detection: 3-way merge into a temp index, then look
-    for unmerged (stage 1/2/3) entries. Grepping merge-tree output for
-    '<<<<<<<' is unreliable — file *contents* can contain that string."""
-    base = run("git", "merge-base", "main", branch,
-               check=True).stdout.strip()
-    idx = tempfile.mktemp(prefix="merge-idx-")
-    env = {**os.environ, "GIT_INDEX_FILE": idx}
+    """G5: trial-merge the branch into main in a disposable worktree using
+    the REAL merge machinery. Refuse on any conflict.
+
+    G4b: after a textually clean merge, re-verify the falsification hash
+    chain at the MERGE RESULT. A clean textual merge can still break the
+    chain (e.g. branch tampers an early record while main appends at the
+    tip) — verifying only the branch tip would miss it.
+
+    (Do NOT use `git read-tree` 3-way into a temp index here: it can
+    silently resolve to one side's blob with no unmerged entries, dropping
+    the other side's ledger append without a trace.)
+    """
+    workdir = Path(tempfile.mkdtemp(prefix="merge-trial-"))
     try:
-        r = subprocess.run(["git", "read-tree", base, "main", branch],
-                           cwd=str(REPO), capture_output=True, text=True,
-                           env=env)
+        r = run("git", "worktree", "add", "--detach", str(workdir), "main")
         if r.returncode != 0:
             refuse("G5 conflicts",
-                   f"branch '{branch}' does not merge cleanly with main "
-                   f"(merge-base {base[:8]}): {r.stderr.strip()[:150]}",
-                   "rebase the branch onto main and resolve conflicts, then "
-                   "re-run check")
+                   f"cannot create trial worktree: {r.stderr.strip()}",
+                   "check git worktree state")
             return False
-        u = subprocess.run(["git", "ls-files", "--unmerged"],
-                           cwd=str(REPO), capture_output=True, text=True,
-                           env=env)
-        if u.stdout.strip():
-            files = sorted({l.split("\t")[-1] for l in u.stdout.splitlines()})
+        m = run("git", "merge", "--no-commit", "--no-ff", branch,
+                cwd=workdir)
+        u = run("git", "ls-files", "--unmerged", cwd=workdir)
+        if m.returncode != 0 or u.stdout.strip():
+            files = sorted({l.split("\t")[-1]
+                            for l in u.stdout.splitlines()}) or ["(unknown)"]
             refuse("G5 conflicts",
                    f"branch '{branch}' conflicts with main in: {files}",
                    "rebase the branch onto main and resolve conflicts, then "
                    "re-run check")
             return False
+        print("  G5 conflicts: none vs main")
+        # G4b: chain must survive the merge itself.
+        code = (
+            "import sys; sys.path.insert(0, '.');"
+            "import integrity;"
+            "ok, detail = integrity.verify_chain('falsification.jsonl');"
+            "print('CHAIN_OK' if ok else f'CHAIN_BAD {detail}')"
+        )
+        c = run(sys.executable, "-c", code, cwd=workdir)
+        if "CHAIN_OK" not in c.stdout:
+            refuse("G4b ledger(post-merge)",
+                   "falsification chain verifies at the branch tip but BREAKS "
+                   f"at the merge result: {(c.stdout + c.stderr).strip()[-200:]}",
+                   "rebase and re-append records so the chain is linear; "
+                   "never rewrite history")
+            return False
+        print("  G4b ledger: chain verifies at merge result")
+        return True
     finally:
-        Path(idx).unlink(missing_ok=True)
-    print("  G5 conflicts: none vs main")
-    return True
+        run("git", "merge", "--abort", cwd=workdir)
+        run("git", "worktree", "remove", "--force", str(workdir))
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def gate_freshness(branch: str) -> bool:
