@@ -33,6 +33,10 @@ from pathlib import Path
 
 CDIR = Path(__file__).resolve().parent
 BRANCH_RE = re.compile(r"^war-[a-z0-9-]+$")
+# Repo the git commands run against. Defaults to the script's own directory,
+# so the integrator can also run a branch's merge.py against the main
+# checkout:  COMPUTE_REPO=~/workspace/compute python3 /path/to/merge.py ...
+REPO = Path(os.environ.get("COMPUTE_REPO", str(CDIR))).resolve()
 
 # task -> files the task's branch is allowed to modify (relative to compute/)
 OWNERSHIP: dict[str, list[str]] = {
@@ -61,7 +65,7 @@ REFUSALS: list[str] = []
 
 def run(*args: str, cwd: Path | None = None,
         check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=str(cwd or CDIR), capture_output=True,
+    return subprocess.run(args, cwd=str(cwd or REPO), capture_output=True,
                           text=True, check=check)
 
 
@@ -184,7 +188,7 @@ def gate_conflicts(branch: str) -> bool:
     env = {**os.environ, "GIT_INDEX_FILE": idx}
     try:
         r = subprocess.run(["git", "read-tree", base, "main", branch],
-                           cwd=str(CDIR), capture_output=True, text=True,
+                           cwd=str(REPO), capture_output=True, text=True,
                            env=env)
         if r.returncode != 0:
             refuse("G5 conflicts",
@@ -194,7 +198,7 @@ def gate_conflicts(branch: str) -> bool:
                    "re-run check")
             return False
         u = subprocess.run(["git", "ls-files", "--unmerged"],
-                           cwd=str(CDIR), capture_output=True, text=True,
+                           cwd=str(REPO), capture_output=True, text=True,
                            env=env)
         if u.stdout.strip():
             files = sorted({l.split("\t")[-1] for l in u.stdout.splitlines()})
