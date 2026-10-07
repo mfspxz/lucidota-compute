@@ -55,6 +55,10 @@ OWNERSHIP: dict[str, list[str]] = {
     "war-bench": ["bench_router.py", "bench_results.json"],
     "war-merge": ["merge.py", "MERGE-PROTOCOL.md", ".gitignore"],
     "war-probe": ["probe_target.py", "probe_c.py", "probe_d.py"],
+    "war-conflict-a": ["probe_a.py"],
+    "war-conflict-b": ["probe_b.py"],
+    "war-clean-a": ["probe_c.py"],
+    "war-clean-b": ["probe_d.py"],
 }
 # Append-only for every war-* branch. Tampering is caught by G4 (chain verify),
 # which is stronger than an ownership rule here.
