@@ -21,7 +21,7 @@
    "mean_effective_quality": 0.555,
    "mean_cost_rank": 0.235,
    "decision_latency_ms_p50": 0.01,
-   "decision_latency_ms_p99": 0.027,
+   "decision_latency_ms_p99": 0.039,
    "deterministic": true
   },
   "cheapest_first": {
@@ -34,7 +34,7 @@
    "mean_effective_quality": 0.5,
    "mean_cost_rank": 0.0,
    "decision_latency_ms_p50": 0.002,
-   "decision_latency_ms_p99": 0.007,
+   "decision_latency_ms_p99": 0.004,
    "deterministic": true
   },
   "always_nvidia": {
@@ -59,8 +59,8 @@
    "trivia_tasks": 74,
    "mean_effective_quality": 0.6627,
    "mean_cost_rank": 0.51,
-   "decision_latency_ms_p50": 0.99,
-   "decision_latency_ms_p99": 22.931,
+   "decision_latency_ms_p50": 0.308,
+   "decision_latency_ms_p99": 2.999,
    "deterministic": true
   }
  },
@@ -81,5 +81,5 @@
    "cost": "GOVERNOR_BEATS"
   }
  },
- "generated_at": "2026-10-07T19:33:22Z"
+ "generated_at": "2026-10-07T19:42:31Z"
 }

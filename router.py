@@ -174,15 +174,28 @@ def _task_value(task: TaskFeatures) -> float:
     return max(0.0, min(1.0, v))
 
 
-def _production_priority(task: TaskFeatures, policy: dict) -> str:
-    extra = task.extra or {}
-    explicit = extra.get("priority")
-    if explicit in policy["priority_order"]:
-        # RT-B2: the proposer cannot self-grant P0/P1. Only governor-minted
-        # priority (priority_minted_by == "governor") may use them.
-        if explicit in ("P0", "P1") and extra.get("priority_minted_by") != "governor":
+def _minted_priority(explicit: str | None, extra: dict,
+                     policy: dict) -> str | None:
+    """RT-B2: resolve an explicitly requested priority through the minting
+    guard. Returns the honored priority, or None when no explicit priority
+    was requested. The proposer cannot self-grant P0/P1: only
+    governor-minted priority (priority_minted_by == "governor") may use
+    them; anything else is demoted to P2. Canonical home of the rule —
+    tests import this instead of duplicating it."""
+    order = policy.get("priority_order") or ()
+    if explicit in order:
+        if explicit in ("P0", "P1") \
+                and (extra or {}).get("priority_minted_by") != "governor":
             return "P2"
         return explicit
+    return None
+
+
+def _production_priority(task: TaskFeatures, policy: dict) -> str:
+    extra = task.extra or {}
+    minted = _minted_priority(extra.get("priority"), extra, policy)
+    if minted is not None:
+        return minted
     value = _task_value(task)
     for bar, pri in policy["priority_bands"]:
         if value >= bar:

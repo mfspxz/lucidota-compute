@@ -7,3 +7,10 @@ __pycache__/
 *.tmp
 *.lock
 *.swp
+# Live operational state — never commit
+dispatches.jsonl
+executions.jsonl
+routing-observations.jsonl
+falsification.jsonl
+claims.jsonl
+*.seal.json

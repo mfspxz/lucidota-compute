@@ -1,15 +1,20 @@
 """
 Recovery tests — war-001-recovery.
 
-Closes the court's RECOVERY gate for the compute stack. Every procedure
-in recovery.py is proven here by simulated crash, not by assertion of
-intent. Kill points:
+Closes the court's RECOVERY gate for the compute stack. Crash safety is
+proven here by REAL SIGKILLs (os.fork + signal.SIGKILL), not by raised
+exceptions standing in for a kill. Kill points:
 
-1. SIGKILL during queue.drain()        -> no orphan dispatched rows,
-                                          re-drain idempotent (no dupes)
+1. SIGKILL mid-drain (child process)  -> no orphan dispatched rows,
+                                        re-drain idempotent (no dupes)
+1b. SIGKILL during _append_event       -> tmp+fsync+rename keeps the log
+       (tight loop, 3 rounds)            a contiguous prefix: every line
+                                        parses, no lost middle records
+1c. fsync+rename pattern              -> asserted by instrumenting os.fsync
+                                        and os.replace, not by code review
 2. Torn write during ledger append     -> chain detects, recovery truncates
                                           to longest valid prefix, chain
-                                          continues
+                                          continues (legacy/corrupt files)
 3. SIGKILL during budget check->execute -> fcntl lock released by kernel,
                                           re-acquire succeeds
 4. Corrupt tail on a chained log       -> recovery drops the suffix loudly,
@@ -84,7 +89,13 @@ def _fake_governor():
     return patch(_g, "govern", fake_govern)
 
 
-def test_drain_crash_idempotent():
+def test_drain_sigkill_idempotent():
+    # F1 (factory-fix-002): REAL SIGKILL mid-drain, not a raised
+    # RuntimeError. Fork a child running Q.drain(); SIGKILL it at a random
+    # point; the parent then verifies the crash invariants and re-drains.
+    import os
+    import random
+    import signal
     tmp = fresh_dir()
     restores = [
         patch(Q, "QUEUE_PATH", tmp / "queue.jsonl"),
@@ -93,66 +104,158 @@ def test_drain_crash_idempotent():
         _fake_governor(),
     ]
     try:
-        t1 = Q.add("objective one", priority="P1")
-        t2 = Q.add("objective two", priority="P2")
+        tids = [Q.add(f"objective {i}", priority="P1")["task_id"]
+                for i in range(12)]
+        landed = 0
+        for round_no in range(6):
+            if round_no > 0:
+                # Replenish: add fresh queued tasks so the next child has
+                # real drain work to die in the middle of.
+                tids += [Q.add(f"refill {round_no}-{i}", priority="P1")["task_id"]
+                         for i in range(4)]
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    # Slow the child only (post-fork patch): 25ms per
+                    # dispatch creation, so the parent's SIGKILL reliably
+                    # lands mid-drain instead of after it.
+                    real_cd = D.create_dispatch
 
-        # Crash between create_dispatch() and mark(): first mark() raises.
-        calls = {"n": 0}
-        real_mark = Q.mark
+                    def slow_cd(*a, **k):
+                        time.sleep(0.025)
+                        return real_cd(*a, **k)
 
-        def crashing_mark(task_id, status="", decision_hash=""):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("simulated SIGKILL mid-drain")
-            return real_mark(task_id, status, decision_hash)
+                    D.create_dispatch = slow_cd
+                    Q.drain(None)
+                except Exception:
+                    pass
+                finally:
+                    os._exit(0)
+            time.sleep(random.uniform(0.005, 0.08))
+            # WNOHANG first: kill() succeeds on an already-exited zombie,
+            # which would falsely report "killed".
+            exited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if exited_pid == 0:
+                os.kill(pid, signal.SIGKILL)
+                landed += 1
+                _, status = os.waitpid(pid, 0)
+                check(f"drain sigkill round {round_no}: died by SIGKILL",
+                      os.WIFSIGNALED(status)
+                      and os.WTERMSIG(status) == signal.SIGKILL)
+            # Invariants hold regardless of when the kill landed.
+            rows = {r["task_id"]: r for r in Q._load()}
+            state = D._fold_state()
+            orphans = [tid for tid, r in rows.items()
+                       if r["status"] == "dispatched"
+                       and not any(s["task_id"] == tid
+                                   for s in state.values())]
+            check(f"drain sigkill round {round_no}: no orphan dispatched rows",
+                  orphans == [], f"orphans={orphans}")
+            if landed >= 2:
+                break
+        check("SIGKILL landed mid-drain at least twice", landed >= 2,
+              f"landed={landed}")
 
-        Q.mark = crashing_mark
-        crashed = False
-        try:
-            Q.drain(None)
-        except RuntimeError as e:
-            crashed = "SIGKILL" in str(e)
-        finally:
-            Q.mark = real_mark
-        check("drain crash simulated", crashed)
-
-        # Invariant DURING the crash window: no row is "dispatched"
-        # without a dispatch record. (The crashed task is still queued;
-        # its dispatch record already exists.)
-        rows = {r["task_id"]: r for r in Q._load()}
-        state = D._fold_state()
-        orphans = [tid for tid, r in rows.items()
-                   if r["status"] == "dispatched"
-                   and not any(s["task_id"] == tid for s in state.values())]
-        check("no orphan dispatched rows after crash", orphans == [],
-              f"orphans={orphans}")
-        dispatches_for_t1 = [s for s in state.values()
-                             if s["task_id"] == t1["task_id"]]
-        check("dispatch record survived the crash",
-              len(dispatches_for_t1) == 1,
-              f"records={len(dispatches_for_t1)}")
-
-        # Re-drain must NOT create a duplicate dispatch for t1.
-        done = Q.drain(None)
-        check("re-drain completes", len(done) == 2)
-        events = D._load_events()
-        for tid in (t1["task_id"], t2["task_id"]):
-            n = sum(1 for e in events
-                    if e["event"] == "dispatched" and e["task_id"] == tid)
-            check(f"exactly one dispatch for {tid[:14]}", n == 1, f"n={n}")
-
+        # Re-drain must complete without duplicates (reuses open dispatches).
+        while Q.drain(None, limit=100):
+            pass
         rows = {r["task_id"]: r for r in Q._load()}
         ok = all(rows[tid]["status"] == "dispatched"
                  and rows[tid].get("dispatch_id")
                  and D.get_dispatch(rows[tid]["dispatch_id"]) is not None
-                 for tid in (t1["task_id"], t2["task_id"]))
-        check("dispatched rows all carry resolvable dispatch_id", ok)
-
-        # Third drain is a no-op: idempotent at rest.
+                 for tid in tids)
+        check("drain completes after SIGKILLs", ok)
+        events = D._load_events()
+        for tid in tids:
+            n = sum(1 for e in events
+                    if e["event"] == "dispatched" and e["task_id"] == tid)
+            check(f"exactly one dispatch for {tid[:14]}", n == 1, f"n={n}")
         check("drain at rest is no-op", Q.drain(None) == [])
     finally:
         for r in restores:
             r()
+
+
+def test_append_event_sigkill_atomic():
+    # F1 (factory-fix-002): REAL SIGKILL during _append_event. The child
+    # hammers the event log in a tight loop; the parent SIGKILLs it at
+    # random points. Crash-atomic append (tmp + fsync + rename) guarantees:
+    # every line parses (no corrupt folds), and the written seqs are a
+    # contiguous prefix 0..k — no torn lines, no lost middle records.
+    import os
+    import random
+    import signal
+    tmp = fresh_dir()
+    restore = patch(D, "DISPATCHES_PATH", tmp / "dispatches.jsonl")
+    try:
+        for round_no in range(3):
+            log = tmp / f"events-{round_no}.jsonl"
+            D.DISPATCHES_PATH = log
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    for i in range(100000):
+                        D._append_event("dispatched", f"kill-{i}", seq=i)
+                finally:
+                    os._exit(0)
+            time.sleep(random.uniform(0.05, 0.4))
+            exited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if exited_pid == 0:
+                os.kill(pid, signal.SIGKILL)
+                killed = True
+                _, status = os.waitpid(pid, 0)
+                check(f"eventlog sigkill round {round_no}: died by SIGKILL",
+                      os.WIFSIGNALED(status)
+                      and os.WTERMSIG(status) == signal.SIGKILL)
+            else:
+                killed = False
+            raw = [ln for ln in log.read_bytes().split(b"\n") if ln.strip()]
+            recs, ok = [], True
+            for ln in raw:
+                try:
+                    recs.append(json.loads(ln))
+                except Exception:
+                    ok = False
+                    break
+            check(f"eventlog sigkill round {round_no}: no corrupt folds",
+                  ok and len(raw) > 0, f"lines={len(raw)}")
+            seqs = [r.get("seq") for r in recs]
+            check(f"eventlog sigkill round {round_no}: contiguous prefix, "
+                  f"no lost dispatches",
+                  seqs == list(range(len(seqs))), f"k={len(seqs)}")
+            st = D._fold_state()
+            check(f"eventlog sigkill round {round_no}: fold consistent",
+                  len(st) == len(seqs)
+                  and all(f"kill-{i}" in st for i in range(len(seqs))))
+    finally:
+        restore()
+
+
+def test_append_event_calls_fsync_and_rename():
+    # F1 (factory-fix-002): prove the atomic pattern is actually used —
+    # fsync on the tmp file AND the atomic rename, not just claimed.
+    import os
+    tmp = fresh_dir()
+    restore = patch(D, "DISPATCHES_PATH", tmp / "dispatches.jsonl")
+    calls = {"fsync": 0, "replace": 0}
+    real_fsync, real_replace = os.fsync, os.replace
+    os.fsync = lambda fd: (calls.__setitem__(
+        "fsync", calls["fsync"] + 1), real_fsync(fd))[1]
+    os.replace = lambda a, b: (calls.__setitem__(
+        "replace", calls["replace"] + 1), real_replace(a, b))[1]
+    try:
+        D._append_event("dispatched", "d-probe")
+        check("append_event fsyncs (file + dir)", calls["fsync"] >= 2,
+              f"fsync={calls['fsync']}")
+        check("append_event uses atomic rename", calls["replace"] == 1,
+              f"replace={calls['replace']}")
+        # And the source itself shows the pattern (belt and suspenders).
+        src = Path(D.__file__).read_text()
+        check("atomic pattern in dispatch source",
+              "atomic_append_jsonl" in src)
+    finally:
+        os.fsync, os.replace = real_fsync, real_replace
+        restore()
 
 
 # ---------------------------------------------------------------- 2+4. chain
@@ -419,7 +522,9 @@ def test_check_all_readonly():
 
 
 if __name__ == "__main__":
-    test_drain_crash_idempotent()
+    test_drain_sigkill_idempotent()
+    test_append_event_sigkill_atomic()
+    test_append_event_calls_fsync_and_rename()
     test_torn_write_recovery()
     test_corrupt_tail_recovery()
     test_midchain_corruption_drops_suffix_loudly()

@@ -1,7 +1,8 @@
 """
 Dispatch supervision tests — RT-C7 acceptance.
-Isolated: DISPATCHES_PATH and QUEUE_PATH are redirected to tmp files;
-court.record_falsification is captured, not written.
+Isolated: DISPATCHES_PATH, QUEUE_PATH, and court.FALSIFICATION_LEDGER are
+redirected to tmp files. Falsification records are WRITTEN FOR REAL
+(factory-fix-002 F3): the JSONL must land on disk and parse.
 """
 from __future__ import annotations
 
@@ -35,10 +36,21 @@ _tmp = Path(tempfile.mkdtemp(prefix="dispatch-test-"))
 D.DISPATCHES_PATH = _tmp / "dispatches.jsonl"
 Q.QUEUE_PATH = _tmp / "queue.jsonl"
 
-_falsifications = []
 import court as _court
-_real_rf = _court.record_falsification
-_court.record_falsification = lambda **kw: (_falsifications.append(kw), kw)[1]
+_real_ledger = _court.FALSIFICATION_LEDGER
+_court.FALSIFICATION_LEDGER = _tmp / "falsification.jsonl"
+
+
+def _filed_falsifications():
+    """Read the REAL falsification JSONL off disk. Every line must parse."""
+    p = _court.FALSIFICATION_LEDGER
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text().splitlines():
+        if line.strip():
+            out.append(json.loads(line))  # raises on corrupt line: loud
+    return out
 
 
 def fake_decision(source="local/lucidota-agent@test", task_id="t1"):
@@ -104,13 +116,25 @@ check("state-expired",
       D.get_dispatch(dsp3.dispatch_id)["status"] == "expired")
 check("falsification-filed",
       any(f.get("attack_id", "").endswith(dsp3.dispatch_id)
-          for f in _falsifications), f"{len(_falsifications)} filed")
+          for f in _filed_falsifications()),
+      f"{len(_filed_falsifications())} filed")
+# F3: the JSONL actually landed on disk and parses — and it is chained.
+_filed = _filed_falsifications()
+check("falsification-jsonl-lands-and-parses",
+      _court.FALSIFICATION_LEDGER.exists() and len(_filed) >= 1)
+rec3 = next(f for f in _filed
+            if f.get("attack_id", "").endswith(dsp3.dispatch_id))
+check("falsification-record-complete",
+      rec3.get("claim_id") == "dispatch-supervision"
+      and rec3.get("severity") == "HIGH"
+      and rec3.get("_record_hash") and rec3.get("_seq") is not None,
+      f"keys={sorted(rec3.keys())[:8]}")
 
 # second reconcile does not re-file for the same dispatch
-n_before = len(_falsifications)
+n_before = len(_filed_falsifications())
 D.reconcile()
-check("no-double-file", len(_falsifications) == n_before,
-      f"{n_before} -> {len(_falsifications)}")
+check("no-double-file", len(_filed_falsifications()) == n_before,
+      f"{n_before} -> {len(_filed_falsifications())}")
 
 # stale but not expired -> flagged once, MEDIUM
 dsp4 = D.create_dispatch(fake_decision(task_id="t4"), task_id="t4",
@@ -120,10 +144,11 @@ check("reconcile-stale", dsp4.dispatch_id in rep["stale_flagged"],
       f"stale={rep['stale_flagged']}")
 check("stale-severity-medium",
       any(f.get("attack_id", "").endswith(dsp4.dispatch_id)
-          and f.get("severity") == "MEDIUM" for f in _falsifications))
-n_before = len(_falsifications)
+          and f.get("severity") == "MEDIUM"
+          for f in _filed_falsifications()))
+n_before = len(_filed_falsifications())
 D.reconcile(now=time.time() + 3600 * 50, stale_hours=24)
-check("stale-not-reflagged", len(_falsifications) == n_before)
+check("stale-not-reflagged", len(_filed_falsifications()) == n_before)
 
 # supervised_execute: operator path attaches dispatch ---------------------
 dec = RoutingDecision(
@@ -198,7 +223,7 @@ try:
           out[0]["dispatch_id"] in rep["expired"], f"{rep['expired']}")
 finally:
     _G.govern = _real_govern
-    _court.record_falsification = _real_rf
+    _court.FALSIFICATION_LEDGER = _real_ledger
 
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)

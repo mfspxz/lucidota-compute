@@ -80,6 +80,34 @@ def _locked(path: Path):
     return fh
 
 
+def atomic_append_jsonl(path: str | Path, record: dict) -> dict:
+    """Crash-atomic append of one JSONL record.
+
+    Writes the full new file content to a tmp file, fsyncs it, then
+    os.replace()s it over the target and fsyncs the directory. A SIGKILL
+    at any point leaves the old file or the new file — never a torn
+    partial line. Callers must hold an inter-process lock across
+    read-modify-write (see _locked) to avoid lost updates.
+    """
+    import os
+    path = Path(path)
+    data = (_canonical(record) + "\n").encode("utf-8")
+    existing = path.read_bytes() if path.exists() else b""
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    with open(tmp, "wb") as f:
+        f.write(existing)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dfd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return record
+
+
 def _read_chunks(path: Path) -> list[bytes]:
     """Raw lines of the file; [] when missing. Writer contract: \\n-terminated."""
     if not path.exists():

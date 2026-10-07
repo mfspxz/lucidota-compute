@@ -32,6 +32,8 @@ from pathlib import Path
 CDIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CDIR))
 
+from integrity import atomic_append_jsonl, _locked as _integrity_lock
+
 DISPATCHES_PATH = CDIR / "dispatches.jsonl"
 
 STATUSES = ("dispatched", "executing", "completed", "failed", "expired")
@@ -78,9 +80,14 @@ def _append_event(event: str, dispatch_id: str, **kw) -> dict:
     rec = {"event": event, "dispatch_id": dispatch_id,
            "at": _now_iso(), "epoch": time.time()}
     rec.update(kw)
-    with open(DISPATCHES_PATH, "a") as f:
-        f.write(json.dumps(rec) + "\n")
-    return rec
+    # Crash-atomic append (factory-fix-002 F1): tmp + fsync + rename under
+    # an inter-process lock. A SIGKILL mid-append leaves the old file or
+    # the new file — never a torn line, never a lost middle record.
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        return atomic_append_jsonl(DISPATCHES_PATH, rec)
+    finally:
+        lock.close()
 
 
 def _load_events() -> list[dict]:

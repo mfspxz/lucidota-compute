@@ -7,14 +7,16 @@ Run: python3 strategies_tests.py
 """
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 CDIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CDIR))
-from contracts import Execution, RoutingDecision, TaskFeatures
+from contracts import Capability, Execution, RoutingDecision, TaskFeatures
 
 import router
 
@@ -319,6 +321,83 @@ try:
           f"attempts={len(res['attempts'])} fallbacks={res['fallbacks_used']}")
 finally:
     _b.budget_lock = saved_lock
+    unstub_all()
+
+# =====================================================================
+# 12. war_room against the REAL _nvidia_models_for sort.
+# F2 (factory-fix-002): the old tests stubbed _nvidia_models_for AND
+# _model_effective_quality, so the real sort order was never exercised.
+# Here only the HTTP layer (_dispatch_nvidia_model) is stubbed — zero
+# NVIDIA cost. The registry lookup and quality data are fixtures, but
+# _nvidia_models_for, _quality, and _model_effective_quality run for real.
+_fixtmp = Path(tempfile.mkdtemp(prefix="strat-fixture-"))
+_fixture_cap = _fixtmp / "capability.json"
+_fixture_cap.write_text(json.dumps({
+    "quality": {
+        # reasoning -> cells "arithmetic", "needle" (TASK_QUALITY_MAP).
+        "m/zz-high": {"arithmetic": {"score": 0.9}},
+        "m/aa-mid": {"arithmetic": {"score": 0.9}},   # tie -> model_id ASC
+        "m/mm-low": {"arithmetic": {"score": 0.3}},
+        "m/badscore": {"arithmetic": {"score": "not-a-number"}},  # -> -1.0
+    }}))
+
+
+def _fixture_source():
+    def cap(measured):
+        return Capability(name="input_capacity_tokens:x", measured=measured)
+    return SimpleNamespace(capabilities={
+        "input_capacity_tokens:m/zz-high": cap(1000000),
+        "input_capacity_tokens:m/aa-mid": cap(1000000),
+        "input_capacity_tokens:m/mm-low": cap(1000000),
+        "input_capacity_tokens:m/badscore": cap(1000000),
+        "input_capacity_tokens:m/tiny": cap(100),       # too small: excluded
+        "input_capacity_tokens:m/unmeasured": cap(None),  # unmeasured: excluded
+        "latency_ms": cap(50),  # not an input-capacity cap: ignored
+    })
+
+
+_REAL_SORT_TASK = TaskFeatures(task_class="reasoning", input_size=60000,
+                               extra={"purpose": "t", "value": 0.9})
+
+stub("reg", SimpleNamespace(load=lambda: {NV: _fixture_source()}))
+_saved_cap_json = router.CAPABILITY_JSON
+router.CAPABILITY_JSON = _fixture_cap
+call_order = []
+texts = {"m/aa-mid": "MID ANSWER", "m/zz-high": "HIGH ANSWER",
+         "m/mm-low": "LOW", "m/badscore": "BAD"}
+stub("_dispatch_nvidia_model",
+     lambda model, prompt, payload, task: (
+         call_order.append(model),
+         make_ex(NV, text=texts[model]))[1])
+try:
+    # The real sort, unfiltered: quality desc, model_id ASC on ties,
+    # unknown quality -> -1.0 last, unmeasured/too-small excluded.
+    ordered = router._nvidia_models_for(_REAL_SORT_TASK,
+                                        _fixture_source())
+    check("WR-7 real sort order",
+          ordered == ["m/aa-mid", "m/zz-high", "m/mm-low", "m/badscore"],
+          str(ordered))
+    r = router.execute_war_room(
+        RoutingDecision(task_features=_REAL_SORT_TASK,
+                        feasible_sources=[NV, AR], infeasible={},
+                        chosen_source=NV, strategy="war_room", reason="t"),
+        _REAL_SORT_TASK, "prompt", {})
+    check("WR-8 war_room follows real sort",
+          call_order == ["m/aa-mid", "m/zz-high"]
+          and [p["model"] for p in r["panels"]] == ["m/aa-mid", "m/zz-high"],
+          f"call_order={call_order}")
+    check("WR-9 excluded models never dispatched",
+          not any(m in call_order
+                  for m in ("m/tiny", "m/unmeasured", "m/mm-low", "m/badscore")),
+          f"call_order={call_order}")
+    # Disagreement: real effective qualities decide (both 0.9 -> tie ->
+    # model_id tiebreak picks m/zz-high).
+    check("WR-10 disagree resolved by real effective quality",
+          r["verdict"] == "DISAGREE" and r["contested"]
+          and r["output_text"] == "HIGH ANSWER",
+          f"verdict={r['verdict']} out={r['output_text']!r}")
+finally:
+    router.CAPABILITY_JSON = _saved_cap_json
     unstub_all()
 
 print()
