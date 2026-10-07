@@ -1,0 +1,85 @@
+{
+ "benchmark_id": "router-differential-001",
+ "policy_version": "gov-1.1",
+ "seed": 7,
+ "n_tasks": 200,
+ "evaluation_time": "2026-10-07T20:00:00Z",
+ "resource_snapshot": {
+  "utilization": 0.0232,
+  "remaining_estimate": 4884,
+  "used": 116
+ },
+ "nvidia_calls": 0,
+ "metrics": {
+  "random_feasible": {
+   "policy": "random_feasible",
+   "n_tasks": 200,
+   "infeasible_rate": 0.0,
+   "scarce_selection_rate": 0.235,
+   "trivia_burn_rate": 0.2432,
+   "trivia_tasks": 74,
+   "mean_effective_quality": 0.555,
+   "mean_cost_rank": 0.235,
+   "decision_latency_ms_p50": 0.01,
+   "decision_latency_ms_p99": 0.027,
+   "deterministic": true
+  },
+  "cheapest_first": {
+   "policy": "cheapest_first",
+   "n_tasks": 200,
+   "infeasible_rate": 0.0,
+   "scarce_selection_rate": 0.0,
+   "trivia_burn_rate": 0.0,
+   "trivia_tasks": 74,
+   "mean_effective_quality": 0.5,
+   "mean_cost_rank": 0.0,
+   "decision_latency_ms_p50": 0.002,
+   "decision_latency_ms_p99": 0.007,
+   "deterministic": true
+  },
+  "always_nvidia": {
+   "policy": "always_nvidia",
+   "n_tasks": 200,
+   "infeasible_rate": 0.0,
+   "scarce_selection_rate": 0.795,
+   "trivia_burn_rate": 0.7703,
+   "trivia_tasks": 74,
+   "mean_effective_quality": 0.744,
+   "mean_cost_rank": 0.795,
+   "decision_latency_ms_p50": 0.001,
+   "decision_latency_ms_p99": 0.006,
+   "deterministic": true
+  },
+  "governor": {
+   "policy": "governor",
+   "n_tasks": 200,
+   "infeasible_rate": 0.0,
+   "scarce_selection_rate": 0.51,
+   "trivia_burn_rate": 0.0,
+   "trivia_tasks": 74,
+   "mean_effective_quality": 0.6627,
+   "mean_cost_rank": 0.51,
+   "decision_latency_ms_p50": 0.99,
+   "decision_latency_ms_p99": 22.931,
+   "deterministic": true
+  }
+ },
+ "verdicts_vs_governor": {
+  "random_feasible": {
+   "trivia_burn": "GOVERNOR_BEATS",
+   "effective_quality": "GOVERNOR_BEATS",
+   "cost": "GOVERNOR_LOSES"
+  },
+  "cheapest_first": {
+   "trivia_burn": "TIE",
+   "effective_quality": "GOVERNOR_BEATS",
+   "cost": "GOVERNOR_LOSES"
+  },
+  "always_nvidia": {
+   "trivia_burn": "GOVERNOR_BEATS",
+   "effective_quality": "GOVERNOR_LOSES",
+   "cost": "GOVERNOR_BEATS"
+  }
+ },
+ "generated_at": "2026-10-07T19:33:22Z"
+}

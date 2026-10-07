@@ -1,0 +1,46 @@
+registered sources: 4
+  nvidia/nvidia-nim-hosted@hosted-2026-10-07
+    capabilities: 2 measured / 0 declared-only
+    authority: ['can_compute']
+  local/lucidota-agent@muse-spark-2026-10-07
+    capabilities: 0 measured / 5 declared-only
+    authority: ['can_compute', 'can_read', 'can_write', 'can_execute', 'can_network', 'can_modify']
+  local/local-subprocess@3.12.3
+    capabilities: 4 measured / 0 declared-only
+    authority: ['can_compute', 'can_execute']
+  ai-router/ai-router-free@worker-2026-10-07
+    capabilities: 0 measured / 13 declared-only
+    authority: ['can_compute']
+
+TASK: inference, input_size=5000 (no requirements)
+  feasible (4):
+    + nvidia/nvidia-nim-hosted
+    + local/lucidota-agent
+    + local/local-subprocess
+    + ai-router/ai-router-free
+  infeasible (0):
+
+TASK: code_execution, needs_write=False
+  feasible (4):
+    + nvidia/nvidia-nim-hosted
+    + local/lucidota-agent
+    + local/local-subprocess
+    + ai-router/ai-router-free
+  infeasible (0):
+
+TASK: inference requiring measured nvidia 550b input capacity
+  feasible (1):
+    + nvidia/nvidia-nim-hosted
+  infeasible (3):
+    - local/lucidota-agent: missing measured capability: input_capacity_tokens:nvidia/nemotron-3-ultra-550b-a55b
+    - local/local-subprocess: missing measured capability: input_capacity_tokens:nvidia/nemotron-3-ultra-550b-a55b
+    - ai-router/ai-router-free: missing measured capability: input_capacity_tokens:nvidia/nemotron-3-ultra-550b-a55b
+
+TASK: code_execution, needs_write=True (fail-closed test)
+  feasible (1):
+    + local/lucidota-agent
+  infeasible (3):
+    - nvidia/nvidia-nim-hosted: unauthorized: needs_write
+    - local/local-subprocess: unauthorized: needs_write
+    - ai-router/ai-router-free: unauthorized: needs_write
+

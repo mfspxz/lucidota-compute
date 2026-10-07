@@ -1,0 +1,316 @@
+"""
+Dispatch supervision protocol — closes RT-C7 (CRITICAL).
+
+OperatorDispatch was an unsupervised handoff: the governor chose
+local/lucidota-agent, execute() raised, and the worker proceeded with no
+callback, no artifact check, no deadline. drain() marked tasks "dispatched"
+before any work happened; nothing ever transitioned to completed/verified.
+
+Now:
+  - every operator dispatch creates a DispatchRecord (deadline, expected
+    artifact, status machine: dispatched -> executing -> completed|failed,
+    plus expired on deadline breach);
+  - the worker MUST call complete_dispatch(dispatch_id, artifact_path,
+    verification) on completion; the artifact is hashed and its existence
+    verified — no artifact, no completion;
+  - reconcile() scans for expired/stale dispatches, marks them, and files
+    falsification records (this also partially closes RT-C15:
+    dispatched != completed).
+
+router.py is untouched: supervised_execute() is an opt-in wrapper.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+CDIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(CDIR))
+
+DISPATCHES_PATH = CDIR / "dispatches.jsonl"
+
+STATUSES = ("dispatched", "executing", "completed", "failed", "expired")
+
+DEFAULT_DEADLINE_SECONDS = 4 * 3600
+DEFAULT_STALE_HOURS = 24
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@dataclass
+class DispatchRecord:
+    dispatch_id: str
+    decision_hash: str
+    task_id: str
+    source: str
+    dispatched_at: float          # epoch
+    deadline: float               # epoch
+    expected_artifact: str = ""
+    status: str = "dispatched"
+    completed_at: float | None = None
+    artifact_path: str = ""
+    artifact_hash: str = ""
+    verification: dict | None = None
+    was_expired: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------- events
+
+def _append_event(event: str, dispatch_id: str, **kw) -> dict:
+    rec = {"event": event, "dispatch_id": dispatch_id,
+           "at": _now_iso(), "epoch": time.time()}
+    rec.update(kw)
+    with open(DISPATCHES_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def _load_events() -> list[dict]:
+    if not DISPATCHES_PATH.exists():
+        return []
+    out = []
+    for line in DISPATCHES_PATH.read_text().splitlines():
+        line = line.strip()
+        if line:
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+    return out
+
+
+def _fold_state() -> dict[str, dict]:
+    """Fold the append-only event log into current per-dispatch state."""
+    state: dict[str, dict] = {}
+    for ev in _load_events():
+        did = ev["dispatch_id"]
+        e = ev["event"]
+        if e == "dispatched":
+            state[did] = {
+                "dispatch_id": did,
+                "decision_hash": ev.get("decision_hash", ""),
+                "task_id": ev.get("task_id", ""),
+                "source": ev.get("source", ""),
+                "dispatched_at": ev.get("epoch", 0),
+                "deadline": ev.get("deadline", 0),
+                "expected_artifact": ev.get("expected_artifact", ""),
+                "status": "dispatched",
+                "completed_at": None,
+                "artifact_path": "",
+                "artifact_hash": "",
+                "verification": None,
+                "was_expired": False,
+                "stale_flagged": False,
+            }
+        elif did in state:
+            s = state[did]
+            if e == "executing":
+                if s["status"] in ("dispatched",):
+                    s["status"] = "executing"
+            elif e == "completed":
+                s["status"] = "completed"
+                s["completed_at"] = ev.get("epoch")
+                s["artifact_path"] = ev.get("artifact_path", "")
+                s["artifact_hash"] = ev.get("artifact_hash", "")
+                s["verification"] = ev.get("verification")
+                s["late"] = ev.get("late", False)
+            elif e == "failed":
+                s["status"] = "failed"
+                s["failure_reason"] = ev.get("reason", "")
+            elif e == "expired":
+                s["status"] = "expired"
+                s["was_expired"] = True
+            elif e == "stale_flagged":
+                s["stale_flagged"] = True
+    return state
+
+
+def get_dispatch(dispatch_id: str) -> dict | None:
+    return _fold_state().get(dispatch_id)
+
+
+# ---------------------------------------------------------------- lifecycle
+
+def create_dispatch(decision, task_id: str = "",
+                    expected_artifact: str = "",
+                    deadline_seconds: int = DEFAULT_DEADLINE_SECONDS,
+                    source: str = "") -> DispatchRecord:
+    """Create a supervised dispatch. Called when the governor allocates work
+    that a worker must complete asynchronously (operator dispatch)."""
+    now = time.time()
+    rec = DispatchRecord(
+        dispatch_id=f"dsp-{uuid.uuid4().hex[:12]}",
+        decision_hash=getattr(decision, "decision_hash", "") or "",
+        task_id=task_id,
+        source=source or (getattr(decision, "chosen_source", "") or ""),
+        dispatched_at=now,
+        deadline=now + deadline_seconds,
+        expected_artifact=expected_artifact,
+    )
+    _append_event("dispatched", rec.dispatch_id,
+                  decision_hash=rec.decision_hash, task_id=task_id,
+                  source=rec.source, deadline=rec.deadline,
+                  expected_artifact=expected_artifact)
+    return rec
+
+
+def mark_executing(dispatch_id: str) -> None:
+    st = get_dispatch(dispatch_id)
+    if st is None:
+        raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+    if st["status"] not in ("dispatched",):
+        raise RuntimeError(
+            f"cannot mark executing from status {st['status']}")
+    _append_event("executing", dispatch_id)
+
+
+def complete_dispatch(dispatch_id: str, artifact_path: str,
+                      verification: dict | None = None) -> dict:
+    """
+    The worker calls this on completion. The artifact MUST exist — it is
+    hashed and the hash goes into the receipt. No artifact, no completion
+    (loud failure, per the constitution).
+    Returns the completion receipt.
+    """
+    st = get_dispatch(dispatch_id)
+    if st is None:
+        raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+    if st["status"] in ("completed",):
+        raise RuntimeError(f"dispatch {dispatch_id} already completed")
+    p = Path(artifact_path)
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"completion refused: artifact does not exist: {artifact_path}")
+    ahash = _sha256_file(p)
+    now = time.time()
+    late = now > st["deadline"]
+    _append_event("completed", dispatch_id, artifact_path=str(p),
+                  artifact_hash=ahash, verification=verification,
+                  late=late)
+    return {
+        "receipt_id": f"dcpt-{uuid.uuid4().hex[:12]}",
+        "dispatch_id": dispatch_id,
+        "task_id": st["task_id"],
+        "artifact_path": str(p),
+        "artifact_hash": ahash,
+        "verification": verification,
+        "late": late,
+        "completed_at": _now_iso(),
+        "status": "completed",
+    }
+
+
+def fail_dispatch(dispatch_id: str, reason: str) -> None:
+    st = get_dispatch(dispatch_id)
+    if st is None:
+        raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+    _append_event("failed", dispatch_id, reason=reason)
+
+
+def supervised_execute(decision, payload: dict,
+                       expected_artifact: str = "",
+                       deadline_seconds: int = DEFAULT_DEADLINE_SECONDS,
+                       task_id: str = ""):
+    """
+    Opt-in wrapper around router.execute(). Non-operator sources execute
+    normally. On OperatorDispatch, a DispatchRecord is created and attached
+    to the re-raised exception (od.dispatch) so the worker can later call
+    complete_dispatch(od.dispatch.dispatch_id, artifact_path, verification).
+    router.py signatures are unchanged.
+    """
+    sys.path.insert(0, str(CDIR))
+    import router
+    try:
+        return router.execute(decision, payload)
+    except router.OperatorDispatch as od:
+        rec = create_dispatch(
+            decision,
+            task_id=task_id or (getattr(decision.task_features, "extra",
+                                        None) or {}).get("task_id", ""),
+            expected_artifact=expected_artifact,
+            deadline_seconds=deadline_seconds,
+            source=getattr(decision, "chosen_source", "") or "")
+        od.dispatch = rec  # type: ignore[attr-defined]
+        raise
+
+
+# ---------------------------------------------------------------- reconcile
+
+def reconcile(now: float | None = None,
+              stale_hours: float = DEFAULT_STALE_HOURS) -> dict:
+    """
+    Scan dispatch state. Past-deadline dispatches with no completion ->
+    expired + falsification record. Dispatched/executing older than
+    stale_hours with no completion -> flagged once (falsification record,
+    MEDIUM). Returns the report.
+    """
+    now = time.time() if now is None else now
+    try:
+        import court
+    except Exception:
+        court = None  # type: ignore
+    state = _fold_state()
+    expired, stale = [], []
+    for did, s in state.items():
+        if s["status"] in ("dispatched", "executing"):
+            if now > s["deadline"]:
+                _append_event("expired", did, deadline=s["deadline"])
+                expired.append(did)
+                if court:
+                    court.record_falsification(
+                        claim_id="dispatch-supervision",
+                        attack_id=f"reconcile-expired-{did}",
+                        attacker="lucidota/dispatch-reconcile",
+                        method="deadline scan",
+                        observed_result=(
+                            f"dispatch {did} (task {s['task_id']}, source "
+                            f"{s['source']}) past deadline with no completion; "
+                            f"expected artifact: {s['expected_artifact'] or 'unspecified'}"),
+                        severity="HIGH",
+                        evidence=f"dispatches.jsonl event log; deadline "
+                                 f"{s['deadline']}, now {now}")
+            elif (now - s["dispatched_at"] > stale_hours * 3600
+                    and not s.get("stale_flagged")):
+                _append_event("stale_flagged", did,
+                              age_hours=round((now - s["dispatched_at"]) / 3600, 1))
+                stale.append(did)
+                if court:
+                    court.record_falsification(
+                        claim_id="dispatch-supervision",
+                        attack_id=f"reconcile-stale-{did}",
+                        attacker="lucidota/dispatch-reconcile",
+                        method="staleness scan",
+                        observed_result=(
+                            f"dispatch {did} (task {s['task_id']}) in status "
+                            f"{s['status']} for "
+                            f"{round((now - s['dispatched_at']) / 3600, 1)}h "
+                            f"with no completion"),
+                        severity="MEDIUM",
+                        evidence="dispatches.jsonl event log")
+    return {"expired": expired, "stale_flagged": stale,
+            "checked": len(state), "at": _now_iso()}
+
+
+if __name__ == "__main__":
+    print("dispatches logged:", len(_load_events()))
+    print("open dispatches:",
+          sum(1 for s in _fold_state().values()
+              if s["status"] in ("dispatched", "executing")))

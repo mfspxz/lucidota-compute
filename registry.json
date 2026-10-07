@@ -1,0 +1,534 @@
+{
+  "nvidia/nvidia-nim-hosted@hosted-2026-10-07": {
+    "identity": {
+      "source_id": "nvidia-nim-hosted",
+      "provider_id": "nvidia",
+      "adapter_id": "adapters.nvidia",
+      "version": "hosted-2026-10-07",
+      "endpoint": "integrate.api.nvidia.com",
+      "hardware": "hosted (unknown)",
+      "runtime": "hosted inference",
+      "model": "",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "input_capacity_tokens:nvidia/nemotron-3-super-120b-a12b": {
+        "declared": null,
+        "measured": 524288,
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.97,
+          "tested_at": "2026-10-07T18:34:53Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/nvidia-usage/probe-phase1.json+phase2",
+          "verified_by": "registry",
+          "verified_at": "2026-10-07T19:19:24Z"
+        },
+        "status": "PROVEN"
+      },
+      "input_capacity_tokens:nvidia/nemotron-3-ultra-550b-a55b": {
+        "declared": null,
+        "measured": 393216,
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.97,
+          "tested_at": "2026-10-07T18:34:53Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/nvidia-usage/probe-phase1.json+phase2",
+          "verified_by": "registry",
+          "verified_at": "2026-10-07T19:19:24Z"
+        },
+        "status": "PROVEN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "quota": "provider_budget_estimate=5000",
+      "rate_limit": "unverified",
+      "unit": "frontier_call"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "unknown",
+      "notes": "no 429/402 observed 2026-10-07; one transient 503"
+    },
+    "registered_at": "2026-10-07T18:34:53Z"
+  },
+  "local/lucidota-agent@muse-spark-2026-10-07": {
+    "identity": {
+      "source_id": "lucidota-agent",
+      "provider_id": "local",
+      "adapter_id": "adapters.self",
+      "version": "muse-spark-2026-10-07",
+      "endpoint": "",
+      "hardware": "vm",
+      "runtime": "agent-loop",
+      "model": "",
+      "configuration": {},
+      "region": "",
+      "availability_class": "trusted"
+    },
+    "capabilities": {
+      "general_reasoning": {
+        "declared": "operator judgment, synthesis",
+        "measured": null,
+        "provenance": null,
+        "status": "NOT_TESTED"
+      },
+      "tool_use": {
+        "declared": "shell, browser, files, devices",
+        "measured": null,
+        "provenance": null,
+        "status": "NOT_TESTED"
+      },
+      "code_execution": {
+        "declared": "writes+runs code, builds artifacts",
+        "measured": null,
+        "provenance": null,
+        "status": "NOT_TESTED"
+      },
+      "long_horizon_tasks": {
+        "declared": "multi-hour autonomous builds",
+        "measured": null,
+        "provenance": null,
+        "status": "NOT_TESTED"
+      },
+      "verification": {
+        "declared": "runs tests, checks receipts",
+        "measured": null,
+        "provenance": null,
+        "status": "NOT_TESTED"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "unit": "agent_time",
+      "note": "token-burn metered separately"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": true,
+      "can_write": true,
+      "can_execute": true,
+      "can_network": true,
+      "can_modify": true,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "notes": "operator-tracked; calibration from routing observations"
+    },
+    "registered_at": "2026-10-07T18:38:54Z"
+  },
+  "local/local-subprocess@3.12.3": {
+    "identity": {
+      "source_id": "local-subprocess",
+      "provider_id": "local",
+      "adapter_id": "adapters.subprocess_adapter",
+      "version": "3.12.3",
+      "endpoint": "localhost",
+      "hardware": "x86_64",
+      "runtime": "local subprocess (this VM)",
+      "model": "",
+      "configuration": {},
+      "region": "",
+      "availability_class": "local"
+    },
+    "capabilities": {
+      "max_runtime_s": {
+        "declared": 300,
+        "measured": {
+          "timeout_enforced_s": 300,
+          "sleep_2s_returncode": 0,
+          "sleep_2s_elapsed_s": 2.004
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.99,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "adapters/subprocess_adapter.py:_sleep_probe",
+          "verified_by": "registry",
+          "verified_at": "2026-10-07T19:19:24Z"
+        },
+        "status": "PROVEN"
+      },
+      "python3_available": {
+        "declared": null,
+        "measured": true,
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.99,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {
+            "version_string": "Python 3.12.3"
+          },
+          "evidence_ref": "adapters/subprocess_adapter.py:_python_probe",
+          "verified_by": "registry",
+          "verified_at": "2026-10-07T19:19:24Z"
+        },
+        "status": "PROVEN"
+      },
+      "memory_total_kb": {
+        "declared": null,
+        "measured": 8126268,
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.99,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "/proc/meminfo",
+          "verified_by": "registry",
+          "verified_at": "2026-10-07T19:19:24Z"
+        },
+        "status": "PROVEN"
+      },
+      "shell_execution": {
+        "declared": true,
+        "measured": null,
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.99,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "sleep probe completed",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "PROVEN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "unit": "cpu_second",
+      "quota": "unlimited-local"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": true,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "unknown",
+      "notes": "local; fails only on resource exhaustion or bad commands"
+    },
+    "registered_at": "2026-10-07T18:39:27Z"
+  },
+  "ai-router/ai-router-free@worker-2026-10-07": {
+    "identity": {
+      "source_id": "ai-router-free",
+      "provider_id": "ai-router",
+      "adapter_id": "adapters.ai_router",
+      "version": "worker-2026-10-07",
+      "endpoint": "https://ai-router.cutecity.workers.dev",
+      "hardware": "hosted (cloudflare worker)",
+      "runtime": "openai-compatible failover router",
+      "model": "",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "lane:gemini": {
+        "declared": {
+          "model": "gemini-2.5-flash",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 15
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:groq": {
+        "declared": {
+          "model": "llama-3.3-70b-versatile",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 30
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:mistral": {
+        "declared": {
+          "model": "mistral-small-latest",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 60
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:zai": {
+        "declared": {
+          "model": "glm-4.7-flash",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 10
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:nvidia": {
+        "declared": {
+          "model": "meta/llama-3.3-70b-instruct",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 40
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:openrouter": {
+        "declared": {
+          "model": "openrouter/free",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 20
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:sambanova": {
+        "declared": {
+          "model": "Meta-Llama-3.3-70B-Instruct",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 15
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:deepseek": {
+        "declared": {
+          "model": "deepseek-flash",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 30
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:github-models": {
+        "declared": {
+          "model": "openai/gpt-4o-mini",
+          "tier": "keyed",
+          "configured": false,
+          "healthy": false,
+          "rpmLimit": 10
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:pollinations": {
+        "declared": {
+          "model": "openai",
+          "tier": "keyless",
+          "configured": true,
+          "healthy": true,
+          "rpmLimit": 30
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:kilo": {
+        "declared": {
+          "model": "kilo-auto/free",
+          "tier": "keyless",
+          "configured": true,
+          "healthy": true,
+          "rpmLimit": 10
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:ovh": {
+        "declared": {
+          "model": "Qwen3.5-9B",
+          "tier": "keyless",
+          "configured": true,
+          "healthy": true,
+          "rpmLimit": 2
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      },
+      "lane:llm7": {
+        "declared": {
+          "model": "default",
+          "tier": "keyless",
+          "configured": true,
+          "healthy": false,
+          "rpmLimit": 2
+        },
+        "measured": null,
+        "provenance": {
+          "source": "declared",
+          "confidence": 0.5,
+          "tested_at": "2026-10-07T18:39:27Z",
+          "environment": {},
+          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
+          "verified_by": "",
+          "verified_at": ""
+        },
+        "status": "NOT_TESTED"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "unit": "router_call",
+      "quota": "per-lane rpm limits (declared)"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "unknown",
+      "notes": "4/13 lanes healthy (keyless) per /health 2026-10-07; keyed lanes unconfigured"
+    },
+    "registered_at": "2026-10-07T18:39:27Z"
+  }
+}

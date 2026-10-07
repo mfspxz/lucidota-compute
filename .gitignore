@@ -1,0 +1,9 @@
+# compute/ merge pipeline — ignored runtime artifacts
+raw/
+__pycache__/
+*.pyc
+.pytest_cache/
+*state.json
+*.tmp
+*.lock
+*.swp

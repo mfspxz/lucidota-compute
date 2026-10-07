@@ -1,0 +1,177 @@
+"""
+Integrity tests — falsification RT-C1 regression suite.
+
+Every test here exists because the red team proved the trust files had
+zero integrity. If any of these fail, the chain/seal is broken.
+
+Run: python3 integrity_tests.py
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CDIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(CDIR))
+
+import integrity
+from integrity import (append_chained, chain_info, content_hash, seal,
+                       verify_chain, verify_receipt, verify_seal)
+
+PASS, FAIL = "PASS", "FAIL"
+results: list[tuple[str, str, str]] = []
+
+
+def check(name: str, cond: bool, detail=""):
+    results.append((PASS if cond else FAIL, name, str(detail)[:100]))
+    print(f"[{PASS if cond else FAIL}] {name}"
+          + (f" — {str(detail)[:80]}" if detail else ""))
+
+
+def fresh_tmp(suffix=".jsonl") -> Path:
+    f = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    f.close()
+    p = Path(f.name)
+    p.unlink()  # start nonexistent; append_chained must handle it
+    return p
+
+
+# 1 — chain roundtrip on a fresh log.
+p = fresh_tmp()
+for i in range(5):
+    append_chained(p, {"i": i, "msg": f"rec-{i}"})
+ok, bad = verify_chain(p)
+check("chain roundtrip verifies", ok and bad == -1, f"ok={ok} bad={bad}")
+
+# 2 — chain survives append across processes (acceptance c).
+p2 = fresh_tmp()
+append_chained(p2, {"src": "proc-A", "n": 0})
+append_chained(p2, {"src": "proc-A", "n": 1})
+r = subprocess.run(
+    [sys.executable, "-c",
+     "import sys; sys.path.insert(0, %r);"
+     "from integrity import append_chained;"
+     "append_chained(%r, {'src': 'proc-B', 'n': 2});"
+     "append_chained(%r, {'src': 'proc-B', 'n': 3})" % (str(CDIR), str(p2), str(p2))],
+    capture_output=True, text=True)
+seqs = [json.loads(l)["_seq"] for l in p2.read_text().splitlines()]
+ok, bad = verify_chain(p2)
+check("cross-process append chains", r.returncode == 0 and ok and seqs == [0, 1, 2, 3],
+      f"rc={r.returncode} seqs={seqs} ok={ok}")
+
+# 3 — one-byte tamper detected at the exact line (acceptance a).
+p3 = fresh_tmp()
+for i in range(5):
+    append_chained(p3, {"i": i, "payload": "x" * 20})
+lines = p3.read_text().splitlines()
+lines[2] = lines[2].replace('"payload"', '"payloae"', 1)  # 1-byte flip, line 3
+p3.write_text("\n".join(lines) + "\n")
+ok, bad = verify_chain(p3)
+check("one-byte tamper -> exact line", (not ok) and bad == 3, f"bad={bad}")
+
+# 4 — tampering the legacy (unchained) prefix is caught via the anchor.
+p4 = fresh_tmp()
+with open(p4, "a") as f:
+    f.write('{"legacy": 1}\n{"legacy": 2}\n')
+for i in range(3):
+    append_chained(p4, {"i": i})
+lines = p4.read_text().splitlines()
+lines[0] = '{"legacy": 9}'  # tamper legacy line 1
+p4.write_text("\n".join(lines) + "\n")
+ok, bad = verify_chain(p4)
+check("legacy-prefix tamper detected", (not ok) and bad == 3, f"bad={bad}")
+
+# 5 — unchained record smuggled in after chain start is rejected.
+p5 = fresh_tmp()
+append_chained(p5, {"i": 0})
+append_chained(p5, {"i": 1})
+with open(p5, "a") as f:
+    f.write('{"smuggled": true}\n')
+ok, bad = verify_chain(p5)
+check("post-chain unchained record rejected", (not ok) and bad == 3, f"bad={bad}")
+
+# 6 — seq tampering breaks the chain.
+p6 = fresh_tmp()
+for i in range(3):
+    append_chained(p6, {"i": i})
+recs = [json.loads(l) for l in p6.read_text().splitlines()]
+recs[1]["_seq"] = 99
+p6.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+ok, bad = verify_chain(p6)
+check("seq tamper detected", (not ok) and bad == 2, f"bad={bad}")
+
+# 7 — seal roundtrip.
+f7 = fresh_tmp(suffix=".json")
+f7.write_text('{"a": 1}')
+man = seal(f7)
+ok, detail = verify_seal(f7)
+check("seal roundtrip", ok, detail.get("reason"))
+
+# 8 — modifying a sealed file fails verification (acceptance b).
+f7.write_text('{"a": 2}')
+ok, detail = verify_seal(f7)
+check("sealed-file tamper fails", (not ok) and "modified" in detail.get("reason", ""),
+      detail.get("reason"))
+
+# 9 — truncation of a sealed chained log is detected.
+p9 = fresh_tmp()
+for i in range(4):
+    append_chained(p9, {"i": i})
+seal(p9)
+lines = p9.read_text().splitlines()[:-1]  # drop last record
+p9.write_text("\n".join(lines) + "\n")
+ok, detail = verify_seal(p9)
+check("truncation detected", (not ok), detail.get("reason"))
+
+# 10 — seal the real trust files.
+for name in ("registry", "capability"):
+    sp = integrity.TRUST_FILES[name]
+    seal(sp)
+    ok, detail = verify_seal(sp)
+    check(f"real file sealed: {name}", ok, detail.get("reason"))
+
+# 11 — receipt binding: current hashes verify; stale receipt does not replay.
+receipt = {"registry_hash": content_hash(integrity.TRUST_FILES["registry"]),
+           "capability_hash": content_hash(integrity.TRUST_FILES["capability"])}
+vr = verify_receipt(receipt)
+check("receipt binds to sealed files",
+      vr["replayable"] and vr["sealed_ok"], str(vr["replayable"]))
+stale = dict(receipt, registry_hash="deadbeefdeadbeef")
+vr2 = verify_receipt(stale)
+check("stale receipt not replayable",
+      vr2["sealed_ok"] and not vr2["replayable"]
+      and not vr2["files"]["registry"]["hash_match"],
+      str(vr2["files"]["registry"]["hash_match"]))
+
+# 12 — ledger.record stays backward compatible and chains the real ledger.
+import ledger as _ledger
+from contracts import Execution
+ex = _ledger.record(Execution(
+    source_id="local-subprocess", status="success",
+    configuration={"integrity_test": True},
+    cost={"purpose": "integrity-test", "unit": "test"}))
+ok, bad = verify_chain(_ledger.LEDGER_PATH)
+check("ledger.record chains (sig compatible)",
+      isinstance(ex, dict) and "_record_hash" in ex and ok and bad == -1,
+      f"chained={'_record_hash' in ex} ledger_ok={ok}")
+
+# 13 — empty / missing files verify cleanly.
+pe = fresh_tmp()
+pe.write_text("")
+ok, bad = verify_chain(pe)
+pm = fresh_tmp()  # nonexistent
+ok2, bad2 = verify_chain(pm)
+check("empty/missing files verify", ok and ok2 and bad == bad2 == -1)
+
+# 14 — chain_info reports honestly.
+info = chain_info(p5)
+check("chain_info detail", info["chained"] == 2 and info["unchained"] == 1
+      and not info["ok"] and info["first_bad_line"] == 3, str(info))
+
+print()
+n_pass = sum(1 for r, _, _ in results if r == PASS)
+print(f"{n_pass}/{len(results)} integrity tests pass")
+sys.exit(0 if n_pass == len(results) else 1)
