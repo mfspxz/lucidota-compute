@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import os
 import tempfile
 from pathlib import Path
 
@@ -174,17 +175,36 @@ def gate_ledger(branch: str) -> bool:
 
 
 def gate_conflicts(branch: str) -> bool:
+    """Exact conflict detection: 3-way merge into a temp index, then look
+    for unmerged (stage 1/2/3) entries. Grepping merge-tree output for
+    '<<<<<<<' is unreliable — file *contents* can contain that string."""
     base = run("git", "merge-base", "main", branch,
                check=True).stdout.strip()
-    r = run("git", "merge-tree", base, "main", branch)
-    body = r.stdout
-    if "<<<<<<<" in body or r.returncode != 0:
-        refuse("G5 conflicts",
-               f"branch '{branch}' conflicts with main "
-               f"(merge-base {base[:8]})",
-               "rebase the branch onto main and resolve conflicts, then "
-               "re-run check")
-        return False
+    idx = tempfile.mktemp(prefix="merge-idx-")
+    env = {**os.environ, "GIT_INDEX_FILE": idx}
+    try:
+        r = subprocess.run(["git", "read-tree", base, "main", branch],
+                           cwd=str(CDIR), capture_output=True, text=True,
+                           env=env)
+        if r.returncode != 0:
+            refuse("G5 conflicts",
+                   f"branch '{branch}' does not merge cleanly with main "
+                   f"(merge-base {base[:8]}): {r.stderr.strip()[:150]}",
+                   "rebase the branch onto main and resolve conflicts, then "
+                   "re-run check")
+            return False
+        u = subprocess.run(["git", "ls-files", "--unmerged"],
+                           cwd=str(CDIR), capture_output=True, text=True,
+                           env=env)
+        if u.stdout.strip():
+            files = sorted({l.split("\t")[-1] for l in u.stdout.splitlines()})
+            refuse("G5 conflicts",
+                   f"branch '{branch}' conflicts with main in: {files}",
+                   "rebase the branch onto main and resolve conflicts, then "
+                   "re-run check")
+            return False
+    finally:
+        Path(idx).unlink(missing_ok=True)
     print("  G5 conflicts: none vs main")
     return True
 
