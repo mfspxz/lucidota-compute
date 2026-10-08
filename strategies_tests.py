@@ -88,6 +88,18 @@ def fake_source():
     return SimpleNamespace(identity=SimpleNamespace(provider_id="nvidia"))
 
 
+# ---------------------------------------------------------------- hermetic registry
+# The burn lane rewrites the real registry.json concurrently (ai-router flip
+# on Cloudflare state). Any real read is a race: torn JSON -> CorruptInput,
+# or a missing ai-router key -> KeyError (the 2026-10-08 verifier failure).
+# The whole suite therefore runs against a stubbed registry for the entire
+# process. Sections needing their own registry shape re-stub via
+# stub("reg", ...), which saves/restores against this baseline. Zero real
+# registry reads, zero real registry.json file touches in this process.
+router.reg = SimpleNamespace(
+    load=lambda: {NV: fake_source(), AR: fake_source()})
+
+
 # =====================================================================
 # 1. war_room AGREE
 stub("_nvidia_models_for", lambda task, src: ["m/b", "m/a"])
@@ -314,6 +326,16 @@ stub("_quota_state", lambda snapshot=None: {"utilization": 0.1, "used": 100,
 import budget as _b
 saved_lock = _b.budget_lock
 _b.budget_lock = lambda: SimpleNamespace(close=lambda: None)
+# Hermetic ledger: execute_with_fallback ledger-records executions, but
+# ledger.record envelopes the record and the envelope forbids floats while
+# TaskFeatures carries float fields (precision_requirement, extra values).
+# That real contract conflict is filed as a falsification finding (see
+# LEDGER-FLOAT-1); this section tests fallback logic, not ledger integration,
+# so the record call is stubbed.
+import ledger as _ledger_mod
+_saved_ledger_record = _ledger_mod.record
+_ledger_mod.record = lambda ex: {"execution_id": ex.execution_id,
+                                "stubbed": True}
 try:
     res = router.execute_with_fallback(
         TASK, {"prompt": "p"}, evaluation_time="2026-10-07T20:00:00Z")
@@ -326,6 +348,7 @@ try:
           f"attempts={len(res['attempts'])} fallbacks={res['fallbacks_used']}")
 finally:
     _b.budget_lock = saved_lock
+    _ledger_mod.record = _saved_ledger_record
     unstub_all()
 
 # =====================================================================

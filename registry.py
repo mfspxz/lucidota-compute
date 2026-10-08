@@ -7,7 +7,9 @@ candidates BEFORE optimizing — this prevents "cheap but impossible".
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -131,8 +133,29 @@ def load() -> dict[str, ComputeSource]:
 
 
 def save(sources: dict[str, ComputeSource]) -> None:
-    REGISTRY_PATH.write_text(json.dumps(
-        {k: _source_to_dict(v) for k, v in sources.items()}, indent=2))
+    # Atomic write: temp file in the same directory + os.replace().
+    # Readers (router hot paths, tests, the burn lane) can never observe a
+    # torn file — they see the complete old version or the complete new
+    # version. This coordinates writers and readers WITHOUT locks: no lock
+    # contention, no lock ordering, works across processes. (A lock would
+    # only make the race narrower, not eliminate it — a crashed holder
+    # still leaves a torn file. Rename is the coordination primitive.)
+    payload = json.dumps(
+        {k: _source_to_dict(v) for k, v in sources.items()}, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix="registry.json.",
+                                    suffix=".tmp", dir=str(REGISTRY_PATH.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, REGISTRY_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     # RT-C1 follow-on: registry writes are chained into the tamper-evident
     # change log when integrity is available; never fail the write if not.
     if _integrity is not None:

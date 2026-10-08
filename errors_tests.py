@@ -97,9 +97,13 @@ check("jsonl 25 bad lines -> summary count",
       len(recs) == 1 and dropped_count(w) == 25, f"dropped={dropped_count(w)}")
 
 # ---- registry.load_detailed ----
-
+# Hermetic w.r.t. live source count: the burn lane registers/deregisters
+# ai-router as Cloudflare flaps, so the count is environmental. Assert the
+# load contract (dict of ComputeSource, no warnings), not the census.
 sources, w = registry.load_detailed()
-check("registry real file loads", len(sources) >= 4 and w == [],
+check("registry real file loads",
+      isinstance(sources, dict) and w == []
+      and all(hasattr(v, "key") for v in sources.values()),
       f"{len(sources)} sources")
 
 old_reg = registry.REGISTRY_PATH

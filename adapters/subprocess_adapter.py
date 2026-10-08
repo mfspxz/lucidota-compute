@@ -144,7 +144,7 @@ def execute(command, timeout: int = DEFAULT_TIMEOUT_S) -> Execution:
         source_id=SOURCE_ID, status=status,
         configuration={"argv": argv, "timeout_s": timeout},
         latency_ms=lat,
-        cost={"unit": "cpu_second", "cpu_seconds": round(lat / 1000, 3)},
+        cost={"unit": "cpu_ms", "cpu_ms": lat},
         error=err)
     # Raw output sacred: persist stdout+stderr, reference it.
     RAW_DIR.mkdir(parents=True, exist_ok=True)

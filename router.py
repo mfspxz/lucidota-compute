@@ -655,7 +655,10 @@ def execute(decision: RoutingDecision, payload: dict) -> Execution:
         ex = _dispatch(decision, task, prompt, payload)
     except Exception as e:
         # RT-C5: adapter crashes become recorded failures, not silent death.
+        from ledger import request_hash_for as _rhf
         ex = Execution(source_id=decision.chosen_source, status="error",
+                       request_hash=_rhf(
+                           f"router-fallback:{decision.chosen_source}", prompt),
                        error=f"dispatch raised {type(e).__name__}: {e}")
     ex.task_features = task
     return ex
@@ -706,7 +709,10 @@ def execute_war_room(decision: RoutingDecision, task: TaskFeatures,
                 ex = _dispatch(d2, task, prompt, payload)
                 ex.task_features = task
         except Exception as e:
+            from ledger import request_hash_for as _rhf
             ex = Execution(source_id=ident, status="error",
+                           request_hash=_rhf(f"router-fallback:{ident}",
+                                             prompt),
                            error=f"panel dispatch raised {type(e).__name__}: {e}")
             ex.task_features = task
             q = -1.0
@@ -787,7 +793,7 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
                     from ledger import request_hash_for as _rhf
                     secondary_ex = Execution(
                         source_id=second_key, status="error",
-                        request_hash=_rhf("router-fallback", second_key,
+                        request_hash=_rhf(f"router-fallback:{second_key}",
                                           prompt),
                         error=f"cross-check dispatch raised "
                               f"{type(e).__name__}: {e}")
