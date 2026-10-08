@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -91,6 +92,27 @@ def _emit_envelope(rec: dict) -> dict:
         lk.close()
 
 
+def _has_visible_identity(value: object) -> bool:
+    """True iff value is a str containing at least one character that is
+    neither whitespace nor a Unicode format character (Cf).
+
+    str.strip() is NOT sufficient: it leaves Cf format characters in place,
+    so a visually-empty identity like U+200B (ZWSP) would pass as
+    identified (RT5-2026-10-08-ZWSP-BYPASS). Non-strings are never
+    identities (RT5-2026-10-08-NONSTR-SRCID) — this returns False instead
+    of raising AttributeError, so the gate fails closed with
+    UnidentifiedExecutionError."""
+    if not isinstance(value, str):
+        return False
+    for ch in value:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch) == "Cf":
+            continue
+        return True
+    return False
+
+
 def record(execution: Execution) -> dict:
     """
     Append an Execution to the universal ledger with hash-chain integrity
@@ -102,14 +124,14 @@ def record(execution: Execution) -> dict:
     _prev_hash / _record_hash). Legacy unchained records already in the
     file become the genesis anchor.
     """
-    if not execution.source_id or not execution.source_id.strip():
+    if not _has_visible_identity(execution.source_id):
         raise UnidentifiedExecutionError(
-            "ledger.record: empty/whitespace source_id — execution "
+            "ledger.record: source_id without visible identity — execution "
             "unidentified, rejected at ingest")
-    if not execution.request_hash:
+    if not _has_visible_identity(execution.request_hash):
         raise UnidentifiedExecutionError(
-            "ledger.record: empty request_hash — execution unidentified, "
-            "rejected at ingest")
+            "ledger.record: request_hash without visible identity — "
+            "execution unidentified, rejected at ingest")
     if execution.raw_output_ref and not execution.input_ref:
         raise UnidentifiedExecutionError(
             "ledger.record: output without input_ref — provenance unbound, "
