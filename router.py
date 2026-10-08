@@ -681,7 +681,26 @@ def execute_war_room(decision: RoutingDecision, task: TaskFeatures,
     sequential dispatch (panel index order is the result order).
     Returns dict with panels, verdict, output_text, contested, executions,
     execution (primary)."""
-    src = reg.load()[decision.chosen_source]
+    sources = reg.load()
+    if decision.chosen_source not in sources:
+        # PRIMARY-PATH GHOST in war_room: same defect class as the
+        # cross_check primary (cf. IV-2026-10-08-UNREG-SRC-1, bf3cf64 on
+        # the secondary path). A stale decision naming a source the
+        # registry no longer knows must fail closed — never a bare index.
+        from ledger import request_hash_for as _rhf
+        ex = Execution(
+            source_id=decision.chosen_source, status="error",
+            request_hash=_rhf(f"router-fallback:{decision.chosen_source}",
+                              prompt),
+            error=f"primary source {decision.chosen_source} not in registry")
+        ex.task_features = task
+        panels = [_panel_record("nvidia", decision.chosen_source, ex, -1.0)]
+        return {"strategy": "war_room", "panels": panels,
+                "executions": [ex],
+                "verdict": "ALL_FAILED", "diff_summary": "",
+                "output_text": "", "contested": False,
+                "execution": ex}
+    src = sources[decision.chosen_source]
     models = _nvidia_models_for(task, src)  # quality desc, model_id ASC
     plan: list[tuple[str, str]] = []
     if models:
@@ -752,7 +771,32 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
     pick with NVIDIA excluded (deterministic policy order), excluding the
     operator path (it cannot self-execute here). Outputs compared with the
     deterministic comparator; both executions returned with a verdict."""
-    src = reg.load()[decision.chosen_source]
+    sources = reg.load()
+    if decision.chosen_source not in sources:
+        # PRIMARY-PATH GHOST (the ~L778 bare index): a stale decision
+        # naming a source the registry no longer knows — the same defect
+        # class as IV-2026-10-08-UNREG-SRC-1, which bf3cf64 fixed on the
+        # secondary path. Mirror the fail-closed pattern: record the
+        # unknown primary honestly and return a clean verdict, never a
+        # bare KeyError. Redteam-5 confirmed this exploitable (D8).
+        from ledger import request_hash_for as _rhf
+        primary_ex = Execution(
+            source_id=decision.chosen_source, status="error",
+            request_hash=_rhf(f"router-fallback:{decision.chosen_source}",
+                              prompt),
+            error=f"primary source {decision.chosen_source} not in registry")
+        primary_ex.task_features = task
+        return {"strategy": "cross_check",
+                "primary": {"execution_id": primary_ex.execution_id,
+                            "status": primary_ex.status},
+                "secondary": None,
+                "executions": [primary_ex],
+                "unregistered_candidates": [decision.chosen_source],
+                "verdict": "PRIMARY_FAILED", "diff_summary": "",
+                "output_text": "",
+                "contested": False,
+                "execution": primary_ex}
+    src = sources[decision.chosen_source]
     models = _nvidia_models_for(task, src)
     primary_ex = _dispatch_nvidia_model(
         models[0] if models else "openai/gpt-oss-20b", prompt, payload, task)
@@ -767,8 +811,14 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
     # attempted.
     unregistered_candidates = []
     if primary_ex.status == "success":
-        cands = [k for k in decision.feasible_sources
-                 if not k.startswith("nvidia/")
+        # RT5-2026-10-08-XCHECK-MALFORMED: feasible_sources may be None
+        # or carry non-string entries (stale/deserialized decisions).
+        # Fail closed: coerce to a list, keep strings only — never
+        # AttributeError/TypeError on the iteration below.
+        feasible = decision.feasible_sources or []
+        cands = [k for k in feasible
+                 if isinstance(k, str)
+                 and not k.startswith("nvidia/")
                  and not k.startswith("local/lucidota-agent")]
         if cands:
             sources = reg.load()

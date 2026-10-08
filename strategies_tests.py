@@ -480,6 +480,87 @@ try:
 finally:
     unstub_all()
 
+# CC-6: primary-path ghost in cross_check — stale decision naming a source
+# absent from the registry. Must fail closed with a clean verdict and the
+# ghost recorded, never a bare KeyError (the ~L778 defect, D8).
+stub("reg", SimpleNamespace(load=lambda: {NV: fake_source()}))
+try:
+    dg = RoutingDecision(task_features=TASK,
+                         feasible_sources=[NV, GHOST],
+                         infeasible={}, chosen_source=GHOST,
+                         strategy="cross_check", reason="test")
+    rg = router.execute_cross_check(dg, TASK, "prompt", {},
+                                    {"utilization": 0.1}, router.POLICY)
+    check("CC-6 primary ghost fails closed, no KeyError",
+          rg["verdict"] == "PRIMARY_FAILED"
+          and rg["secondary"] is None
+          and GHOST in rg["unregistered_candidates"]
+          and rg["execution"].status == "error"
+          and len(rg["executions"]) == 1,
+          f"verdict={rg['verdict']} unreg={rg['unregistered_candidates']}")
+finally:
+    unstub_all()
+
+# CC-7: feasible_sources=None — RT5-2026-10-08-XCHECK-MALFORMED.
+# Must fail closed (NO_SECONDARY), never TypeError.
+stub("_nvidia_models_for", lambda task, src: ["m/a"])
+stub("_dispatch_nvidia_model",
+     lambda model, prompt, payload, task: make_ex(NV, text="CC SAME"))
+stub("reg", SimpleNamespace(load=lambda: {NV: fake_source()}))
+try:
+    dn = RoutingDecision(task_features=TASK,
+                         feasible_sources=None,
+                         infeasible={}, chosen_source=NV,
+                         strategy="cross_check", reason="test")
+    rn = router.execute_cross_check(dn, TASK, "prompt", {},
+                                    {"utilization": 0.1}, router.POLICY)
+    check("CC-7 feasible_sources=None fails closed, no TypeError",
+          rn["verdict"] == "NO_SECONDARY"
+          and rn["unregistered_candidates"] == [],
+          f"verdict={rn['verdict']}")
+finally:
+    unstub_all()
+
+# CC-8: non-string feasible_sources entries — must be filtered, never
+# AttributeError/TypeError on .startswith.
+stub("_nvidia_models_for", lambda task, src: ["m/a"])
+stub("_dispatch_nvidia_model",
+     lambda model, prompt, payload, task: make_ex(NV, text="CC SAME"))
+stub("_rank_key", lambda *a: (0,))
+stub("reg", SimpleNamespace(load=lambda: {NV: fake_source(),
+                                          AR: fake_source()}))
+try:
+    dm = RoutingDecision(task_features=TASK,
+                         feasible_sources=[NV, None, 42, GHOST],
+                         infeasible={}, chosen_source=NV,
+                         strategy="cross_check", reason="test")
+    rm = router.execute_cross_check(dm, TASK, "prompt", {},
+                                    {"utilization": 0.1}, router.POLICY)
+    check("CC-8 non-string feasible_sources filtered, no crash",
+          rm["verdict"] == "SECONDARY_UNAVAILABLE"
+          and GHOST in rm["unregistered_candidates"],
+          f"verdict={rm['verdict']} unreg={rm['unregistered_candidates']}")
+finally:
+    unstub_all()
+
+# WR-11: primary-path ghost in war_room — same defect class as the
+# cross_check primary (~L778), unwrapped bare index at old L712.
+# Must fail closed ALL_FAILED, never a bare KeyError.
+stub("reg", SimpleNamespace(load=lambda: {NV: fake_source()}))
+try:
+    dw = RoutingDecision(task_features=TASK,
+                         feasible_sources=[NV, AR],
+                         infeasible={}, chosen_source=GHOST,
+                         strategy="war_room", reason="test")
+    rw = router.execute_war_room(dw, TASK, "prompt", {})
+    check("WR-11 war_room primary ghost fails closed, no KeyError",
+          rw["verdict"] == "ALL_FAILED"
+          and len(rw["panels"]) == 1
+          and rw["execution"].status == "error",
+          f"verdict={rw['verdict']} panels={len(rw['panels'])}")
+finally:
+    unstub_all()
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} strategy tests pass")
