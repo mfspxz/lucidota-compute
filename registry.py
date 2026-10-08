@@ -133,20 +133,38 @@ def load() -> dict[str, ComputeSource]:
 
 
 def save(sources: dict[str, ComputeSource]) -> None:
-    # Atomic write: temp file in the same directory + os.replace().
+    # Atomic write + atomic re-seal, in commit order:
+    #   1. Serialize the payload; the exact commit bytes are known up front.
+    #   2. Seal THOSE BYTES first (both seal artifacts written atomically).
+    #      If the seal write fails, the registry file is untouched and the
+    #      error propagates honestly — the caller knows nothing was saved.
+    #   3. Commit the data file last: temp file in the same directory +
+    #      fsync + os.replace(). This is the single commit point.
     # Readers (router hot paths, tests, the burn lane) can never observe a
     # torn file — they see the complete old version or the complete new
-    # version. This coordinates writers and readers WITHOUT locks: no lock
+    # version. Every interleaving fails closed under verify_seal: a crash
+    # between (2) and (3) leaves new-seal + old-data (hash mismatch, never
+    # false trust); after (3) the seal verifies. There is no state in which
+    # verify_seal returns True for bytes that were never committed, and no
+    # legitimate save() ever leaves a stale seal behind (the burn lane's
+    # flip path depends on this: "seal-safe via reg.save").
+    # This coordinates writers and readers WITHOUT locks: no lock
     # contention, no lock ordering, works across processes. (A lock would
     # only make the race narrower, not eliminate it — a crashed holder
     # still leaves a torn file. Rename is the coordination primitive.)
     payload = json.dumps(
         {k: _source_to_dict(v) for k, v in sources.items()}, indent=2)
+    payload_bytes = payload.encode("utf-8")
+    if _integrity is not None and hasattr(_integrity, "seal_bytes"):
+        # Strict: a failed seal is an error, not a warning. Swallowing it
+        # would silently recreate the stale-seal bug this function exists
+        # to eliminate (legitimate writes breaking the trust anchor).
+        _integrity.seal_bytes(REGISTRY_PATH, payload_bytes)
     fd, tmp_name = tempfile.mkstemp(prefix="registry.json.",
                                     suffix=".tmp", dir=str(REGISTRY_PATH.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload_bytes)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, REGISTRY_PATH)
@@ -368,13 +386,7 @@ def audit_registry() -> dict:
             changed = True
             report["demoted"].extend(f"{key} :: {d}" for d in demoted)
     if changed:
-        save(sources)
-    # Re-seal: content changed, the old seal is stale by design.
-    if _integrity is not None and hasattr(_integrity, "seal"):
-        try:
-            _integrity.seal(str(REGISTRY_PATH))
-        except Exception:
-            pass
+        save(sources)  # save() re-seals atomically; no separate re-seal needed.
     return report
 
 

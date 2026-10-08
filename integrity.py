@@ -36,6 +36,8 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -247,18 +249,13 @@ def file_hash(path: str | Path) -> str:
     return h.hexdigest()
 
 
-def seal(path: str | Path) -> dict:
-    """
-    Seal a trust file. Writes <path>.sha256 (sha256sum-compatible line) and
-    <path>.seal.json (manifest). For chained JSONL logs the manifest also
-    records the chain head and record count, which detects truncation.
-    Returns the manifest.
-    """
-    path = Path(path)
+def _build_manifest(path: Path, digest: str, size: int) -> dict:
+    """Manifest for a sealed file. Shared by seal() and seal_bytes() so the
+    format cannot drift between the two writers."""
     manifest = {
         "sealed_path": str(path),
-        "sha256": file_hash(path),
-        "size_bytes": path.stat().st_size,
+        "sha256": digest,
+        "size_bytes": size,
         "sealed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sealed_by": "compute/integrity.py",
         "chain_head": None,
@@ -268,10 +265,60 @@ def seal(path: str | Path) -> dict:
         info = chain_info(path)
         manifest["chain_head"] = info["head"]
         manifest["record_count"] = info["records"]
-    path.with_name(path.name + ".sha256").write_text(
-        f"{manifest['sha256']}  {path.name}\n")
-    path.with_name(path.name + ".seal.json").write_text(
-        _canonical(manifest) + "\n")
+    return manifest
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write a small file atomically: temp in the same directory + fsync +
+    os.replace. Readers never see a torn seal file (a torn seal would fail
+    closed under verify_seal, but atomicity removes even that)."""
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".",
+                                     suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def seal(path: str | Path) -> dict:
+    """
+    Seal a trust file. Writes <path>.sha256 (sha256sum-compatible line) and
+    <path>.seal.json (manifest). For chained JSONL logs the manifest also
+    records the chain head and record count, which detects truncation.
+    Returns the manifest.
+    """
+    path = Path(path)
+    data = path.read_bytes()
+    return seal_bytes(path, data)
+
+
+def seal_bytes(path: str | Path, data: bytes) -> dict:
+    """
+    Seal known bytes for a trust file (atomic variant of seal()). Computes
+    the manifest over `data` instead of re-reading the file from disk, and
+    writes both seal artifacts atomically. Intended for writers that know
+    the exact bytes they are about to commit: seal the bytes first, then
+    commit the data file — a seal-write failure then leaves the original
+    file untouched, and no reader can ever observe a sealed hash for bytes
+    that were never committed (any crash interleaving fails closed under
+    verify_seal: hash mismatch, never false trust).
+    Returns the manifest.
+    """
+    path = Path(path)
+    manifest = _build_manifest(path, hashlib.sha256(data).hexdigest(),
+                               len(data))
+    _atomic_write_text(path.with_name(path.name + ".sha256"),
+                       f"{manifest['sha256']}  {path.name}\n")
+    _atomic_write_text(path.with_name(path.name + ".seal.json"),
+                       _canonical(manifest) + "\n")
     return manifest
 
 

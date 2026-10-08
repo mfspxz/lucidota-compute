@@ -127,7 +127,38 @@ loaded_old = reg.load()["old@k"]
 check("old format loads",
       loaded_old.capabilities["c"].provenance.verified_by == "")
 
-# 9 — signatures unchanged.
+# 9 — save() re-seals atomically: the trust anchor never goes stale on a
+# legitimate write (the burn lane's flip path depends on "seal-safe via
+# reg.save"). Uses the temp registry from the isolation block above.
+import integrity as _integ
+
+reg.save({key: loaded})
+ok, detail = _integ.verify_seal(reg.REGISTRY_PATH)
+check("seal verifies immediately after save()", ok, str(detail.get("reason")))
+check("seal .sha256 artifact exists",
+      reg.REGISTRY_PATH.with_name("registry.json.sha256").exists())
+check("seal .seal.json artifact exists",
+      reg.REGISTRY_PATH.with_name("registry.json.seal.json").exists())
+
+# 10 — second save re-seals: no stale seal after consecutive writes.
+s2 = _src({"good": _cap(100, str(ef))})
+key2 = reg.register(s2)
+ok, detail = _integ.verify_seal(reg.REGISTRY_PATH)
+check("seal verifies after second save (register path)", ok,
+      str(detail.get("reason")))
+
+# 11 — the seal actually covers content: tamper -> verify fails.
+p = reg.REGISTRY_PATH
+raw = p.read_bytes()
+p.write_bytes(raw + b" ")
+ok, detail = _integ.verify_seal(p)
+check("tampered registry fails seal verification", not ok,
+      str(detail.get("reason")))
+p.write_bytes(raw)  # restore
+ok, _ = _integ.verify_seal(p)
+check("seal verifies again after restore", ok)
+
+# 12 — signatures unchanged.
 import inspect
 check("register signature", str(inspect.signature(reg.register)) == "(source: 'ComputeSource') -> 'str'")
 check("load signature", str(inspect.signature(reg.load)) == "() -> 'dict[str, ComputeSource]'")
