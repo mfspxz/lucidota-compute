@@ -102,10 +102,10 @@ def record(execution: Execution) -> dict:
     _prev_hash / _record_hash). Legacy unchained records already in the
     file become the genesis anchor.
     """
-    if not execution.source_id:
+    if not execution.source_id or not execution.source_id.strip():
         raise UnidentifiedExecutionError(
-            "ledger.record: empty source_id — execution unidentified, "
-            "rejected at ingest")
+            "ledger.record: empty/whitespace source_id — execution "
+            "unidentified, rejected at ingest")
     if not execution.request_hash:
         raise UnidentifiedExecutionError(
             "ledger.record: empty request_hash — execution unidentified, "
