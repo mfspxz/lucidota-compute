@@ -1,0 +1,185 @@
+{
+ "claim_id": "governor-deterministic-routing",
+ "verifier": "independent_verifier v1",
+ "ran_at": "2026-10-08T20:13:08Z",
+ "gates": [
+  {
+   "gate": "contract",
+   "requirement": "The claim is a precise, falsifiable proposition with a machine-readable contract (statement, scope, version, lexicographic ordering, non-trivial falsification conditions), and the contract's ordering is actually implemented.",
+   "status": "PASS",
+   "evidence": [
+    "claims.jsonl:governor-deterministic-routing",
+    "contract.lexicographic_order[8]"
+   ],
+   "evidence_sources": [
+    "claims.jsonl",
+    "router.py ordering",
+    "governor_tests A-H"
+   ],
+   "note": "statement+scope+version present, 4 falsification conditions, ordering implemented"
+  },
+  {
+   "gate": "tests",
+   "requirement": "Required test suites exist, cover the claim's scope, and pass with zero failures and zero masked skips. A red suite is a failed gate, whatever a prior verdict said.",
+   "status": "FAIL",
+   "evidence": [
+    "governor_tests.py: exit=0 pass=19 fail=0",
+    "registry_tests.py: exit=0 pass=22 fail=0",
+    "dispatch_tests.py: exit=0 pass=24 fail=0",
+    "integrity_tests.py: exit=0 pass=16 fail=0",
+    "strategies_tests.py: exit=1 pass=2 fail=4",
+    "errors_tests.py: exit=0 pass=18 fail=0",
+    "mediums_tests.py: exit=0 pass=11 fail=0",
+    "court_identity_tests.py: exit=0 pass=22 fail=0"
+   ],
+   "evidence_sources": [
+    "governor_tests.py",
+    "registry_tests.py",
+    "dispatch_tests.py",
+    "integrity_tests.py",
+    "strategies_tests.py",
+    "errors_tests.py",
+    "mediums_tests.py",
+    "court_identity_tests.py"
+   ],
+   "note": "strategies_tests.py: RED (exit 1)"
+  },
+  {
+   "gate": "adversarial",
+   "requirement": "Hostile attempts against the claim were executed with real attack power; every filed finding is resolved (fixed) or explicitly accepted with reason. Open blocking findings fail the gate.",
+   "status": "FAIL",
+   "evidence": [
+    "falsification.jsonl: 39 findings for claim"
+   ],
+   "evidence_sources": [
+    "falsification.jsonl (claim-filtered)",
+    "red-team campaign records"
+   ],
+   "note": "OPEN blocking findings: ['RT-THREAT-TM-6']"
+  },
+  {
+   "gate": "boundaries",
+   "requirement": "Behavior at the claim's edges is characterized: empty/impossible inputs, quota exhaustion, malformed data, trust-file tamper, forged receipts, replay. Attacks attempted AND defeated.",
+   "status": "PASS",
+   "evidence": [
+    "threat_tests.py TM-1..TM-8"
+   ],
+   "evidence_sources": [
+    "threat_tests.py TM-1..TM-8",
+    "THREAT-MODEL.md"
+   ],
+   "note": "8/8 threat models defeated (18 checks)"
+  },
+  {
+   "gate": "independent",
+   "requirement": "A party that did not build the system confirmed the key properties with its OWN measurements. Self-measurement does not satisfy this gate.",
+   "status": "PASS",
+   "evidence": [
+    "nvidia-usage/capability.json: 6 measured cells",
+    "gemini-usage/ probe evidence present"
+   ],
+   "evidence_sources": [
+    "nvidia-usage/quality (independent NVIDIA 7/7)",
+    "gemini-usage probes"
+   ],
+   "note": "independent NVIDIA measurement present (external measurement parties)"
+  },
+  {
+   "gate": "dogfood",
+   "requirement": "The governed path executed real (non-synthetic) workloads through govern(), with receipts.",
+   "status": "PASS",
+   "evidence": [
+    "executions.jsonl: 225 execution records",
+    "burn-outputs/: 1 artifacts",
+    "routing-observations.jsonl present"
+   ],
+   "evidence_sources": [
+    "executions.jsonl",
+    "burn outputs",
+    "routing-observations.jsonl"
+   ],
+   "note": "225 governed executions with receipts"
+  },
+  {
+   "gate": "benchmark",
+   "requirement": "Quality/performance measured against baselines or alternatives with a documented comparison class; results current w.r.t. the code under test.",
+   "status": "FAIL",
+   "evidence": [
+    "bench_results.json present"
+   ],
+   "evidence_sources": [
+    "bench_results.json",
+    "bench_router.py",
+    "nvidia-usage/capability.json"
+   ],
+   "note": "benchmark predates current router.py/governor.py \u2014 stale measurement"
+  },
+  {
+   "gate": "security",
+   "requirement": "Authority boundaries hold under executable attack: no self-grant, no bypass, no unminted escalation, no receipt forgery. No OPEN CRITICAL security findings.",
+   "status": "FAIL",
+   "evidence": [
+    "threat_tests.py",
+    "falsification CRITICAL/OPEN: 1"
+   ],
+   "evidence_sources": [
+    "threat_tests.py",
+    "falsification.jsonl CRITICAL/OPEN"
+   ],
+   "note": "OPEN CRITICAL findings: ['RT-THREAT-TM-6']"
+  },
+  {
+   "gate": "recovery",
+   "requirement": "Crash/restart behavior proven, including REAL signal-kill (not simulated), with state recovery verified afterward.",
+   "status": "PASS",
+   "evidence": [
+    "recovery_tests.py"
+   ],
+   "evidence_sources": [
+    "recovery_tests.py"
+   ],
+   "note": "72 recovery checks incl. real-SIGKILL"
+  },
+  {
+   "gate": "reproducible",
+   "requirement": "Same inputs + policy + time produce the same decision (replay-identical); decision receipts bind inputs so replay can be checked by a third party.",
+   "status": "PASS",
+   "evidence": [
+    "replay decision_hash: 31dfeac9f851 vs 31dfeac9f851"
+   ],
+   "evidence_sources": [
+    "governor replay tests",
+    "generality_proof.py",
+    "decision_hash"
+   ],
+   "note": "replay-identical confirmed"
+  },
+  {
+   "gate": "evidence_complete",
+   "requirement": "Every gate above is backed by at least one resolvable evidence pointer (file exists, suite re-runnable, receipt verifiable). No gate rests on bare assertion.",
+   "status": "PASS",
+   "evidence": [
+    "contract: 2 pointers",
+    "tests: 8 pointers",
+    "adversarial: 1 pointers",
+    "boundaries: 1 pointers",
+    "independent: 2 pointers",
+    "dogfood: 3 pointers",
+    "benchmark: 1 pointers",
+    "security: 2 pointers",
+    "recovery: 1 pointers",
+    "reproducible: 1 pointers"
+   ],
+   "evidence_sources": [
+    "this report's per-gate evidence lists"
+   ],
+   "note": "all gates cite resolvable evidence"
+  }
+ ],
+ "verdict_assessment": "NOT_ESTABLISHED",
+ "summary": {
+  "pass": 7,
+  "fail": 4,
+  "unknown": 0
+ }
+}
