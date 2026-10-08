@@ -197,9 +197,19 @@ def register_litebox() -> str:
 # ---------------------------------------------------------------------------
 # Admission: hard constraints, evaluated BEFORE any execution is attempted.
 
+# INT-10 (2026-10-08): the adapter's measured evidence covers code
+# execution only. Anything else is rejected at admission — flag-only
+# admission of e.g. task_class="shell-exec" must not slip through.
+_ADMITTED_TASK_CLASSES = {"code_execution"}
+
+
 def admissible(task) -> tuple[bool, str]:
     """Returns (ok, reason). Fork and network-egress are rejected here —
     never silently downgraded to a weaker personality."""
+    tc = task.task_class or ""
+    if tc not in _ADMITTED_TASK_CLASSES:
+        return (False, f"rejected at admission: task_class {tc!r} outside "
+                f"the adapter's measured scope {sorted(_ADMITTED_TASK_CLASSES)}")
     extra = task.extra or {}
     if extra.get("needs_fork") or extra.get("needs_spawn"):
         return (False, "rejected at admission: process_spawn is DISPROVEN "
@@ -368,6 +378,38 @@ def _execute_via_direct(manifest: dict, timeout_s: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# INT-03 (2026-10-08): receipt-chain re-verification.
+#
+# The adapter must not trust the daemon's claimed seal. Recompute every
+# payload hash (sha256 of compact insertion-order JSON — the daemon's
+# serde_json::to_string) and check prev_hash linkage from the GENESIS
+# anchor. A forged or tampered chain is recorded as an error, never as
+# a success.
+
+def _verify_daemon_chain(receipt) -> tuple:
+    import hashlib
+    if not isinstance(receipt, list) or not receipt:
+        return (False, None, "empty or missing receipt chain")
+    prev = "GENESIS"
+    tip = None
+    for i, link in enumerate(receipt):
+        if not isinstance(link, dict):
+            return (False, None, f"link {i} not an object")
+        if link.get("prev_hash") != prev:
+            return (False, None, f"link {i} prev_hash break")
+        payload = link.get("payload")
+        if not isinstance(payload, dict):
+            return (False, None, f"link {i} payload not an object")
+        canon = json.dumps(payload, separators=(",", ":"),
+                           ensure_ascii=False).encode("utf-8")
+        if hashlib.sha256(canon).hexdigest() != link.get("payload_hash"):
+            return (False, None, f"link {i} payload_hash mismatch")
+        prev = link["payload_hash"]
+        tip = prev
+    return (True, tip, "chain verified")
+
+
+# ---------------------------------------------------------------------------
 # Normalized execution entry point.
 
 def execute(task, organelle_id: str = "noop",
@@ -418,6 +460,23 @@ def execute(task, organelle_id: str = "noop",
         return ex
 
     lat = int((time.time() - t0) * 1000)
+    # INT-03: re-verify the daemon's receipt chain before trusting anything
+    # it claims. A broken chain is an error Execution, never a success.
+    if path_used == "liteboxd":
+        chain_ok, _tip, chain_reason = _verify_daemon_chain(
+            (res.get("inspect") or {}).get("receipt"))
+        if not chain_ok:
+            ex = Execution(
+                source_id=SOURCE_ID, status="error",
+                request_hash=rh, input_ref=input_ref,
+                configuration={"organelle_id": organelle_id,
+                               "execution_path": path_used,
+                               "chain_verification": chain_reason},
+                latency_ms=lat,
+                error={"message": "receipt chain failed verification: "
+                                  + chain_reason})
+            ledger_record(ex)
+            return ex
     # Normalize across both paths.
     if path_used == "liteboxd":
         # The daemon returns the receipt FRAGMENT CHAIN (a list); the chain
