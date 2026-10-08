@@ -276,55 +276,79 @@ def _measured_quality_score(source_key: str, task: TaskFeatures, source) -> tupl
     # UNKNOWN — the generic-task default flips from subprocess to LiteBox.
     if source_key.startswith("local/litebox-"):
         return _litebox_integration_quality()
+    if source_key.startswith("local/local-subprocess"):
+        return _subprocess_quality()
     return False, 0.0, "no quality data"
 
 
-# P2 cache: the matrix is re-read only when the file changes.
-_litebox_quality_cache: dict = {"path": None, "mtime": None, "result": None}
+# P2 cache: matrices are re-read only when the file changes.
+_quality_cache: dict = {}
+
+
+def _read_quality_matrix(glob_pattern: str, schema: str,
+                         label: str) -> tuple[bool, float, str]:
+    """Shared reader for quality matrices (P2 + symmetric subprocess).
+    Returns (has_evidence, effective_quality, note). Any problem ->
+    no evidence, never a fabricated number. effective = overall score x
+    UNKNOWN_RELIABILITY_FACTOR, the same discount the NVIDIA path applies
+    when reliability is unmeasured."""
+    import glob
+    files = sorted(glob.glob(glob_pattern))
+    if not files:
+        return False, 0.0, f"no {label} matrix"
+    path = files[-1]
+    try:
+        mtime = Path(path).stat().st_mtime
+    except OSError:
+        return False, 0.0, f"{label} matrix unreadable"
+    key = (label, path)
+    cached = _quality_cache.get(key)
+    if cached and cached["mtime"] == mtime:
+        return cached["result"]
+    try:
+        m = json.loads(Path(path).read_text())
+    except Exception as e:
+        result = (False, 0.0, f"{label} matrix parse failed: {e}")
+        _quality_cache[key] = {"mtime": mtime, "result": result}
+        return result
+    if m.get("schema") != schema:
+        result = (False, 0.0, f"{label} matrix schema mismatch")
+    elif not m.get("run_valid") or not m.get("canaries_pass"):
+        result = (False, 0.0, f"{label} matrix run invalid or canaries failed")
+    else:
+        score = (m.get("overall") or {}).get("score")
+        if not isinstance(score, (int, float)) or not 0 <= score <= 1:
+            result = (False, 0.0, f"{label} matrix score missing/out of range")
+        else:
+            eff = score * UNKNOWN_RELIABILITY_FACTOR
+            result = (True, eff,
+                      f"{label} quality {score:.3f} x reliability "
+                      f"UNKNOWN ({UNKNOWN_RELIABILITY_FACTOR}) = {eff:.3f} "
+                      f"[{Path(path).name}]")
+    _quality_cache[key] = {"mtime": mtime, "result": result}
+    return result
+
 
 _LITEBOX_QUALITY_GLOB = (
     "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate"
     "/files/integration-quality-live-*.json")
 
+_SUBPROCESS_QUALITY_GLOB = (
+    "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate"
+    "/files/subprocess-quality-live-*.json")
+
 
 def _litebox_integration_quality() -> tuple[bool, float, str]:
-    """Read the latest live integration-quality matrix. Returns
-    (has_evidence, effective_quality, note). Any problem -> no evidence,
-    never a fabricated number."""
-    import glob
-    files = sorted(glob.glob(_LITEBOX_QUALITY_GLOB))
-    if not files:
-        return False, 0.0, "no integration-quality matrix"
-    path = files[-1]
-    try:
-        mtime = Path(path).stat().st_mtime
-    except OSError:
-        return False, 0.0, "matrix unreadable"
-    cached = _litebox_quality_cache
-    if cached["path"] == path and cached["mtime"] == mtime:
-        return cached["result"]
-    try:
-        m = json.loads(Path(path).read_text())
-    except Exception as e:
-        result = (False, 0.0, f"matrix parse failed: {e}")
-        cached.update(path=path, mtime=mtime, result=result)
-        return result
-    if m.get("schema") != "integration-quality/1":
-        result = (False, 0.0, "matrix schema mismatch")
-    elif not m.get("run_valid") or not m.get("canaries_pass"):
-        result = (False, 0.0, "matrix run invalid or canaries failed")
-    else:
-        score = (m.get("overall") or {}).get("score")
-        if not isinstance(score, (int, float)) or not 0 <= score <= 1:
-            result = (False, 0.0, "matrix score missing/out of range")
-        else:
-            eff = score * UNKNOWN_RELIABILITY_FACTOR
-            result = (True, eff,
-                      f"litebox integration-quality {score:.3f} x reliability "
-                      f"UNKNOWN ({UNKNOWN_RELIABILITY_FACTOR}) = {eff:.3f} "
-                      f"[{Path(path).name}]")
-    cached.update(path=path, mtime=mtime, result=result)
-    return result
+    return _read_quality_matrix(_LITEBOX_QUALITY_GLOB,
+                                "integration-quality/1", "litebox")
+
+
+def _subprocess_quality() -> tuple[bool, float, str]:
+    # Symmetric measurement (wave-9 lane-2): subprocess is measured too,
+    # so key #3 compares measured-vs-measured. Changes nothing for
+    # generic tasks (0.453 < 0.626); makes router reasons honest.
+    return _read_quality_matrix(_SUBPROCESS_QUALITY_GLOB,
+                                "subprocess-quality/1", "subprocess")
 
 
 # ---------------------------------------------------------------- ranking
