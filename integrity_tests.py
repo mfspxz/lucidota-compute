@@ -148,9 +148,13 @@ check("stale receipt not replayable",
 
 # 12 — ledger.record stays backward compatible and chains the real ledger.
 import ledger as _ledger
+from ledger import request_hash_for as _rhf
 from contracts import Execution
+# The test execution carries real identity (request_hash) so the test
+# exercises the identity gate instead of tripping it.
 ex = _ledger.record(Execution(
     source_id="local-subprocess", status="success",
+    request_hash=_rhf("local-subprocess", "integrity-test-12"),
     configuration={"integrity_test": True},
     cost={"purpose": "integrity-test", "unit": "test"}))
 ok, bad = verify_chain(_ledger.LEDGER_PATH)
