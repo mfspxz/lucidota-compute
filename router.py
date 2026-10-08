@@ -52,8 +52,11 @@ POLICY = {
     "value_bar": 0.3,
     # Presumption bar/lift (burn policy, now expressed lexicographically
     # via waste avoidance + priority rather than EU boosts).
-    "latency_class": {  # documented estimates, not measurements
+    "latency_class": {  # documented estimates, not measurements —
+        # EXCEPT local/litebox-linux-userland, measured 2026-10-08
+        # (trivial executions 1-11ms via liteboxd; ENF/PERF bench)
         "local/local-subprocess": 0,
+        "local/litebox-linux-userland": 1,
         "ai-router/ai-router-free": 1,
         "nvidia/nvidia-nim-hosted": 2,
         "local/lucidota-agent": 3,
@@ -71,11 +74,11 @@ TASK_QUALITY_MAP = {
 }
 
 TASK_COMPAT = {
-    "inference": ("nvidia/", "ai-router/", "local/lucidota-agent"),
-    "reasoning": ("nvidia/", "ai-router/", "local/lucidota-agent"),
-    "retrieval": ("nvidia/", "ai-router/", "local/lucidota-agent"),
-    "debugging": ("nvidia/", "ai-router/", "local/lucidota-agent"),
-    "instruction": ("nvidia/", "ai-router/", "local/lucidota-agent"),
+    "inference": ("nvidia/", "ai-router/", "local/lucidota-agent", "gemini/"),
+    "reasoning": ("nvidia/", "ai-router/", "local/lucidota-agent", "gemini/"),
+    "retrieval": ("nvidia/", "ai-router/", "local/lucidota-agent", "gemini/"),
+    "debugging": ("nvidia/", "ai-router/", "local/lucidota-agent", "gemini/"),
+    "instruction": ("nvidia/", "ai-router/", "local/lucidota-agent", "gemini/"),
     "code_execution": ("local/",),
 }
 
@@ -615,7 +618,32 @@ def _dispatch_nvidia_model(model: str, prompt: str, payload: dict,
                         purpose=payload.get("purpose", "router-dispatched"),
                         task_class=task.task_class)
     except Exception as e:
+        from ledger import request_hash_for as _rhf
         ex = Execution(source_id="nvidia/nvidia-nim-hosted", status="error",
+                       request_hash=_rhf(
+                           f"router-fallback:nvidia/nvidia-nim-hosted:{model}",
+                           prompt),
+                       error=f"dispatch raised {type(e).__name__}: {e}")
+    ex.task_features = task
+    return ex
+
+
+def _dispatch_gemini_model(model: str, prompt: str, payload: dict,
+                           task: TaskFeatures) -> Execution:
+    """Dispatch to one Gemini model. RT-C5 normalization applied."""
+    sys.path.insert(0, str(CDIR / "adapters"))
+    import gemini as ad
+    try:
+        ex = ad.execute(model, prompt,
+                        max_tokens=payload.get("max_tokens", 512),
+                        purpose=payload.get("purpose", "router-dispatched"),
+                        task_class=task.task_class)
+    except Exception as e:
+        from ledger import request_hash_for as _rhf
+        ex = Execution(source_id="gemini/gemini-direct", status="error",
+                       request_hash=_rhf(
+                           f"router-fallback:gemini/gemini-direct:{model}",
+                           prompt),
                        error=f"dispatch raised {type(e).__name__}: {e}")
     ex.task_features = task
     return ex
@@ -638,6 +666,9 @@ def _dispatch(decision: RoutingDecision, task: TaskFeatures,
         sys.path.insert(0, str(CDIR / "adapters"))
         import ai_router as ad
         return ad.execute(prompt, model=payload.get("model", "openrouter/free"))
+    if provider == "gemini":
+        model = payload.get("model", "gemini-3.8-flash")
+        return _dispatch_gemini_model(model, prompt, payload, task)
     raise RuntimeError(f"no executor wired for {decision.chosen_source}")
 
 

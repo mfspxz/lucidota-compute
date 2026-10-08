@@ -153,16 +153,16 @@
         "measured": {
           "timeout_enforced_s": 300,
           "sleep_2s_returncode": 0,
-          "sleep_2s_elapsed_s": 2.004
+          "sleep_2s_elapsed_s": 2.005
         },
         "provenance": {
           "source": "empirical_probe",
           "confidence": 0.99,
-          "tested_at": "2026-10-07T18:39:27Z",
+          "tested_at": "2026-10-08T23:21:51Z",
           "environment": {},
           "evidence_ref": "adapters/subprocess_adapter.py:_sleep_probe",
           "verified_by": "registry",
-          "verified_at": "2026-10-07T19:19:24Z"
+          "verified_at": "2026-10-08T23:21:51Z"
         },
         "status": "PROVEN"
       },
@@ -172,13 +172,13 @@
         "provenance": {
           "source": "empirical_probe",
           "confidence": 0.99,
-          "tested_at": "2026-10-07T18:39:27Z",
+          "tested_at": "2026-10-08T23:21:51Z",
           "environment": {
             "version_string": "Python 3.12.3"
           },
           "evidence_ref": "adapters/subprocess_adapter.py:_python_probe",
           "verified_by": "registry",
-          "verified_at": "2026-10-07T19:19:24Z"
+          "verified_at": "2026-10-08T23:21:51Z"
         },
         "status": "PROVEN"
       },
@@ -188,25 +188,29 @@
         "provenance": {
           "source": "empirical_probe",
           "confidence": 0.99,
-          "tested_at": "2026-10-07T18:39:27Z",
+          "tested_at": "2026-10-08T23:21:51Z",
           "environment": {},
           "evidence_ref": "/proc/meminfo",
           "verified_by": "registry",
-          "verified_at": "2026-10-07T19:19:24Z"
+          "verified_at": "2026-10-08T23:21:51Z"
         },
         "status": "PROVEN"
       },
       "shell_execution": {
         "declared": true,
-        "measured": null,
+        "measured": {
+          "probe": "sleep 2",
+          "returncode": 0,
+          "elapsed_s": 2.005
+        },
         "provenance": {
           "source": "empirical_probe",
           "confidence": 0.99,
-          "tested_at": "2026-10-07T18:39:27Z",
+          "tested_at": "2026-10-08T23:21:51Z",
           "environment": {},
-          "evidence_ref": "sleep probe completed",
-          "verified_by": "",
-          "verified_at": ""
+          "evidence_ref": "adapters/subprocess_adapter.py:_sleep_probe",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T23:21:51Z"
         },
         "status": "PROVEN"
       }
@@ -231,294 +235,240 @@
       "successful_execution_rate": "unknown",
       "notes": "local; fails only on resource exhaustion or bad commands"
     },
-    "registered_at": "2026-10-07T18:39:27Z"
+    "registered_at": "2026-10-08T23:21:51Z"
   },
-  "ai-router/ai-router-free@worker-2026-10-07": {
+  "local/litebox-linux-userland@litebox main@9e8155f": {
     "identity": {
-      "source_id": "ai-router-free",
-      "provider_id": "ai-router",
-      "adapter_id": "adapters.ai_router",
-      "version": "worker-2026-10-07",
-      "endpoint": "https://ai-router.cutecity.workers.dev",
-      "hardware": "hosted (cloudflare worker)",
-      "runtime": "openai-compatible failover router",
+      "source_id": "litebox-linux-userland",
+      "provider_id": "local",
+      "adapter_id": "adapters.litebox",
+      "version": "litebox main@9e8155f",
+      "endpoint": "127.0.0.1 (liteboxd) or direct-backend",
+      "hardware": "local x86-64",
+      "runtime": "LiteBox linux_userland + governor enforcer shim",
       "model": "",
       "configuration": {},
       "region": "",
-      "availability_class": "free-tier"
+      "availability_class": "local"
     },
     "capabilities": {
-      "lane:gemini": {
-        "declared": {
-          "model": "gemini-2.5-flash",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 15
+      "sandboxed_execution": {
+        "declared": true,
+        "measured": {
+          "backend": "litebox-linux-userland",
+          "wave3_guests_run": 28,
+          "wave3_established": 18
         },
-        "measured": null,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-EXPERIMENT-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-RECEIPT-2026-10-08.json",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:groq": {
+      "fd_budget_enforced": {
         "declared": {
-          "model": "llama-3.3-70b-versatile",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 30
+          "budget": 64
         },
-        "measured": null,
+        "measured": {
+          "budget": 64,
+          "observed_emfile_at": 61,
+          "mechanism": "RLIMIT_NOFILE soft=hard (enforcer shim)"
+        },
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/ENFORCER-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/build/execution-backend/execution-backend/tests/enforcer.rs",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:mistral": {
+      "memory_budget_enforced": {
         "declared": {
-          "model": "mistral-small-latest",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 60
+          "budget_bytes": 536870912
         },
-        "measured": null,
+        "measured": {
+          "mapped_gib": 0,
+          "signal": "ENOMEM",
+          "mechanism": "RLIMIT_AS soft=hard (enforcer shim; cgroup v2 unavailable)"
+        },
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/ENFORCER-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/build/execution-backend/execution-backend/tests/enforcer.rs",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:zai": {
-        "declared": {
-          "model": "glm-4.7-flash",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 10
+      "network_deny_syscall_layer": {
+        "declared": "deny",
+        "measured": {
+          "mode": "seccomp-BPF denylist on runner",
+          "socket_family": "EPERM at syscall layer",
+          "guest_observed": "emulation: socket() succeeds in-guest, silently blackholed (NOT observable deny)"
         },
-        "measured": null,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/ENFORCER-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/build/execution-backend/execution-backend/tests/enforcer.rs",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:nvidia": {
+      "cpu_budget_enforced": {
         "declared": {
-          "model": "meta/llama-3.3-70b-instruct",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 40
+          "budget": "wall_time_secs"
         },
-        "measured": null,
+        "measured": {
+          "mechanism": "RLIMIT_CPU soft=hard",
+          "observed": "infinite burner SIGKILLed at budget (signal 9, no SIGXCPU stage)"
+        },
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/ENFORCER-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/build/execution-backend/execution-backend/tests/enforcer.rs",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:openrouter": {
-        "declared": {
-          "model": "openrouter/free",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 20
+      "wall_clock_kill": {
+        "declared": true,
+        "measured": {
+          "budget_ms": 5000,
+          "observed_kill_ms": 5008,
+          "case": "TCP connect hang killed at wall clock"
         },
-        "measured": null,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-EXPERIMENT-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/build/execution-backend/execution-backend/tests/litebox_real.rs",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:sambanova": {
-        "declared": {
-          "model": "Meta-Llama-3.3-70B-Instruct",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 15
+      "receipt_emission": {
+        "declared": "lucidota-receipt/1",
+        "measured": {
+          "envelope": "lucidota-receipt/1",
+          "chain_links_verified": 29,
+          "chain": "GENESIS->scenario intact"
         },
-        "measured": null,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-RECEIPT-2026-10-08.json",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "PROVEN"
       },
-      "lane:deepseek": {
-        "declared": {
-          "model": "deepseek-flash",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 30
-        },
-        "measured": null,
+      "process_spawn": {
+        "declared": null,
+        "measured": false,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-EXPERIMENT-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/LITEBOX-BOUNDARY-EVIDENCE-2026-10-08.md",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "DISPROVEN"
       },
-      "lane:github-models": {
-        "declared": {
-          "model": "openai/gpt-4o-mini",
-          "tier": "keyed",
-          "configured": false,
-          "healthy": false,
-          "rpmLimit": 10
-        },
-        "measured": null,
+      "network_egress": {
+        "declared": null,
+        "measured": false,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-EXPERIMENT-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/ENFORCER-2026-10-08.md",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
+        "status": "DISPROVEN"
       },
-      "lane:pollinations": {
-        "declared": {
-          "model": "openai",
-          "tier": "keyless",
-          "configured": true,
-          "healthy": true,
-          "rpmLimit": 30
+      "guest_virtual_fd_table": {
+        "declared": null,
+        "measured": {
+          "host_rlimit_nofile": 64,
+          "guest_observed_fds": 8192
         },
-        "measured": null,
         "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-10-08T22:35:32Z",
+          "environment": {
+            "litebox_rev": "main@9e8155f",
+            "south": "linux_userland (no TUN)"
+          },
+          "evidence_ref": "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/WAVE3-EXPERIMENT-2026-10-08.md+/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate/files/ENFORCER-2026-10-08.md",
+          "verified_by": "registry",
+          "verified_at": "2026-10-08T22:35:32Z"
         },
-        "status": "NOT_TESTED"
-      },
-      "lane:kilo": {
-        "declared": {
-          "model": "kilo-auto/free",
-          "tier": "keyless",
-          "configured": true,
-          "healthy": true,
-          "rpmLimit": 10
-        },
-        "measured": null,
-        "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
-        },
-        "status": "NOT_TESTED"
-      },
-      "lane:ovh": {
-        "declared": {
-          "model": "Qwen3.5-9B",
-          "tier": "keyless",
-          "configured": true,
-          "healthy": true,
-          "rpmLimit": 2
-        },
-        "measured": null,
-        "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
-        },
-        "status": "NOT_TESTED"
-      },
-      "lane:llm7": {
-        "declared": {
-          "model": "default",
-          "tier": "keyless",
-          "configured": true,
-          "healthy": false,
-          "rpmLimit": 2
-        },
-        "measured": null,
-        "provenance": {
-          "source": "declared",
-          "confidence": 0.5,
-          "tested_at": "2026-10-07T18:39:27Z",
-          "environment": {},
-          "evidence_ref": "https://ai-router.cutecity.workers.dev/health @ 2026-10-07T18:39:27Z",
-          "verified_by": "",
-          "verified_at": ""
-        },
-        "status": "NOT_TESTED"
+        "status": "DISPROVEN"
       }
     },
     "cost_dims": {
       "money": 0.0,
-      "unit": "router_call",
-      "quota": "per-lane rpm limits (declared)"
+      "unit": "sandboxed_execution",
+      "quota": "unlimited-local"
     },
     "authority": {
       "can_compute": true,
       "can_read": false,
       "can_write": false,
-      "can_execute": false,
+      "can_execute": true,
       "can_network": false,
       "can_modify": false,
       "can_delete": false,
@@ -527,8 +477,8 @@
     },
     "reliability": {
       "successful_execution_rate": "unknown",
-      "notes": "4/13 lanes healthy (keyless) per /health 2026-10-07; keyed lanes unconfigured"
+      "notes": "wave-3: 18/28 hostile cases established; 10 fail open (documented, not hidden)"
     },
-    "registered_at": "2026-10-07T18:39:27Z"
+    "registered_at": "2026-10-08T22:35:32Z"
   }
 }

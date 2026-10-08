@@ -83,10 +83,12 @@ def _measured_caps() -> dict[str, Capability]:
                               evidence_ref="/proc/meminfo"),
         status="PROVEN" if "mem_total_kb" in mem else "UNKNOWN")
     caps["shell_execution"] = Capability(
-        name="shell_execution", declared=True, measured=True,
+        name="shell_execution", declared=True,
+        measured={"probe": "sleep 2", "returncode": sl["returncode"],
+                  "elapsed_s": sl["elapsed_s"]},
         provenance=Provenance(source="empirical_probe", confidence=0.99,
-                              evidence_ref="sleep probe completed"),
-        status="PROVEN")
+                              evidence_ref="adapters/subprocess_adapter.py:_sleep_probe"),
+        status="PROVEN" if sl["returncode"] == 0 else "UNKNOWN")
     return caps
 
 
