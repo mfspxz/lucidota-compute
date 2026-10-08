@@ -120,10 +120,17 @@ def execute(command, timeout: int = DEFAULT_TIMEOUT_S) -> Execution:
     Status derives from the return code; stdout+stderr preserved raw.
     Records a universal Execution in the compute ledger.
     """
-    from ledger import record as ledger_record
+    from ledger import record as ledger_record, request_hash_for
     argv = shlex.split(command) if isinstance(command, str) else list(command)
+    # Identity gate (RT-2026-10-08-IDENT-1): every recorded execution must
+    # carry visible identity. Bind (source, command) deterministically;
+    # input_ref follows the adapter convention (cf. gemini.py).
+    cmd_str = command if isinstance(command, str) else " ".join(argv)
+    rh = request_hash_for(SOURCE_ID, cmd_str)
+    input_ref = f"command-sha256:{rh}"
     if not argv:
         ex = Execution(source_id=SOURCE_ID, status="invalid",
+                       request_hash=rh, input_ref=input_ref,
                        error={"message": "empty command"})
         ledger_record(ex)
         return ex
@@ -142,6 +149,7 @@ def execute(command, timeout: int = DEFAULT_TIMEOUT_S) -> Execution:
     lat = int((time.time() - t0) * 1000)
     ex = Execution(
         source_id=SOURCE_ID, status=status,
+        request_hash=rh, input_ref=input_ref,
         configuration={"argv": argv, "timeout_s": timeout},
         latency_ms=lat,
         cost={"unit": "cpu_ms", "cpu_ms": lat},

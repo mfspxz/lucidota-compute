@@ -14,6 +14,7 @@ from pathlib import Path
 CDIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CDIR))
 from contracts import Execution, TaskFeatures
+from ledger import request_hash_for as _rhf
 
 import governor as G
 import router
@@ -94,7 +95,11 @@ check("H impossible->NO_FEASIBLE_SOURCE", d.chosen_source is None,
       d.reason[:80])
 
 # I — NVIDIA failure: fallback + receipt + observation recorded.
+# The test execution carries real identity (request_hash) so the test
+# exercises the identity gate instead of tripping it.
 ex = Execution(source_id="nvidia/nvidia-nim-hosted@x", status="error",
+               request_hash=_rhf("nvidia/nvidia-nim-hosted@x",
+                                 "simulated 503"),
                error={"message": "simulated 503"})
 v = router.verify_execution(ex, "exact", {"passed": False})
 t = T("reasoning", 20000, extra={"purpose": "t", "value": 0.8})

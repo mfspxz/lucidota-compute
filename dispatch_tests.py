@@ -225,6 +225,20 @@ finally:
     _G.govern = _real_govern
     _court.FALSIFICATION_LEDGER = _real_ledger
 
+# (f) negative control: the identity gate still rejects unidentified
+# executions — the adapter/test fixes above must not have weakened it.
+from ledger import record as _ledger_record, UnidentifiedExecutionError
+from contracts import Execution as _Execution
+for _bad in ({"source_id": "   ", "request_hash": "abc"},
+             {"source_id": "x", "request_hash": "   "},
+             {"source_id": "x", "request_hash": ""}):
+    try:
+        _ledger_record(_Execution(status="error", **_bad))
+        check("negative: unidentified rejected", False,
+              f"recorded without identity: {_bad}")
+    except UnidentifiedExecutionError:
+        check("negative: unidentified rejected", True, "rejected")
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} dispatch tests pass")
