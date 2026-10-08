@@ -92,6 +92,55 @@ def _emit_envelope(rec: dict) -> dict:
         lk.close()
 
 
+FLOAT_TAG = "$float"
+
+
+def _encode_floats(obj):
+    """Recursively encode floats as tagged strings: float f -> {"$float": repr(f)}.
+
+    LEDGER-FLOAT-1 (2026-10-08): the envelope spec forbids floats absolutely
+    ("No floats, ever" — cross-implementation contract shared with the Rust
+    reference, RECEIPT-ENVELOPE.md), but TaskFeatures carries float fields
+    (precision_requirement etc.) and float values in extra/budget/cost.
+    record() used to crash in _emit_envelope with EnvelopeError.
+
+    Policy (decided 2026-10-08, ADR-FLOAT-1): canonical tagged encoding at
+    the record() boundary, BEFORE chaining, so the chained record and the
+    envelope payload are byte-identical and payload_hash covers exactly
+    what the ledger holds. repr() is the shortest round-trip form for IEEE
+    754 doubles, so decoding is exact. The tagged form (not a bare string)
+    keeps the encoding self-describing and unambiguous in arbitrary nests
+    like extra/cost, where the schema does not declare types.
+
+    Rejected alternative: rejection at record() time. Fail-closed, but it
+    would hard-fail the hot path — any real task with precision_requirement
+    > 0.0 could never be recorded. Encoding preserves the audit trail.
+
+    The envelope's own _reject_floats stays in place as backstop: if a raw
+    float ever reaches envelope.canonical, it still raises — the ledger is
+    asserting its encoding discipline, not relaxing the transport contract.
+    """
+    if isinstance(obj, float):
+        return {FLOAT_TAG: repr(obj)}
+    if isinstance(obj, dict):
+        return {k: _encode_floats(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_encode_floats(v) for v in obj]
+    return obj
+
+
+def _decode_floats(obj):
+    """Inverse of _encode_floats: {"$float": s} -> float(s). For readers
+    that need typed values back from stored records."""
+    if isinstance(obj, dict):
+        if set(obj.keys()) == {FLOAT_TAG} and isinstance(obj[FLOAT_TAG], str):
+            return float(obj[FLOAT_TAG])
+        return {k: _decode_floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_decode_floats(v) for v in obj]
+    return obj
+
+
 def _has_visible_identity(value: object) -> bool:
     """True iff value is a str containing at least one character that is
     neither whitespace nor a Unicode format character (Cf).
@@ -137,6 +186,7 @@ def record(execution: Execution) -> dict:
             "ledger.record: output without input_ref — provenance unbound, "
             "rejected at ingest")
     rec = execution.to_dict()
+    rec = _encode_floats(rec)  # LEDGER-FLOAT-1: canonical float encoding
     rec = integrity.append_chained(LEDGER_PATH, rec)
     _emit_envelope(rec)
     return rec

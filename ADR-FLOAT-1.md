@@ -1,0 +1,62 @@
+# ADR-FLOAT-1: Float serialization policy for ledger envelope transport
+
+Date: 2026-10-08. Decided by: ledger-float-1-design lane (wave-9).
+Finding: LEDGER-FLOAT-1 (OPEN, MEDIUM) in `falsification.jsonl`.
+
+## Context
+
+The receipt-envelope spec (`proof-ledger/RECEIPT-ENVELOPE.md`) forbids
+floats absolutely ("No floats, ever") — a cross-implementation contract
+shared with the Rust reference (`proof-ledger/rs/src/envelope.rs`),
+enforced by `envelope._reject_floats`. But `contracts.TaskFeatures`
+carries float fields (`precision_requirement`,
+`retrieval_requirement`, `code_requirement`, `tool_requirement`) and
+arbitrary float values in `extra`/`budget` (and `Execution.cost`).
+`ledger.record()` chained the raw record then crashed in
+`_emit_envelope` with `EnvelopeError` — any `execute_with_fallback`
+call with a real task (precision_requirement > 0.0) could never be
+recorded. Production burn lane uses `R.execute` (no task_features), so
+it had not hit this; the strategies test suite exposed it.
+
+## Decision
+
+Canonical tagged encoding at the `record()` boundary, BEFORE chaining:
+every float `f` becomes `{"$float": repr(f)}`, recursively, via
+`ledger._encode_floats`. Consequences:
+
+- The chained record and the envelope payload are the same object
+  graph; `payload_hash` covers exactly what the ledger holds.
+- `repr()` is the shortest round-trip form for IEEE 754 doubles, so
+  `_decode_floats` restores values exactly (verified: 0.75, 0.9, 1e300,
+  nan, inf).
+- The tagged form (not a bare string) is self-describing and
+  unambiguous in arbitrary nests (`extra`, `cost`), where the schema
+  does not declare types. A bare `"0.75"` string would be
+  indistinguishable from a genuine string on read-back.
+- The transport contract is untouched: `envelope.py` is unchanged and
+  `_reject_floats` remains as backstop — if a raw float ever reaches
+  `envelope.canonical`, it still raises. The ledger asserts its
+  encoding discipline; it does not relax the envelope.
+- NaN/±inf encode deterministically (`"nan"`, `"inf"`, `"-inf"`) as
+  strings; they are JSON-safe because they are strings, not numbers.
+
+## Rejected alternative
+
+Rejection at `record()` time (fail closed on float-bearing
+task_features). Rejected because it hard-fails the hot path: the
+common case (a real routing task with precision_requirement > 0.0)
+would raise instead of recording, silently (from the operator's view)
+dropping production executions from the audit trail. Encoding
+preserves the trail; the no-floats invariant still holds at the
+envelope layer.
+
+## Evidence
+
+`ledger_float_tests.py`: 14/14 green, including the failing-first
+reproduction of the exact crash input, exact round-trips, nested
+`extra`, nan/inf, non-float passthrough (int/bool/str/None, including
+the string `"0.75"` not being confused with the tag), envelope-backstop
+still rejecting raw floats, chained-record == envelope-payload, and
+envelope chain verification after float-bearing records. Regression:
+court_identity 35/35, envelope interop ALL OK, strategies 22/22,
+errors 18/18.
