@@ -50,6 +50,30 @@ dropping production executions from the audit trail. Encoding
 preserves the trail; the no-floats invariant still holds at the
 envelope layer.
 
+## Amendment 2026-10-08 (NIH-FIND-3 — decode-side tag-collision guard)
+
+The "unambiguous" claim above was overstated. A collision probe
+(`nih-find-3-float-tag` lane, wave-21) CONFIRMED: a legitimate user
+payload containing `{"$float": "3.14"}` as a genuine dict decodes to the
+float `3.14` — silent type corruption with no error. `{"$float":
+"not-a-float"}` raised a bare `ValueError` from `float()`, and
+float-parseable-but-non-repr-form strings (`"  3.5 "`, `"1e3"`) decoded
+silently.
+
+Fix landed (decode side only, `ledger._decode_floats`): a `{"$float":
+s}` dict decodes only when `s` parses as a float AND equals `repr(f)`.
+Anything else raises `FloatTagError` (a `ValueError` subclass)
+fail-closed instead of guessing. The envelope `_reject_floats`
+backstop is untouched.
+
+Residual honest gap: a user payload whose string is already repr-form
+(`{"$float": "3.14"}` meant as a dict) is byte-identical to an encoded
+float and still decodes to `3.14` — no decode-side check can
+distinguish intent. Readers that need to distinguish such dicts must
+escape them before `record()`. A future encode-side escape hatch is
+the clean fix; it is deferred because it would change the chained
+wire format.
+
 ## Evidence
 
 `ledger_float_tests.py`: 14/14 green, including the failing-first

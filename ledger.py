@@ -129,12 +129,51 @@ def _encode_floats(obj):
     return obj
 
 
+class FloatTagError(ValueError):
+    """Raised when a {"$float": s} dict cannot be decoded fail-closed.
+
+    NIH-FIND-3 (2026-10-08): the tagged encoding has no structural
+    collision guard — a legitimate payload dict {"$float": s} is
+    indistinguishable from an encoded float at the byte level. Decode
+    therefore validates strictly: s must parse as a float AND be
+    exactly repr(f). Anything else raises here instead of guessing.
+    """
+
+
 def _decode_floats(obj):
-    """Inverse of _encode_floats: {"$float": s} -> float(s). For readers
-    that need typed values back from stored records."""
+    """Inverse of _encode_floats: {"$float": s} -> float(s), strictly.
+
+    Tag-collision guard (NIH-FIND-3): the tag fires only when s is the
+    exact repr() form _encode_floats would have emitted. A string that
+    float() parses but repr() never emits ("1e3", "  3.5 ") is not a
+    legitimate encoding and raises FloatTagError — as does a non-float
+    string ("not-a-float"), which previously escaped as a bare
+    ValueError from float().
+
+    Residual honest gap: a legitimate user payload whose string is
+    already repr-form, e.g. {"$float": "3.14"} meant as a dict, still
+    decodes to 3.14 — it is byte-identical to an encoded float and no
+    decode-side check can tell intent apart. Readers that need to
+    distinguish must escape such dicts before record() (see
+    ADR-FLOAT-1 amendment).
+    """
     if isinstance(obj, dict):
         if set(obj.keys()) == {FLOAT_TAG} and isinstance(obj[FLOAT_TAG], str):
-            return float(obj[FLOAT_TAG])
+            s = obj[FLOAT_TAG]
+            try:
+                f = float(s)
+            except ValueError:
+                raise FloatTagError(
+                    f"ledger: $float tag value {s!r} does not parse as a "
+                    "float — refusing to guess (NIH-FIND-3 tag-collision guard)"
+                )
+            if repr(f) != s:
+                raise FloatTagError(
+                    f"ledger: $float tag value {s!r} is not repr-form "
+                    f"(repr() gives {repr(f)!r}) — refusing to guess "
+                    "(NIH-FIND-3 tag-collision guard)"
+                )
+            return f
         return {k: _decode_floats(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_decode_floats(v) for v in obj]

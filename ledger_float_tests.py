@@ -144,6 +144,54 @@ rec9 = ledger.record(Execution(execution_id="ex-float-plain",
 check("FLOAT-1n plain execution unaffected",
       rec9["task_features"] is None and rec9["status"] == "success")
 
+# 10. NIH-FIND-3 (2026-10-08): $float tag-collision guard on the decode
+#     side. A {"$float": s} dict decodes only when s is the exact repr()
+#     form _encode_floats would have emitted; anything else raises
+#     FloatTagError fail-closed instead of guessing.
+
+# 10a. Non-float strings raise FloatTagError (not a bare ValueError).
+try:
+    ledger._decode_floats({"$float": "not-a-float"})
+    check("FLOAT-3a garbage string raises FloatTagError", False, "no raise")
+except ledger.FloatTagError:
+    check("FLOAT-3a garbage string raises FloatTagError", True)
+except Exception as e:  # noqa: BLE001
+    check("FLOAT-3a garbage string raises FloatTagError", False,
+          f"wrong exception: {type(e).__name__}")
+
+# 10b. float-parseable but non-repr-form strings raise (repr() never
+#     emits these, so they cannot be legitimate encodings).
+for bad in ("  3.5 ", "1e3", "+3.5", "1_000", "0x10"):
+    try:
+        ledger._decode_floats({"$float": bad})
+        check(f"FLOAT-3b non-repr-form {bad!r} raises", False, "no raise")
+    except ledger.FloatTagError:
+        check(f"FLOAT-3b non-repr-form {bad!r} raises", True)
+
+# 10c. Legitimate repr-form encodings still decode exactly (incl. nan/inf
+#     and negative zero — all verified round-trips from _encode_floats).
+_rt_vals = [0.75, 1e300, -0.0, float("nan"), float("inf"), float("-inf")]
+_rt_ok = True
+for v in _rt_vals:
+    got = ledger._decode_floats(ledger._encode_floats(v))
+    _rt_ok &= (got == v) or (math.isnan(got) and math.isnan(v))
+check("FLOAT-3c legit encodings decode exactly", _rt_ok,
+      "round-trip broken")
+
+# 10d. Encode→decode round-trip is intact for nested payloads.
+nested = {"extra": {"score": 0.9}, "budget": {"cap": 1e300}}
+check("FLOAT-3d nested round-trip intact",
+      ledger._decode_floats(ledger._encode_floats(nested)) == nested)
+
+# 10e. Non-triggering shapes still pass through untouched.
+check("FLOAT-3e multi-key dict not treated as tag",
+      ledger._decode_floats({"$float": "x", "other": 1})
+      == {"$float": "x", "other": 1})
+check("FLOAT-3f non-str tag value passes through",
+      ledger._decode_floats({"$float": 3.5}) == {"$float": 3.5})
+check("FLOAT-3g FloatTagError is a ValueError subclass",
+      issubclass(ledger.FloatTagError, ValueError))
+
 print()
 n_pass = sum(1 for r_, _, _ in results if r_ == PASS)
 print(f"{n_pass}/{len(results)} ledger-float regression tests pass")
