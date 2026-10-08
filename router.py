@@ -753,40 +753,56 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
     executions = [primary_ex]
     secondary_rec = None
 
+    # IV-2026-10-08-UNREG-SRC-1: a strategy may propose a panel for a
+    # source the registry no longer knows (stale decision, concurrent
+    # registry rewrite). Indexing sources[k] raised a bare KeyError.
+    # Fail closed instead: unknown candidates are recorded honestly
+    # and skipped; if none remain, the secondary is UNAVAILABLE, not
+    # attempted.
+    unregistered_candidates = []
     if primary_ex.status == "success":
         cands = [k for k in decision.feasible_sources
                  if not k.startswith("nvidia/")
                  and not k.startswith("local/lucidota-agent")]
         if cands:
             sources = reg.load()
-            second_key = sorted(
-                cands,
-                key=lambda k: _rank_key(task, k, sources[k], quota,
-                                       "single", policy))[0]
-            try:
-                d2 = RoutingDecision(
-                    task_features=task, feasible_sources=[second_key],
-                    infeasible={}, chosen_source=second_key, strategy="single",
-                    reason=f"cross-check independent attempt: {second_key}")
-                secondary_ex = _dispatch(d2, task, prompt, payload)
-                secondary_ex.task_features = task
-            except Exception as e:
-                secondary_ex = Execution(
-                    source_id=second_key, status="error",
-                    error=f"cross-check dispatch raised "
-                          f"{type(e).__name__}: {e}")
-                secondary_ex.task_features = task
-            executions.append(secondary_ex)
-            secondary_rec = {"source": second_key,
-                             "execution_id": secondary_ex.execution_id,
-                             "status": secondary_ex.status}
-            if secondary_ex.status == "success":
-                cmp = compare_outputs(_read_output_text(primary_ex),
-                                      _read_output_text(secondary_ex))
-                verdict = cmp["verdict"]
-                diff = cmp["diff_summary"]
+            unregistered_candidates = [k for k in cands if k not in sources]
+            known = [k for k in cands if k in sources]
+            if not known:
+                verdict, diff = "SECONDARY_UNAVAILABLE", ""
             else:
-                verdict, diff = "SECONDARY_FAILED", ""
+                second_key = sorted(
+                    known,
+                    key=lambda k: _rank_key(task, k, sources[k], quota,
+                                           "single", policy))[0]
+                try:
+                    d2 = RoutingDecision(
+                        task_features=task, feasible_sources=[second_key],
+                        infeasible={}, chosen_source=second_key,
+                        strategy="single",
+                        reason=f"cross-check independent attempt: {second_key}")
+                    secondary_ex = _dispatch(d2, task, prompt, payload)
+                    secondary_ex.task_features = task
+                except Exception as e:
+                    from ledger import request_hash_for as _rhf
+                    secondary_ex = Execution(
+                        source_id=second_key, status="error",
+                        request_hash=_rhf("router-fallback", second_key,
+                                          prompt),
+                        error=f"cross-check dispatch raised "
+                              f"{type(e).__name__}: {e}")
+                    secondary_ex.task_features = task
+                executions.append(secondary_ex)
+                secondary_rec = {"source": second_key,
+                                 "execution_id": secondary_ex.execution_id,
+                                 "status": secondary_ex.status}
+                if secondary_ex.status == "success":
+                    cmp = compare_outputs(_read_output_text(primary_ex),
+                                          _read_output_text(secondary_ex))
+                    verdict = cmp["verdict"]
+                    diff = cmp["diff_summary"]
+                else:
+                    verdict, diff = "SECONDARY_FAILED", ""
         else:
             verdict, diff = "NO_SECONDARY", ""
     else:
@@ -797,6 +813,7 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
                         "status": primary_ex.status},
             "secondary": secondary_rec,
             "executions": executions,
+            "unregistered_candidates": unregistered_candidates,
             "verdict": verdict, "diff_summary": diff,
             "output_text": _read_output_text(primary_ex)
                            if primary_ex.status == "success" else "",

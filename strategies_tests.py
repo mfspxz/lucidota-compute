@@ -8,6 +8,7 @@ Run: python3 strategies_tests.py
 from __future__ import annotations
 
 import json
+import hashlib
 import sys
 import tempfile
 import time
@@ -35,9 +36,13 @@ _counter = [0]
 
 
 def make_ex(source_id, text=None, status="success"):
-    """Stub execution with persisted raw output, like the real adapters."""
+    """Stub execution with persisted raw output, like the real adapters.
+    Carries identity (RT-2026-10-08-IDENT-1) so fixtures stay gate-compliant."""
     _counter[0] += 1
-    ex = Execution(source_id=source_id, status=status)
+    rh = hashlib.sha256(
+        f"strategies-test\x00{source_id}\x00{_counter[0]}".encode()).hexdigest()
+    ex = Execution(source_id=source_id, status=status, request_hash=rh,
+                   input_ref=f"test-prompt-sha256:{rh}")
     if text is not None and status == "success":
         p = RAW / f"test-{_counter[0]}.txt"
         p.write_text(text)
@@ -398,6 +403,58 @@ try:
           f"verdict={r['verdict']} out={r['output_text']!r}")
 finally:
     router.CAPABILITY_JSON = _saved_cap_json
+    unstub_all()
+
+# =====================================================================
+# 13. cross_check with a secondary candidate absent from the registry —
+# IV-2026-10-08-UNREG-SRC-1: fail closed with an honest verdict, never a
+# bare KeyError. Hermetic: the registry is stubbed, no real registry read.
+GHOST = "ghost/ghost-source@v1"
+stub("_nvidia_models_for", lambda task, src: ["m/a"])
+stub("_dispatch_nvidia_model",
+     lambda model, prompt, payload, task: make_ex(NV, text="CC SAME"))
+stub("_rank_key", lambda *a: (0,))
+stub("reg", SimpleNamespace(load=lambda: {NV: fake_source()}))
+try:
+    d = RoutingDecision(task_features=TASK,
+                        feasible_sources=[NV, GHOST],
+                        infeasible={}, chosen_source=NV,
+                        strategy="cross_check", reason="test")
+    r = router.execute_cross_check(d, TASK, "prompt", {},
+                                   {"utilization": 0.1}, router.POLICY)
+    check("CC-4 unregistered secondary fails closed, no KeyError",
+          r["verdict"] == "SECONDARY_UNAVAILABLE"
+          and r["secondary"] is None
+          and GHOST in r["unregistered_candidates"]
+          and r["output_text"] == "CC SAME"
+          and len(r["executions"]) == 1,
+          f"verdict={r['verdict']} unreg={r['unregistered_candidates']}")
+finally:
+    unstub_all()
+
+# Mixed: one known + one ghost -> ghost skipped and recorded,
+# the known candidate still cross-checked.
+stub("_nvidia_models_for", lambda task, src: ["m/a"])
+stub("_dispatch_nvidia_model",
+     lambda model, prompt, payload, task: make_ex(NV, text="CC SAME"))
+stub("_rank_key", lambda *a: (0,))
+stub("reg", SimpleNamespace(load=lambda: {NV: fake_source(),
+                                          AR: fake_source()}))
+stub("_dispatch",
+     lambda decision, task, prompt, payload: make_ex(AR, text="CC SAME"))
+try:
+    d2 = RoutingDecision(task_features=TASK,
+                         feasible_sources=[NV, AR, GHOST],
+                         infeasible={}, chosen_source=NV,
+                         strategy="cross_check", reason="test")
+    r2 = router.execute_cross_check(d2, TASK, "prompt", {},
+                                    {"utilization": 0.1}, router.POLICY)
+    check("CC-5 mixed known/ghost: ghost skipped, known cross-checked",
+          r2["verdict"] == "AGREE"
+          and r2["secondary"]["source"] == AR
+          and GHOST in r2["unregistered_candidates"],
+          f"verdict={r2['verdict']} secondary={r2['secondary']}")
+finally:
     unstub_all()
 
 print()
