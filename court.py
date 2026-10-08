@@ -346,14 +346,15 @@ def record_falsification(claim_id: str, attack_id: str, attacker: str,
            "method": method, "observed_result": observed_result,
            "severity": severity, "evidence": evidence, "status": status,
            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    # Chain into the tamper-evident log (war-001-c1).
-    try:
-        import integrity as _integrity
-        return _integrity.append_chained(FALSIFICATION_LEDGER, rec)
-    except Exception:
-        with open(FALSIFICATION_LEDGER, "a") as f:
-            f.write(json.dumps(rec) + "\n")
-        return rec
+    # Chain into the tamper-evident log (war-001-c1). ALL appends go
+    # through the locked chained path. There is deliberately NO unchained
+    # fallback: a raw write after chain start breaks verify_chain
+    # (unchained records are legal only before the chain starts), and it
+    # bypasses the inter-process lock. If append_chained raises, the
+    # exception propagates (fail-closed) rather than silently corrupting
+    # the chain. (TOCTOU fix, wave-18.)
+    import integrity as _integrity
+    return _integrity.append_chained(FALSIFICATION_LEDGER, rec)
 
 
 def falsifications(claim_id: str | None = None,
