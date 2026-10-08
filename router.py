@@ -268,7 +268,63 @@ def _measured_quality_score(source_key: str, task: TaskFeatures, source) -> tupl
         if best >= 0:
             return True, best, note
         return False, 0.0, "no quality data"
+    # P2 (2026-10-08, Zack's explicit call): the LiteBox integration-quality
+    # matrix feeds this same key — same epistemology as the NVIDIA cells.
+    # effective = overall score x UNKNOWN reliability factor (no separate
+    # reliability measurement exists yet). CONSEQUENCE, named explicitly:
+    # key #3 sorts before the latency key, so measured evidence outranks
+    # UNKNOWN — the generic-task default flips from subprocess to LiteBox.
+    if source_key.startswith("local/litebox-"):
+        return _litebox_integration_quality()
     return False, 0.0, "no quality data"
+
+
+# P2 cache: the matrix is re-read only when the file changes.
+_litebox_quality_cache: dict = {"path": None, "mtime": None, "result": None}
+
+_LITEBOX_QUALITY_GLOB = (
+    "/home/hatch/workspace/goals/litebox-library-os-organelle-execution-substrate"
+    "/files/integration-quality-live-*.json")
+
+
+def _litebox_integration_quality() -> tuple[bool, float, str]:
+    """Read the latest live integration-quality matrix. Returns
+    (has_evidence, effective_quality, note). Any problem -> no evidence,
+    never a fabricated number."""
+    import glob
+    files = sorted(glob.glob(_LITEBOX_QUALITY_GLOB))
+    if not files:
+        return False, 0.0, "no integration-quality matrix"
+    path = files[-1]
+    try:
+        mtime = Path(path).stat().st_mtime
+    except OSError:
+        return False, 0.0, "matrix unreadable"
+    cached = _litebox_quality_cache
+    if cached["path"] == path and cached["mtime"] == mtime:
+        return cached["result"]
+    try:
+        m = json.loads(Path(path).read_text())
+    except Exception as e:
+        result = (False, 0.0, f"matrix parse failed: {e}")
+        cached.update(path=path, mtime=mtime, result=result)
+        return result
+    if m.get("schema") != "integration-quality/1":
+        result = (False, 0.0, "matrix schema mismatch")
+    elif not m.get("run_valid") or not m.get("canaries_pass"):
+        result = (False, 0.0, "matrix run invalid or canaries failed")
+    else:
+        score = (m.get("overall") or {}).get("score")
+        if not isinstance(score, (int, float)) or not 0 <= score <= 1:
+            result = (False, 0.0, "matrix score missing/out of range")
+        else:
+            eff = score * UNKNOWN_RELIABILITY_FACTOR
+            result = (True, eff,
+                      f"litebox integration-quality {score:.3f} x reliability "
+                      f"UNKNOWN ({UNKNOWN_RELIABILITY_FACTOR}) = {eff:.3f} "
+                      f"[{Path(path).name}]")
+    cached.update(path=path, mtime=mtime, result=result)
+    return result
 
 
 # ---------------------------------------------------------------- ranking
