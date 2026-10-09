@@ -1,5 +1,9 @@
 """Gemini independent review pass for the 11 governor gates.
 
+Depenaudit H-2 (2026-10-09): OPT-IN RED-TEAM ONLY. This is the slowest,
+flakiest link in the review chain — it MUST NEVER gate a release. The
+script refuses to run unless GEMINI_REDTEAM_OPTIN=1 is set explicitly.
+
 Routes through adapters/gemini.py (10 RPM hard ceiling via gemini_rpm;
 we sleep 7s between calls -> ~8.5 RPM, just under the ceiling).
 Each gate gets its own adversarial prompt: different cognition on the
@@ -11,6 +15,12 @@ import json
 import sys
 import time
 from pathlib import Path
+
+# H-2 guard: opt-in red-team only, never a release gate.
+if __name__ == "__main__" and __import__("os").environ.get("GEMINI_REDTEAM_OPTIN") != "1":
+    print("gemini_gate_review.py is OPT-IN red-team only (depenaudit H-2).")
+    print("Set GEMINI_REDTEAM_OPTIN=1 to run it. It never gates a release.")
+    sys.exit(2)
 
 CDIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CDIR))
