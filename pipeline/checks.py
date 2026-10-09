@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -136,6 +137,12 @@ class CheckResult:
         for key, value in self.measured.items():
             if isinstance(value, int) and not isinstance(value, bool):
                 assert_i64(f"measured[{key!r}]", value)
+            elif isinstance(value, float) and not math.isfinite(value):
+                # inf/nan serialize as Infinity/NaN: invalid JSON, which
+                # would corrupt the append-only JSONL receipt contract.
+                raise ValueError(
+                    f"measured[{key!r}]: non-finite float would emit invalid JSON"
+                )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

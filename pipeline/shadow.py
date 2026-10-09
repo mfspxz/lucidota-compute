@@ -75,6 +75,15 @@ DIVERGENCES = (MATCH, ORDER_DIFF, PROVIDER_DIFF,
                UNPLANNED_DISPATCH, PLAN_UNEXECUTED)
 
 
+class ShadowError(ValueError):
+    """Fail-closed shadow verification error.
+
+    Subclasses ValueError so existing handlers keep catching it; the
+    distinct type names the failure as a verification verdict, never a
+    raw codec accident.
+    """
+
+
 def _now(now_fn=None) -> datetime:
     if now_fn is not None:
         return now_fn()
@@ -441,10 +450,18 @@ def verify_receipts(receipts_path: Path = RECEIPTS_PATH) -> dict:
     envs = []
     try:
         with open(receipts_path, encoding="utf-8") as fh:
-            for line in fh:
+            for lineno, line in enumerate(fh, 1):
                 line = line.strip()
                 if line:
-                    envs.append(json.loads(line))
+                    try:
+                        envs.append(json.loads(line))
+                    except ValueError:
+                        # A corrupt line is a verification failure, not a
+                        # skipped row: fail closed with a verification
+                        # verdict, never a raw JSONDecodeError.
+                        raise ShadowError(
+                            f"corrupt shadow receipt line {lineno}: "
+                            "verification failed")
     except OSError:
         return {"receipts": 0, "verified": True}
     _envelope.verify_chain(envs)

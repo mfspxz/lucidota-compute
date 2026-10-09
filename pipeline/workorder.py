@@ -445,13 +445,12 @@ def parse_workorder(
         if _RE_GOAL_LIKE.match(line):
             errors.append(f"workorder: malformed goal header {stripped!r}")
             continue
-        if current is None:
-            # Stray line after the rules section that is not a goal.
-            if _RE_HEADER_LIKE.match(stripped):
-                errors.append(f"workorder: unknown section header {stripped!r}")
-            else:
-                errors.append(f"workorder: unexpected line {stripped!r}")
-            continue
+        # NOTE: `current` cannot be None here. The rules loop breaks only on
+        # a _RE_GOAL match without consuming it, so the goals loop always
+        # processes a valid goal header first (every gm-branch path assigns
+        # `current`). The old `if current is None` stray-line branch was dead
+        # code and is removed; stray lines before the first goal surface as
+        # "malformed rule line" from the rules loop instead.
         # Inside a goal: trailers or body.
         tm = _RE_TRAILER_KEY.match(stripped)
         if tm:
