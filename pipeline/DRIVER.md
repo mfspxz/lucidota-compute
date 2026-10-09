@@ -1,0 +1,156 @@
+# pipeline.driver — batch-compile pipeline driver
+
+The missing keystone of `~/workspace/compute/pipeline/`. One command takes a
+plain-text work-order file and executes it end-to-end:
+
+```
+parse -> partition -> assign -> schedule -> dispatch -> tier checks -> receipts
+```
+
+Work order: `~/workspace/batch-compile/driver.work-order.txt` (Goals 1–8).
+Tests: `driver_test.py` (30 tests). Lane modules reused, not reinvented:
+`driver_dispatch.py` (Goal 3), `driver_guards.py` (Goals 4–5).
+
+## Quick start
+
+From `~/workspace/compute`:
+
+```bash
+# 1. Plan only — no dispatch, no provider calls, no quota spend
+python3 -m pipeline.driver ~/workspace/batch-compile/driver.work-order.txt --dry-run
+
+# 2. Shadow run — full dispatch loop through the fake adapter (0 provider
+#    calls), writes shadow-would-dispatch.jsonl + sealed run receipt
+python3 -m pipeline.driver ~/workspace/batch-compile/driver.work-order.txt --shadow
+
+# 3. Live run — full dispatch through an INJECTED provider adapter
+python3 - <<'EOF'
+import sys; sys.path.insert(0, ".")
+from pathlib import Path
+from pipeline import driver
+from my_adapters import MyProviderAdapter   # implements adapter.execute(envelope) -> dict
+wo = Path("work-order.txt")
+args = driver.parse_args(["work-order.txt", "--live", "--run-dir", "runs/live1"])
+rc = driver.run_exec(args, "live", wo, wo.read_bytes(),
+                     adapter=MyProviderAdapter())
+sys.exit(rc)
+EOF
+```
+
+`--live` with `adapter=None` is a **plain error, exit 1** — the driver never
+silently downgrades a live run to a dry run.
+
+## Modes
+
+| Mode | Dispatch | Provider calls | Quota | Receipt |
+|---|---|---|---|---|
+| `--dry-run` | none | 0 | nothing reserved | sealed, zero attempts |
+| `--shadow` | `FakeAdapter` (synthetic artifacts) | 0 | real reserve/release per dispatch | sealed + `shadow-would-dispatch.jsonl` |
+| `--live` | injected adapter (required) | via your adapter | real reserve/reconcile per dispatch | sealed |
+
+Exactly one mode flag is required (else exit 2).
+
+## Flags
+
+```
+python3 -m pipeline.driver WORK_ORDER (--dry-run | --shadow | --live)
+    [--provider NAME] [--run-dir DIR] [--timeout-secs N] [--max-attempts N]
+```
+
+- `--provider` — override the provider for every tier in the plan.
+- `--run-dir` — run directory (default `./runs/<run_id>`).
+- `--timeout-secs` — per-unit timeout, default 300 (must be > 0).
+- `--max-attempts` — attempts per unit before dead-letter, default 3 (must be > 0).
+
+Exit codes: **0** success (the run completed its rules — dead letters and
+blocked units are terminal outcomes, not run failures), **1** run failed
+(malformed work order, guard trip aborting dispatch, adapter missing in
+`--live`, unexpected error), **2** usage error.
+
+## What a run does (shadow/live)
+
+1. **Plan** — `parse_workorder -> validate_parsed -> partition_checklist ->
+   group_related -> assemble_t1_kit -> assign_tiered -> schedule_order`,
+   with the lane-B contract: `assignment_id = unit_id / bundle_id` on the
+   raw partition envelopes. Planning reserves nothing (dry coordinator);
+   quota is reserved per dispatch.
+2. **Dispatch loop** — for each scheduled allocation in `schedule_order`
+   (T3 units first, T2 when its T3 refs are terminal, T1 when its T2 refs
+   are terminal *and* evidence has accumulated):
+   - quota guard `reserve_for_dispatch` with a deterministic idempotency key;
+   - `dispatch_plan` (one allocation) → worker attempt + envelope-sealed
+     receipt → artifact in `<run-dir>/artifacts/<task_id>/`;
+   - tier check (`run_tier_check`): T3 completion, T2 consistency, T1 coherence;
+   - fixed retry loop (`RetryLoop`, bounded by `--max-attempts`): check/dispatch
+     failure → `retry_at_tail` (requeued at the tail, never head-of-line) →
+     exhaustion → `dead-letter.jsonl` + sealed dead-letter receipt;
+     tier-1 failure → `blocked` (dependents stopped, never silently retried);
+   - `reconcile` (completed dispatch) or `release` (failed dispatch).
+3. **Guard trip** — band pause (NVIDIA utilization ≥ 0.55), quota refusal, or
+   unmeasured pool → dispatch stops, completed work is kept, run receipt and
+   report record the trip, exit 1.
+
+## Quota guards
+
+- Pools are seeded (`QUOTA-SEEDS.md`): NVIDIA 39 RPM (**policy** ceiling —
+  schedule sustainably below), Gemini 10 RPM (**measured**). TPM/concurrency
+  are UNMEASURED → refused `NO_MEASURED_EVIDENCE`, never invented.
+- NVIDIA burn guard: dispatch pauses at utilization ≥ 0.55 with a plain
+  message. Double-spend refused (`BUDGET_EXCEEDED`); repeated idempotency
+  keys dedup to the existing reservation.
+- Every mutation and refusal is appended to `<run-dir>/quota.jsonl`.
+
+## Receipt format
+
+`<run-dir>/run-receipt.json` (schema `lucidota-sched/1#run-receipt`):
+
+- `run_id`, `work_order_id`, `work_order_sha256`, `mode`, `provider`
+- `plan` — goal/unit/bundle/kit counts, refusals, dry quota request count
+- `attempts[]` — `task_id`, `tier`, `attempt`, `terminal_state`,
+  `receipt_id`, `receipt_digest`, the full embedded `attempt_receipt`,
+  `failure_reason`
+- `checks[]` — `task_id`, `tier`, `op`, `outcome` (pass/fail/unknown),
+  `evidence_refs`, `measured`
+- `dead_letters[]` — with sealed dead-letter receipts
+- `blocked[]`, `guard_trips[]`, `quota.used` per provider
+- `started_at` / `finished_at` / `wall_seconds`, `aborted`
+- `seal` — **sha256 chain over the attempt receipts in dispatch order**
+
+Verify by recomputation (no trust required):
+
+```bash
+cd ~/workspace/compute/pipeline && python3 - <<'EOF'
+import json, sys; sys.path.insert(0, ".")
+import driver
+r = json.load(open("runs/<run_id>/run-receipt.json"))
+print("violations:", driver.verify_run_receipt(r))  # [] = valid
+EOF
+```
+
+Any tamper — edited receipt, reordered attempts, forged digest — is
+reported as a violation, never silently accepted.
+
+## Report
+
+`<run-dir>/report.json` plus a human-readable printout to stdout: totals
+(planned / dispatched / attempts / completed / failed / dead-letter /
+blocked / checks pass-fail), per-tier breakdown, quota used, wall-clock,
+receipt path, dead letters, blocked units, guard trips.
+
+## Run directory layout
+
+```
+<run-dir>/
+  run-receipt.json            # sealed run receipt
+  report.json                 # final report
+  shadow-would-dispatch.jsonl # shadow mode: what would have dispatched
+  dead-letter.jsonl           # exhausted units (empty file if none)
+  quota.jsonl                 # quota mutations + refusals
+  artifacts/<task_id>/        # per-attempt artifact files
+```
+
+## Dry-run output
+
+`--dry-run` prints the plan (run id, work-order sha256, T3/T2/T1 counts,
+the scheduled order with providers and dependencies, dispatchable-at-t=0
+projection) and writes a sealed run receipt + report with zero attempts.

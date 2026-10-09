@@ -174,13 +174,18 @@ def test_dryrun_real_workorder_exits_0(capsys):
 
 # -- not-implemented modes (lane B extends these) ----------------------
 
-def test_shadow_stub_exits_1(capsys):
-    assert driver.main(["--shadow", REAL_WO]) == 1
+def test_shadow_stub_exits_1(tmp_path, capsys):
+    # Goal 6 (integration lane) superseded the lane-A stub: --shadow now
+    # runs the full fake-adapter dispatch loop and exits 0.
+    rc = driver.main(["--shadow", REAL_WO, "--run-dir",
+                      str(tmp_path / "runs")])
+    assert rc == 0
     out = capsys.readouterr()
-    assert "not implemented" in out.err
+    assert "per-tier:" in out.out
 
 
 def test_live_stub_exits_1(capsys):
+    # Goal 6: --live with no injected adapter is a plain error, exit 1.
     assert driver.main(["--live", REAL_WO]) == 1
     out = capsys.readouterr()
-    assert "not implemented" in out.err
+    assert "adapter" in out.err

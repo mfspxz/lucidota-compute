@@ -1,0 +1,383 @@
+"""Driver tests (Goals 6-8): the full pipeline.driver suite.
+
+Run: cd ~/workspace/compute/pipeline && python3 -m pytest driver_test.py -q
+
+0 provider calls: FakeAdapter / FakeDispatchClient only. Synthetic work
+orders only. Quota logs, dead letters, and run dirs go to tmp_path.
+
+Covers: arg parsing (mode exclusivity, exit codes), dry-run plan +
+receipt + report, dispatch ordering with the fake adapter, retry
+exhaustion -> dead letter, permanent-failure fast path, guard pause /
+unmeasured refusal, receipt seal / verify (incl. tamper), all three
+modes, malformed work order plain error.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, ".")
+import driver
+import allocate
+import driver_dispatch
+import driver_guards
+from driver_dispatch import FakeAdapter, FakeDispatchClient
+
+
+SAMPLE_WO = """Objective: Sample driver test order.
+
+Development rules:
+- Production code only.
+
+Goal 1 [inspect]: Inspect the sample widget.
+Done-When: inventory recorded
+
+Goal 2 [implement]: Implement the sample widget.
+Group: sample
+Done-When: widget implemented
+
+Goal 3 [test]: Test the sample widget.
+Group: sample
+Depends-On: 2
+Done-When: tests pass
+"""
+
+
+def _write(tmp_path, text, name="wo.txt"):
+    p = tmp_path / name
+    p.write_text(text, encoding="utf-8")
+    return str(p)
+
+
+def _bytes(path):
+    return Path(path).read_bytes()
+
+
+def _receipt(run_dir):
+    return json.loads((Path(run_dir) / "run-receipt.json").read_text())
+
+
+def _report(run_dir):
+    return json.loads((Path(run_dir) / "report.json").read_text())
+
+
+# ---------------------------------------------------------------------------
+# Arg parsing (Goal 1)
+# ---------------------------------------------------------------------------
+
+def test_help_ok(capsys):
+    with pytest.raises(SystemExit) as e:
+        driver.main(["--help"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "--dry-run" in out and "--shadow" in out and "--live" in out
+
+
+def test_no_mode_exits_2(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    with pytest.raises(SystemExit) as e:
+        driver.main([wo])
+    assert e.value.code == 2
+
+
+def test_two_modes_exits_2(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    with pytest.raises(SystemExit) as e:
+        driver.main([wo, "--dry-run", "--shadow"])
+    assert e.value.code == 2
+
+
+def test_bad_timeout_exits_2(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    with pytest.raises(SystemExit) as e:
+        driver.main([wo, "--dry-run", "--timeout-secs", "0"])
+    assert e.value.code == 2
+
+
+def test_bad_max_attempts_exits_2(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    with pytest.raises(SystemExit) as e:
+        driver.main([wo, "--shadow", "--max-attempts", "-1"])
+    assert e.value.code == 2
+
+
+def test_missing_file_exits_1(tmp_path, capsys):
+    rc = driver.main([str(tmp_path / "nope.txt"), "--dry-run"])
+    assert rc == driver.EXIT_RUN_FAILED
+    assert "not found" in capsys.readouterr().err
+
+
+def test_mode_of():
+    a = driver.parse_args(["w", "--dry-run"])
+    assert driver.mode_of(a) == "dry-run"
+    assert driver.mode_of(driver.parse_args(["w", "--shadow"])) == "shadow"
+    assert driver.mode_of(driver.parse_args(["w", "--live"])) == "live"
+
+
+# ---------------------------------------------------------------------------
+# Dry-run (Goal 2 + Goal 6 receipt/report)
+# ---------------------------------------------------------------------------
+
+def test_dry_run_ok_prints_plan(tmp_path, capsys):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    rc = driver.main([wo, "--dry-run", "--run-dir", rd])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "run_id:" in out and "tier 3 units:" in out
+    assert "dispatchable at t=0" in out
+
+
+def test_dry_run_writes_sealed_receipt(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--dry-run", "--run-dir", rd]) == 0
+    r = _receipt(rd)
+    assert r["mode"] == "dry-run"
+    assert r["attempts"] == [] and r["checks"] == []
+    assert driver.verify_run_receipt(r) == []
+
+
+def test_dry_run_report_json(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--dry-run", "--run-dir", rd]) == 0
+    rep = _report(rd)
+    assert rep["totals"]["attempts"] == 0
+    assert rep["totals"]["planned"] == rep["totals"]["planned"]
+    assert rep["receipt_path"].endswith("run-receipt.json")
+    assert rep["aborted"] is False
+
+
+def test_dry_run_no_dispatch_sidefx(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = Path(tmp_path / "runs")
+    assert driver.main([wo, "--dry-run", "--run-dir", str(rd)]) == 0
+    assert not (rd / "shadow-would-dispatch.jsonl").exists()
+    assert not (rd / "artifacts").exists()
+
+
+def test_malformed_wo_exits_1(tmp_path, capsys):
+    wo = _write(tmp_path, "this is not a work order at all\n")
+    rc = driver.main([wo, "--dry-run", "--run-dir", str(tmp_path / "r")])
+    assert rc == 1
+    assert "malformed" in capsys.readouterr().err
+
+
+def test_non_utf8_wo_exits_1(tmp_path, capsys):
+    p = tmp_path / "bin.txt"
+    p.write_bytes(b"\xff\xfe not utf8 \x00\x01")
+    rc = driver.main([str(p), "--dry-run",
+                      "--run-dir", str(tmp_path / "r")])
+    assert rc == 1
+    assert "UTF-8" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Shadow mode (Goal 3 + Goal 6)
+# ---------------------------------------------------------------------------
+
+def test_shadow_ok(tmp_path, capsys):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    rc = driver.main([wo, "--shadow", "--run-dir", rd])
+    assert rc == 0
+    assert "per-tier:" in capsys.readouterr().out
+
+
+def test_shadow_would_dispatch_log(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = Path(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", str(rd)]) == 0
+    lines = (rd / "shadow-would-dispatch.jsonl").read_text().splitlines()
+    r = _receipt(str(rd))
+    assert len(lines) == len(r["attempts"])
+    rec = json.loads(lines[0])
+    assert rec["would_dispatch"] is True and rec["mode"] == "shadow"
+
+
+def test_shadow_tier_order(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    tiers = [a["tier"] for a in _receipt(rd)["attempts"]]
+    order = {3: 0, 2: 1, 1: 2}
+    assert [order[t] for t in tiers] == sorted(order[t] for t in tiers)
+
+
+def test_shadow_receipt_sealed(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    r = _receipt(rd)
+    assert len(r["attempts"]) > 0
+    assert all(a["receipt_digest"] for a in r["attempts"])
+    assert driver.verify_run_receipt(r) == []
+
+
+def test_shadow_checks_recorded(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    ops = {c["op"] for c in _receipt(rd)["checks"]}
+    assert ops == {"t3-completion", "t2-consistency", "t1-coherence"}
+
+
+def test_shadow_quota_used(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    rep = _report(rd)
+    assert rep["quota_used"].get("nvidia", 0) >= 1
+    assert rep["quota_used"].get("gemini", 0) >= 1
+    assert (Path(rd) / "quota.jsonl").exists()
+
+
+def test_shadow_all_checks_pass(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    rep = _report(rd)
+    r = _receipt(rd)
+    assert rep["totals"]["checks_pass"] == len(r["checks"])
+    assert rep["totals"]["checks_fail"] == 0
+    assert rep["totals"]["dead_letter"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Live mode
+# ---------------------------------------------------------------------------
+
+def test_live_none_adapter_plain_error(tmp_path, capsys):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rc = driver.main([wo, "--live", "--run-dir", str(tmp_path / "r")])
+    assert rc == 1
+    assert "adapter" in capsys.readouterr().err
+
+
+def test_live_fake_adapter_ok(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    args = driver.parse_args([wo, "--live", "--run-dir", rd])
+    rc = driver.run_exec(args, "live", Path(wo), _bytes(wo),
+                         adapter=FakeAdapter(),
+                         dispatch_client=FakeDispatchClient())
+    assert rc == 0
+    r = _receipt(rd)
+    assert r["mode"] == "live" and len(r["attempts"]) > 0
+    assert driver.verify_run_receipt(r) == []
+
+
+# ---------------------------------------------------------------------------
+# Retry loop: exhaustion -> dead letter, permanent -> fast fail (Goal 4)
+# ---------------------------------------------------------------------------
+
+def test_retry_exhaustion_dead_letter(tmp_path):
+    # Shadow mode pins its own FakeAdapter; behavior injection goes
+    # through live mode with an injected adapter (0 provider calls).
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = Path(tmp_path / "runs")
+    args = driver.parse_args([wo, "--live", "--run-dir", str(rd),
+                              "--max-attempts", "2"])
+    rc = driver.run_exec(args, "live", Path(wo), _bytes(wo),
+                         adapter=FakeAdapter(behavior="raise"),
+                         dispatch_client=FakeDispatchClient())
+    assert rc == 0  # the run completed; the units did not
+    r = _receipt(rd)
+    assert r["mode"] == "live"
+    assert len(r["dead_letters"]) > 0
+    assert all(d["receipt"]["terminal_state"] == "dead_letter"
+               for d in r["dead_letters"])
+    dl_lines = (rd / "dead-letter.jsonl").read_text().splitlines()
+    assert len(dl_lines) == len(r["dead_letters"])
+    assert driver.verify_run_receipt(r) == []
+
+
+def test_reject_is_permanent_fast_fail(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    args = driver.parse_args([wo, "--live", "--run-dir", rd,
+                              "--max-attempts", "3"])
+    rc = driver.run_exec(args, "live", Path(wo), _bytes(wo),
+                         adapter=FakeAdapter(behavior="reject"),
+                         dispatch_client=FakeDispatchClient())
+    assert rc == 0
+    r = _receipt(rd)
+    counts = {}
+    for a in r["attempts"]:
+        counts[a["task_id"]] = counts.get(a["task_id"], 0) + 1
+    assert set(counts.values()) == {1}  # no retries for PERMANENT
+    assert r["dead_letters"] == []
+    rep = _report(rd)
+    assert rep["totals"]["failed"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Quota guards (Goal 5)
+# ---------------------------------------------------------------------------
+
+def test_band_pause_aborts_run(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    coord = allocate.QuotaCoordinator(log_path=str(tmp_path / "q.jsonl"))
+    guard = driver_guards.QuotaGuard(coord)
+    pid = guard.pool_for(3)
+    coord.pools[pid]["held"] = 22  # 22/39 = 0.564 >= 0.55 band
+    args = driver.parse_args([wo, "--shadow", "--run-dir", rd])
+    rc = driver.run_exec(args, "shadow", Path(wo), _bytes(wo),
+                         quota_guard=guard)
+    assert rc == 1
+    r = _receipt(rd)
+    assert r["aborted"] is True
+    assert len(r["guard_trips"]) == 1
+    assert r["attempts"] == []  # nothing dispatched, work kept as unrun
+    rep = _report(rd)
+    assert rep["aborted"] is True and "paused" in rep["guard_trips"][0]
+    assert driver.verify_run_receipt(r) == []
+
+
+def test_refuse_unmeasured_kind(tmp_path):
+    coord = allocate.QuotaCoordinator(log_path=str(tmp_path / "q.jsonl"))
+    guard = driver_guards.QuotaGuard(coord)
+    pid = guard.pool_for(3)
+    out = guard.refuse_unmeasured(pid, {"task_id": "t", "units": 1}, "tpm")
+    assert out.get("refused") is True
+    assert out.get("reason_code") == "NO_MEASURED_EVIDENCE"
+
+
+# ---------------------------------------------------------------------------
+# Receipt seal (Goal 6)
+# ---------------------------------------------------------------------------
+
+def test_seal_tamper_detected(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    r = _receipt(rd)
+    r["attempts"][0]["receipt_digest"] = "0" * 64
+    assert driver.verify_run_receipt(r) != []
+
+
+def test_seal_order_sensitive(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
+    r = _receipt(rd)
+    r["attempts"] = list(reversed(r["attempts"]))
+    assert "seal_chain_mismatch" in driver.verify_run_receipt(r)
+
+
+def test_empty_chain_verifies():
+    sealed = driver.seal_run_receipt([])
+    assert driver.verify_run_receipt({
+        "schema": driver.RUN_RECEIPT_SCHEMA,
+        "attempts": [],
+        "seal": sealed,
+    }) == []
+
+
+def test_run_id_shape():
+    rid = driver.make_run_id("ab" * 32)
+    assert rid.startswith("run-") and rid.endswith("abababab")

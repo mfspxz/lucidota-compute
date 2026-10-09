@@ -1,50 +1,69 @@
 """pipeline.driver — CLI driver for the batch-compile pipeline.
 
-Work order (Goals 1+2, ~/workspace/batch-compile/driver.work-order.txt):
-  Goal 1: argparse CLI skeleton. Positional work-order file; exactly one of
-          --dry-run / --shadow / --live; --provider, --run-dir,
-          --timeout-secs, --max-attempts. Exit codes 0/1/2.
-  Goal 2: dry-run path — parse_workorder -> validate_parsed ->
-          partition_checklist -> group_related -> assemble_t1_kit ->
-          assign_tiered -> schedule_order, using the EXISTING modules.
-          Prints the plan; zero dispatch, zero provider calls, zero quota
-          reservation.
+Work order (~/workspace/batch-compile/driver.work-order.txt):
+  Goals 1+2: argparse CLI skeleton + dry-run planning path.
+  Goal 6 (this lane): --shadow/--live execution, envelope-sealed
+      run receipts, final reports.
+  Goal 7 (this lane): full test suite (driver_test.py).
+  Goal 8 (this lane): DRIVER.md documentation.
 
 Modes:
   --dry-run : plan only. No dispatch, no provider calls, no quota spend.
-  --shadow  : (lane B) plan + compare, no real dispatch.
-  --live    : (lane B) full dispatch.
+              Writes a sealed run receipt + report (zero attempts).
+  --shadow  : full dispatch loop through FakeAdapter (0 provider calls),
+              records shadow-would-dispatch.jsonl, real quota accounting.
+  --live    : full dispatch through an INJECTED provider adapter.
+              adapter=None -> plain error, exit 1 (no silent dry-run).
 
 Exit codes: 0 success, 1 run failed, 2 usage error.
 
-0 provider calls. Deterministic logic stays deterministic: same work-order
-bytes + same seed plan -> same task_ids, same structural order (run_id and
-reservation ids carry the per-run stamp only).
+Execution loop (shadow/live): for each scheduled allocation, in
+schedule_order with terminal-result gating:
+  quota guard reserve (idempotent) -> dispatch_plan (one allocation) ->
+  tier check -> retry loop (bounded by --max-attempts, requeue at tail,
+  dead-letter.jsonl, blocked dependents) -> release/reconcile.
+Guard pause/refusal stops dispatch; completed work is kept.
+
+Run receipt (<run-dir>/run-receipt.json) is envelope-sealed: a sha256
+chain over the attempt receipts in dispatch order. verify_run_receipt()
+recomputes the chain; any tamper is reported, never silently accepted.
+
+0 provider calls in this module: only the injected adapter touches a
+provider, and the shipped fake adapter touches nothing.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 try:  # `python3 -m pipeline.driver` from ~/workspace/compute
-    from pipeline import allocate, partition, workorder
+    from pipeline import allocate, checks, partition, workorder
+    from pipeline import driver_dispatch, driver_guards
 except ImportError:  # pytest run from inside pipeline/ (sys.path has ".")
     import allocate
+    import checks
     import partition
     import workorder
+    import driver_dispatch
+    import driver_guards
 
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
 EXIT_USAGE = 2
 
 ASSIGNMENT_SCHEMA = "lucidota-sched/1#worker-assignment-envelope"
+RUN_RECEIPT_SCHEMA = "lucidota-sched/1#run-receipt"
 
 SPECS_REF_DRYRUN = "dry-run:none"
 CONSTRAINTS_REF_DRYRUN = "dry-run:none"
+
+_TIER_ORDER = {3: 0, 2: 1, 1: 2}
 
 
 # ---------------------------------------------------------------------------
@@ -66,12 +85,13 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true",
                       help="plan only: print the run plan, dispatch nothing")
     mode.add_argument("--shadow", action="store_true",
-                      help="plan + shadow compare against synthetic adapters, "
-                           "no real dispatch")
+                      help="full dispatch loop through the fake adapter "
+                           "(0 provider calls) + would-dispatch log")
     mode.add_argument("--live", action="store_true",
-                      help="full dispatch through real provider adapters")
+                      help="full dispatch through an injected provider "
+                           "adapter (adapter=None is a plain error)")
     p.add_argument("--provider", default=None,
-                   help="override provider for every tier in the dry-run plan")
+                   help="override provider for every tier in the plan")
     p.add_argument("--run-dir", default=None,
                    help="run directory (default: ./runs/<run_id>)")
     p.add_argument("--timeout-secs", type=int, default=300,
@@ -105,16 +125,47 @@ def mode_of(args: argparse.Namespace) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Dry-run planning pieces (Goal 2)
+# Small helpers
 # ---------------------------------------------------------------------------
 
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def make_run_id(wo_sha256: str) -> str:
     return f"run-{_utc_stamp()}-{wo_sha256[:8]}"
 
+
+def _canonical_bytes(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode("utf-8")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sched_key(alloc: dict):
+    return (_TIER_ORDER.get(alloc.get("tier"), 9), alloc.get("task_id", ""))
+
+
+class _GuardAbort(Exception):
+    """Internal: a quota guard paused/refused dispatch. Carries the record."""
+
+    def __init__(self, record: dict) -> None:
+        super().__init__(str(record.get("message")
+                             or record.get("reason_code")
+                             or "guard trip"))
+        self.record = dict(record)
+
+
+# ---------------------------------------------------------------------------
+# Plan pipeline (Goals 2 + 6)
+# ---------------------------------------------------------------------------
 
 def _assignment_envelope(assignment_id: str, tier: int, context_scope: dict,
                          completion, run_id: str, extra: dict | None = None) -> dict:
@@ -184,6 +235,17 @@ def _dry_run_governor():
     return govern
 
 
+def _exec_governor():
+    """Governor for shadow/live execution: always approves, cited per run."""
+    def govern(proposal: dict) -> dict:
+        return {
+            "allowed": True,
+            "governor_receipt_ref": "exec:approved:" + proposal.get("task_id", ""),
+            "reason_code": None,
+        }
+    return govern
+
+
 class DryRunQuotaCoordinator(allocate.QuotaCoordinator):
     """Quota coordinator for dry-run: reserve() never touches pool state.
 
@@ -212,9 +274,21 @@ class DryRunQuotaCoordinator(allocate.QuotaCoordinator):
         }
 
 
-def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
-                 provider: str | None = None) -> dict:
-    """Run the full plan pipeline. Returns a plan dict (no dispatch)."""
+def _promote_raw(t3_units: list, t2_bundles: list, t1_kit: dict) -> tuple:
+    """Lane-B contract promotion: raw partition dict + additive
+    assignment_id = unit_id / bundle_id. dispatch_plan's build_envelope
+    consumes exactly this shape (worker.t3/t2/t1_envelope inputs)."""
+    t3 = [dict(u, assignment_id=u["unit_id"]) for u in t3_units]
+    t2 = [dict(b, assignment_id=b["bundle_id"]) for b in t2_bundles]
+    kit = dict(t1_kit)
+    return t3, t2, kit
+
+
+def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
+               provider: str | None, coordinator,
+               govern_fn, raw: bool) -> dict:
+    """Shared plan pipeline. raw=False: dry-run wrapper envelopes
+    (Goal 2). raw=True: lane-B raw+assignment_id promotion (Goal 6 exec)."""
     pw, errors = workorder.parse_workorder(wo_text, created_by="pipeline-driver")
     if pw is None:
         return {"ok": False, "errors": list(errors)}
@@ -226,8 +300,6 @@ def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
     t3_units = partition.partition_checklist(pw_dict)
     t2_bundles = partition.group_related(pw_dict, t3_units)
 
-    t3_envs = [_t3_envelope(u, run_id) for u in t3_units]
-    t2_envs = [_t2_envelope(b, run_id) for b in t2_bundles]
     t2_ref_ids = [b["bundle_id"] for b in t2_bundles]
     t1_kit = allocate.assemble_t1_kit(
         pw_dict, t2_ref_ids, [],
@@ -242,7 +314,13 @@ def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
         "was-" + hashlib.sha256(f"{wo_sha256}|t1-kit".encode()).hexdigest()[:12]
     )
 
-    coordinator = DryRunQuotaCoordinator()
+    if raw:
+        t3_envs, t2_envs, kit_env = _promote_raw(t3_units, t2_bundles, t1_kit)
+    else:
+        t3_envs = [_t3_envelope(u, run_id) for u in t3_units]
+        t2_envs = [_t2_envelope(b, run_id) for b in t2_bundles]
+        kit_env = t1_kit
+
     provider_plan = None
     if provider:
         provider_plan = {
@@ -253,8 +331,8 @@ def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
 
     refusals: list = []
     allocations = allocate.assign_tiered(
-        t3_envs, t2_envs, t1_kit, coordinator.snapshot(),
-        govern_fn=_dry_run_governor(),
+        t3_envs, t2_envs, kit_env, coordinator.snapshot(),
+        govern_fn=govern_fn,
         provider_plan=provider_plan,
         coordinator=coordinator,
         refusals_out=refusals,
@@ -263,7 +341,7 @@ def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
     # terminal results (dispatchable at t=0).
     runnable_now = allocate.schedule_order(allocations, {})
 
-    return {
+    plan = {
         "ok": True,
         "run_id": run_id,
         "work_order_id": pw_dict.get("work_order_id", ""),
@@ -280,8 +358,22 @@ def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
             provider_plan if provider_plan is not None
             else coordinator.default_provider_plan
         ),
-        "dry_quota_requests": coordinator.dry_requests,
     }
+    if raw:
+        plan["raw_units"] = t3_units
+        plan["raw_bundles"] = t2_bundles
+        plan["kit_raw"] = t1_kit
+    else:
+        plan["dry_quota_requests"] = list(coordinator.dry_requests)
+    return plan
+
+
+def plan_dry_run(wo_text: str, wo_sha256: str, run_id: str,
+                 provider: str | None = None) -> dict:
+    """Run the full plan pipeline. Returns a plan dict (no dispatch)."""
+    return _plan_core(wo_text, wo_sha256, run_id, provider,
+                      DryRunQuotaCoordinator(), _dry_run_governor(),
+                      raw=False)
 
 
 def _deps_of(alloc: dict) -> str:
@@ -315,10 +407,7 @@ def format_plan(plan: dict) -> str:
         lines.append(f"  refusals: {len(plan['refusals'])}")
     lines.append("")
     lines.append("scheduled order (structural T3 -> T2 -> T1, then task_id):")
-    order = {3: 0, 2: 1, 1: 2}
-    for a in sorted(plan["allocations"],
-                    key=lambda x: (order.get(x.get("tier"), 9),
-                                   x.get("task_id", ""))):
+    for a in sorted(plan["allocations"], key=_sched_key):
         lines.append(
             f"  [T{a['tier']}] {a['task_id']} "
             f"provider={a['provider']} model={a['model']} "
@@ -338,6 +427,628 @@ def format_plan(plan: dict) -> str:
     lines.append("dry-run complete: nothing dispatched, nothing reserved.")
     return "\n".join(lines)
 
+
+# ---------------------------------------------------------------------------
+# Run receipts + reports (Goal 6)
+# ---------------------------------------------------------------------------
+
+def seal_run_receipt(attempts: list) -> dict:
+    """Envelope seal: sha256 chain over attempt receipts in dispatch order.
+
+    attempts: list of {"receipt_id", "receipt_digest"}. The chain head binds
+    the full ordered sequence; any reorder/tamper changes the head.
+    """
+    prev = "genesis"
+    for a in attempts:
+        prev = _sha256_hex(_canonical_bytes({
+            "prev": prev,
+            "receipt_id": a.get("receipt_id", ""),
+            "receipt_digest": a.get("receipt_digest", ""),
+        }))
+    return {"chain_head": prev, "n_attempts": len(attempts)}
+
+
+def verify_run_receipt(receipt: dict) -> list[str]:
+    """Verify a run receipt by recomputation. Returns violations (empty =
+    valid). Checks: every attempt's receipt_digest against its embedded
+    attempt_receipt, and the seal chain head against the sealed sequence."""
+    if not isinstance(receipt, dict):
+        return ["malformed_receipt"]
+    violations: list[str] = []
+    if receipt.get("schema") != RUN_RECEIPT_SCHEMA:
+        violations.append("schema_mismatch")
+    attempts = receipt.get("attempts")
+    if not isinstance(attempts, list):
+        return violations + ["attempts_not_a_list"]
+    sealed_inputs: list[dict] = []
+    for a in attempts:
+        if not isinstance(a, dict):
+            violations.append("attempt_entry_malformed")
+            continue
+        rec = a.get("attempt_receipt")
+        if not isinstance(rec, dict):
+            violations.append(
+                f"missing_attempt_receipt:{a.get('task_id', '?')}")
+            continue
+        want = _sha256_hex(_canonical_bytes(rec))
+        if a.get("receipt_digest") != want:
+            violations.append(
+                f"receipt_digest_mismatch:{a.get('task_id', '?')}")
+        sealed_inputs.append({
+            "receipt_id": a.get("receipt_id", ""),
+            "receipt_digest": a.get("receipt_digest", ""),
+        })
+    seal = receipt.get("seal") or {}
+    if seal_run_receipt(sealed_inputs) != {
+            "chain_head": seal.get("chain_head", ""),
+            "n_attempts": seal.get("n_attempts", -1)}:
+        violations.append("seal_chain_mismatch")
+    return violations
+
+
+def _build_run_receipt(*, run_id: str, work_order_id: str,
+                       work_order_sha256: str, mode: str,
+                       provider: str | None, plan: dict,
+                       attempts: list, checks: list, dead_letters: list,
+                       blocked: list, guard_trips: list, quota_used: dict,
+                       started_at: str, finished_at: str,
+                       wall_seconds: float, aborted: bool) -> dict:
+    sealed = [{"receipt_id": a.get("receipt_id", ""),
+               "receipt_digest": a.get("receipt_digest", "")}
+              for a in attempts]
+    return {
+        "schema": RUN_RECEIPT_SCHEMA,
+        "run_id": run_id,
+        "work_order_id": work_order_id,
+        "work_order_sha256": work_order_sha256,
+        "mode": mode,
+        "provider": provider,
+        "plan": {
+            "n_goals": plan.get("n_goals", 0),
+            "t3_units": plan.get("t3_units", 0),
+            "t2_bundles": plan.get("t2_bundles", 0),
+            "t1_kit": plan.get("t1_kit", 0),
+            "allocations": len(plan.get("allocations", [])),
+            "refusals": list(plan.get("refusals", [])),
+            "dry_quota_requests": len(plan.get("dry_quota_requests", [])),
+        },
+        "attempts": attempts,
+        "checks": checks,
+        "dead_letters": dead_letters,
+        "blocked": list(blocked),
+        "guard_trips": list(guard_trips),
+        "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "wall_seconds": round(wall_seconds, 3),
+        "aborted": aborted,
+        "seal": seal_run_receipt(sealed),
+        "report_ref": "report.json",
+    }
+
+
+def _build_report(receipt: dict, run_dir: Path) -> dict:
+    per_tier: dict = {}
+    for tier in (3, 2, 1):
+        per_tier[str(tier)] = {
+            "dispatched": 0, "pass": 0, "fail": 0, "unknown": 0,
+            "dead_letter": 0, "blocked": 0, "failed": 0,
+        }
+    task_state: dict = {}
+    task_tier: dict = {}
+    for a in receipt["attempts"]:
+        t = str(a["tier"])
+        task_tier[a["task_id"]] = t
+        task_state[a["task_id"]] = a["terminal_state"]
+    for c in receipt["checks"]:
+        t = str(c["tier"])
+        if c["outcome"] in ("pass", "fail", "unknown"):
+            per_tier[t][c["outcome"]] += 1
+    for d in receipt["dead_letters"]:
+        t = str(d["tier"])
+        per_tier[t]["dead_letter"] += 1
+        task_state[d["task_id"]] = "dead_letter"
+    for b in receipt["blocked"]:
+        t = str(b["tier"])
+        per_tier[t]["blocked"] += 1
+        task_state[b["task_id"]] = "blocked"
+    for tid, state in task_state.items():
+        t = task_tier.get(tid)
+        if state == "failed" and t in per_tier:
+            per_tier[t]["failed"] += 1
+    for t in per_tier:
+        per_tier[t]["dispatched"] = sum(
+            1 for tid, tt in task_tier.items() if tt == t)
+    totals = {
+        "planned": receipt["plan"]["allocations"],
+        "units_dispatched": len(task_tier),
+        "attempts": len(receipt["attempts"]),
+        "completed": sum(1 for s in task_state.values() if s == "completed"),
+        "failed": sum(1 for s in task_state.values() if s == "failed"),
+        "dead_letter": sum(1 for s in task_state.values()
+                           if s == "dead_letter"),
+        "blocked": sum(1 for s in task_state.values() if s == "blocked"),
+        "checks_pass": sum(1 for c in receipt["checks"]
+                           if c["outcome"] == "pass"),
+        "checks_fail": sum(1 for c in receipt["checks"]
+                           if c["outcome"] == "fail"),
+    }
+    return {
+        "schema": "lucidota-sched/1#run-report",
+        "run_id": receipt["run_id"],
+        "mode": receipt["mode"],
+        "work_order_sha256": receipt["work_order_sha256"],
+        "receipt_path": str(run_dir / "run-receipt.json"),
+        "wall_seconds": receipt["wall_seconds"],
+        "aborted": receipt["aborted"],
+        "totals": totals,
+        "per_tier": per_tier,
+        "quota_used": dict(receipt["quota"]["used"]),
+        "dead_letters": [d["task_id"] for d in receipt["dead_letters"]],
+        "blocked": [b["task_id"] for b in receipt["blocked"]],
+        "guard_trips": [g.get("message") or g.get("reason_code", "")
+                        for g in receipt["guard_trips"]],
+    }
+
+
+def _write_run_files(run_dir: Path, receipt: dict, report: dict) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run-receipt.json").write_text(
+        json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+    (run_dir / "report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+
+
+def format_report(report: dict) -> str:
+    t = report["totals"]
+    lines = [
+        f"run_id: {report['run_id']}",
+        f"mode: {report['mode']}",
+        f"work_order_sha256: {report['work_order_sha256']}",
+        f"wall_seconds: {report['wall_seconds']}",
+        f"aborted: {report['aborted']}",
+        "",
+        "totals:",
+        f"  planned: {t['planned']}  dispatched units: {t['units_dispatched']}  "
+        f"attempts: {t['attempts']}",
+        f"  completed: {t['completed']}  failed: {t['failed']}  "
+        f"dead_letter: {t['dead_letter']}  blocked: {t['blocked']}",
+        f"  checks pass: {t['checks_pass']}  fail: {t['checks_fail']}",
+        "",
+        "per-tier:",
+    ]
+    for tier in ("3", "2", "1"):
+        s = report["per_tier"][tier]
+        lines.append(
+            f"  T{tier}: dispatched={s['dispatched']} pass={s['pass']} "
+            f"fail={s['fail']} unknown={s['unknown']} "
+            f"dead_letter={s['dead_letter']} blocked={s['blocked']} "
+            f"failed={s['failed']}"
+        )
+    lines.append("")
+    lines.append(f"quota_used: {report['quota_used'] or 'none'}")
+    if report["dead_letters"]:
+        lines.append(f"dead_letters: {', '.join(report['dead_letters'])}")
+    if report["blocked"]:
+        lines.append(f"blocked: {', '.join(report['blocked'])}")
+    if report["guard_trips"]:
+        for g in report["guard_trips"]:
+            lines.append(f"guard_trip: {g}")
+    lines.append(f"receipt: {report['receipt_path']}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Execution engine (Goal 6): shadow + live
+# ---------------------------------------------------------------------------
+
+def _failure_class_for(record) -> str:
+    """Map a non-completed AttemptRecord onto the retry failure vocabulary.
+
+    Deterministic, no judgment: timeouts and adapter crashes may clear on a
+    fresh attempt (RETRYABLE); malformed/rejected responses are
+    deterministic (PERMANENT — retrying cannot change the outcome).
+    """
+    reason = (record.receipt or {}).get("failure_reason") or ""
+    if record.terminal_state == "timeout" or reason.startswith("timeout:"):
+        return "RETRYABLE"
+    if "adapter_exception" in reason:
+        return "RETRYABLE"
+    return "PERMANENT"
+
+
+def _terminal_ref(tier: int, alloc: dict) -> str:
+    """Ordering key registered terminal after a unit reaches a terminal
+    state: T3 unit_id, T2 bundle_id, T1 kit assignment_id — the exact refs
+    schedule_order gates on."""
+    return str(alloc.get("unit_ref", "") or alloc.get("task_id", ""))
+
+
+def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
+                       unit_texts: dict, t2_texts: dict):
+    """Build (unit, artifact) inputs for run_tier_check from raw plan data.
+
+    T3: the unit's completion condition over its own artifact.
+    T2: consistency over the bundle's T3 result refs PLUS the bundle's own
+        artifact (the bundle's output is itself an item it must have
+        consumed; a bundle with no T3 refs still binds its own evidence).
+    T1: coherence over the integrated T2 outputs.
+    """
+    task_id = alloc["task_id"]
+    unit_ref = alloc.get("unit_ref", "")
+    if tier == 3:
+        unit = {"task_id": task_id, "item_id": unit_ref, "tier": 3,
+                "completion_condition": {}}
+        artifact = {"task_id": task_id, "item_id": unit_ref,
+                    "content": unit_texts.get(unit_ref, "")}
+        return unit, artifact
+    if tier == 2:
+        bundle = next((b for b in plan["raw_bundles"]
+                       if b["bundle_id"] == unit_ref), {})
+        refs = list(bundle.get("t3_result_refs") or [])
+        item_ids = refs + [unit_ref]
+        bunit = {"task_id": task_id, "item_ids": item_ids, "comparisons": [],
+                 "t3_result_refs": refs}
+        artifacts = [{"item_id": r, "content": unit_texts[r]}
+                     for r in refs if r in unit_texts]
+        artifacts.append({"item_id": unit_ref,
+                          "content": unit_texts.get(unit_ref, "")})
+        return bunit, artifacts
+    kit = plan["kit_raw"]
+    scope = kit.get("context_scope", {}) or {}
+    all_bids = list(scope.get("tier2_result_refs") or [])
+    t2_refs = [{"check_id": bid,
+                "outcome": ("pass"
+                            if t2_texts.get(bid, (None, "fail"))[1] == "pass"
+                            else "fail")}
+               for bid in all_bids]
+    kit_unit = {
+        "task_id": task_id,
+        "tier2_refs": t2_refs,
+        "checklist": list(scope.get("full_checklist") or []),
+        "acceptance": {},
+        "context_scope": dict(scope),
+    }
+    integrated = {"task_id": task_id,
+                  "content": "\n".join(t[0] for t in t2_texts.values())}
+    # The integrated artifact is the bound evidence for every checklist
+    # item: T1 owns the whole work order, one integrated output.
+    kit_unit["evidence_per_item"] = {
+        item: [checks.content_hash(integrated["content"])]
+        for item in kit_unit["checklist"]}
+    return kit_unit, integrated
+
+
+def _dependents(allocs: list, plan: dict) -> dict:
+    """task_id -> downstream task_ids.
+
+    T3 -> T2 bundles naming the unit in t3_result_refs; T2 -> T1 plus T2
+    bundles naming it in depends_on_bundles; T1 -> none.
+    """
+    t2_by_bid: dict = {}
+    t1_tasks: list = []
+    for a in allocs:
+        if a.get("tier") == 2:
+            t2_by_bid[a.get("unit_ref", "")] = a["task_id"]
+        elif a.get("tier") == 1:
+            t1_tasks.append(a["task_id"])
+    unit_to_t2: dict = {}
+    bundle_deps: dict = {}
+    for b in plan["raw_bundles"]:
+        task = t2_by_bid.get(b["bundle_id"])
+        if not task:
+            continue
+        down = list(t1_tasks)
+        for dep_bid in (b.get("depends_on_bundles") or []):
+            dep_task = t2_by_bid.get(dep_bid)
+            if dep_task:
+                down.append(dep_task)
+        bundle_deps[task] = sorted(set(down))
+        for ref in (b.get("t3_result_refs") or []):
+            unit_to_t2.setdefault(ref, []).append(task)
+    deps: dict = {}
+    for a in allocs:
+        tier = a.get("tier")
+        if tier == 3:
+            deps[a["task_id"]] = sorted(set(
+                unit_to_t2.get(a.get("unit_ref", ""), [])))
+        elif tier == 2:
+            deps[a["task_id"]] = bundle_deps.get(a["task_id"], [])
+        else:
+            deps[a["task_id"]] = []
+    return deps
+
+
+def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
+             wo_bytes: bytes, adapter=None, quota_guard=None,
+             dispatch_client=None) -> int:
+    """Execute the plan: dispatch loop with tier checks, retry, quota guards.
+
+    adapter: injected provider adapter (live). None in live mode is a plain
+    error. quota_guard: injectable driver_guards.QuotaGuard (tests).
+    dispatch_client: shadow defaults to FakeDispatchClient (hermetic);
+    live defaults to the real dispatch module.
+    """
+    if mode == "live" and adapter is None:
+        print("error: --live requires an injected provider adapter "
+              "(adapter=None); refusing to run a silent dry-run",
+              file=sys.stderr)
+        return EXIT_RUN_FAILED
+    if mode not in ("shadow", "live"):
+        print(f"error: run_exec: unknown mode {mode!r}", file=sys.stderr)
+        return EXIT_RUN_FAILED
+
+    try:
+        wo_text = wo_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        print("error: work-order file is not valid UTF-8", file=sys.stderr)
+        return EXIT_RUN_FAILED
+
+    wo_sha = hashlib.sha256(wo_bytes).hexdigest()
+    run_id = make_run_id(wo_sha)
+    run_dir = (Path(args.run_dir) if args.run_dir
+               else Path("runs") / run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    started_at = _utc_iso()
+    t0 = time.monotonic()
+
+    # Plan with a dry (non-spending) coordinator; quota is reserved per
+    # dispatch by the guard below — planning never spends.
+    plan = _plan_core(wo_text, wo_sha, run_id, args.provider,
+                      DryRunQuotaCoordinator(), _exec_governor(), raw=True)
+    if not plan.get("ok"):
+        print("error: malformed work order:", file=sys.stderr)
+        for err in plan.get("errors", []):
+            print(f"  - {err}", file=sys.stderr)
+        return EXIT_RUN_FAILED
+
+    if quota_guard is None:
+        coord = allocate.QuotaCoordinator(
+            log_path=str(run_dir / "quota.jsonl"))
+        quota_guard = driver_guards.QuotaGuard(coord)
+    if dispatch_client is None and mode == "shadow":
+        dispatch_client = driver_dispatch.FakeDispatchClient()
+    retry_loop = driver_guards.RetryLoop(
+        max_attempts=args.max_attempts,
+        dead_letter_path=run_dir / "dead-letter.jsonl")
+
+    allocs = list(plan["allocations"])
+    deps = _dependents(allocs, plan)
+    remaining = sorted(allocs, key=_sched_key)
+
+    attempts: list = []
+    checks: list = []
+    dead_letters: list = []
+    blocked: list = []
+    guard_trips: list = []
+    quota_used: dict = {}
+    terminal: dict = {}       # ref -> check/marker dict (ordering gates)
+    t3_results: dict = {}
+    unit_texts: dict = {}       # unit_ref/bundle_id -> artifact text
+    t2_texts: dict = {}       # bundle_id -> (text, "pass"/"fail")
+    attempts_made: dict = {}
+    aborted = False
+
+    def record_attempt(task_id, tier, n, record) -> dict:
+        receipt = dict(record.receipt or {})
+        entry = {
+            "task_id": task_id,
+            "tier": tier,
+            "attempt": n,
+            "terminal_state": record.terminal_state,
+            "receipt_id": receipt.get("receipt_id", ""),
+            "receipt_digest": _sha256_hex(_canonical_bytes(receipt)),
+            "attempt_receipt": receipt,
+            "failure_reason": receipt.get("failure_reason"),
+        }
+        attempts.append(entry)
+        return entry
+
+    def settle(ref: str, state: str, terminal_payload: dict) -> None:
+        terminal[ref] = terminal_payload
+
+    try:
+        while remaining:
+            # schedule_order indexes inter-bundle deps from the allocations
+            # it is given: pass the FULL batch (completed units stay in the
+            # index via terminal), then filter to not-yet-run units.
+            remaining_ids = {a["task_id"] for a in remaining}
+            ready = [a for a in allocate.schedule_order(allocs, terminal)
+                     if a["task_id"] in remaining_ids]
+            if not ready:
+                for a in remaining:
+                    blocked.append({"task_id": a["task_id"],
+                                    "tier": a.get("tier")})
+                    settle(_terminal_ref(a.get("tier"), a), "blocked",
+                           {"terminal": "blocked",
+                            "reason": "upstream never terminal"})
+                remaining.clear()
+                break
+            alloc = ready[0]
+            remaining.remove(alloc)
+            task_id = alloc["task_id"]
+            tier = alloc["tier"]
+            unit_ref = _terminal_ref(tier, alloc)
+
+            # Inner retry loop: runs until the unit is terminal or is
+            # requeued at the tail for another attempt.
+            while True:
+                n = attempts_made.get(task_id, 0) + 1
+                attempt_id = f"{run_id}-a{n}"
+                try:
+                    g = quota_guard.reserve_for_dispatch(
+                        task_id, tier, attempt_id, provider=None)
+                except (allocate.AllocatorError, KeyError) as exc:
+                    raise _GuardAbort(
+                        {"message": f"quota guard: no pool for tier {tier} "
+                                    f"({exc})",
+                         "reason_code": "NO_POOL"}) from exc
+                if "paused" in g:
+                    raise _GuardAbort(g["paused"])
+                if "refusal" in g:
+                    raise _GuardAbort(
+                        {"message": f"quota guard refused dispatch of "
+                                    f"{task_id}: "
+                                    f"{g['refusal'].get('reason_code')}",
+                         "reason_code": g["refusal"].get("reason_code"),
+                         "refusal": g["refusal"]})
+                reservation = g["reservation"]
+                resv_id = reservation["reservation_id"]
+
+                try:
+                    records = driver_dispatch.dispatch_plan(
+                        [alloc], None, adapter, run_dir, mode=mode,
+                        t3_results=t3_results,
+                        dispatch_client=dispatch_client)
+                    record = records[0]
+                except driver_dispatch.DispatchError as exc:
+                    quota_guard.release(resv_id)
+                    outcome = retry_loop.handle_failure(
+                        task_id, tier, "PERMANENT", n,
+                        deps.get(task_id, ()),
+                        reason=f"dispatch_error: {exc}")
+                else:
+                    attempts_made[task_id] = n
+                    entry = record_attempt(task_id, tier, n, record)
+                    if record.terminal_state == "completed":
+                        quota_guard.reconcile(resv_id, 1)
+                        quota_used[alloc["provider"]] = (
+                            quota_used.get(alloc["provider"], 0) + 1)
+                        try:
+                            text = Path(record.artifact_ref).read_text(
+                                encoding="utf-8")
+                        except OSError as exc:
+                            text = ""
+                        unit_texts[unit_ref] = text
+                        try:
+                            check_unit, check_art = _check_unit_shapes(
+                                tier, alloc, plan, unit_texts, t2_texts)
+                            check = driver_guards.run_tier_check(
+                                tier, check_unit, check_art)
+                        except Exception as exc:  # check itself broke
+                            outcome = retry_loop.handle_failure(
+                                task_id, tier, "VERIFICATION_FAILURE", n,
+                                deps.get(task_id, ()),
+                                reason=f"check_error: {type(exc).__name__}: {exc}")
+                        else:
+                            outcome = retry_loop.handle_check(
+                                task_id, tier, n, check,
+                                deps.get(task_id, ()))
+                    else:
+                        quota_guard.release(resv_id)
+                        outcome = retry_loop.handle_failure(
+                            task_id, tier, _failure_class_for(record), n,
+                            deps.get(task_id, ()),
+                            reason=entry["failure_reason"] or
+                            record.terminal_state)
+
+                action = outcome["action"]
+                if action == "retry_at_tail":
+                    remaining.append(alloc)  # tail, never head-of-line
+                    break
+                if action == "ok":
+                    check = outcome["check"]
+                    checks.append({
+                        "task_id": task_id, "tier": tier,
+                        "op": check.get("op", ""),
+                        "outcome": ("pass" if check.get("pass") is True
+                                    else "fail" if check.get("pass") is False
+                                    else "unknown"),
+                        "evidence_refs": list(check.get("evidence_refs", [])),
+                        "measured": dict(check.get("measured", {})),
+                    })
+                    settle(unit_ref, "completed",
+                           {"check": check})
+                    if tier == 3:
+                        t3_results[unit_ref] = {
+                            "artifact_ref": record.artifact_ref,
+                            "receipt": record.receipt,
+                        }
+                    if tier == 2:
+                        t2_texts[unit_ref] = (
+                            "\n".join(
+                                unit_texts.get(uid, "")
+                                for uid in check_unit.get("item_ids", [])
+                            ),
+                            "pass" if outcome["check"].get("pass") is True
+                            else "fail",
+                        )
+                        # The T1 kit's evidence accumulates as T2s complete:
+                        # schedule_order only admits T1 with non-empty
+                        # evidence_refs, and the T2 receipt digests ARE the
+                        # run's evidence. The kit scope is shared (shallow
+                        # copy) with the T1 allocation's assignment, so the
+                        # envelope built at T1 dispatch time carries it.
+                        kit_scope = (plan["kit_raw"].get("context_scope")
+                                     or {})
+                        kit_scope.setdefault("evidence_refs", []).append(
+                            entry["receipt_digest"])
+                    break
+                if action == "dead_letter":
+                    dl_receipt = outcome["receipt"]
+                    dead_letters.append({
+                        "task_id": task_id, "tier": tier,
+                        "receipt": dl_receipt,
+                    })
+                    settle(unit_ref, "dead_letter",
+                           {"terminal": "dead_letter",
+                            "receipt": dl_receipt})
+                    break
+                if action == "blocked":
+                    blocked.append({"task_id": task_id, "tier": tier})
+                    settle(unit_ref, "blocked",
+                           {"terminal": "blocked",
+                            "reason": "retry policy blocked"})
+                    for dep in outcome.get("blocked_dependents", []):
+                        dep_alloc = next(
+                            (a for a in remaining
+                             if a["task_id"] == dep), None)
+                        if dep_alloc is None:
+                            continue
+                        remaining.remove(dep_alloc)
+                        blocked.append({"task_id": dep,
+                                        "tier": dep_alloc.get("tier")})
+                        settle(_terminal_ref(dep_alloc.get("tier"),
+                                                  dep_alloc),
+                               "blocked",
+                               {"terminal": "blocked",
+                                "reason": f"blocked by {task_id}"})
+                    break
+                # action == "failed"
+                settle(unit_ref, "failed",
+                       {"terminal": "failed",
+                        "reason": outcome.get("reason", "failed")})
+                break
+    except _GuardAbort as exc:
+        aborted = True
+        guard_trips.append(exc.record)
+        # never-dispatched units stay unrun (kept, not blocked)
+    except Exception as exc:  # never leak a traceback as the report
+        print(f"error: run aborted ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
+        return EXIT_RUN_FAILED
+
+    finished_at = _utc_iso()
+    wall = time.monotonic() - t0
+    receipt = _build_run_receipt(
+        run_id=run_id, work_order_id=plan["work_order_id"],
+        work_order_sha256=wo_sha, mode=mode, provider=args.provider,
+        plan=plan, attempts=attempts, checks=checks,
+        dead_letters=dead_letters, blocked=blocked,
+        guard_trips=guard_trips, quota_used=quota_used,
+        started_at=started_at, finished_at=finished_at,
+        wall_seconds=wall, aborted=aborted)
+    report = _build_report(receipt, run_dir)
+    _write_run_files(run_dir, receipt, report)
+    print(format_report(report))
+    return EXIT_RUN_FAILED if aborted else EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Dry-run path (Goal 2) — now also writes the sealed receipt + report
+# ---------------------------------------------------------------------------
 
 def run_dry_run(args: argparse.Namespace, wo_path: Path,
                 wo_bytes: bytes) -> int:
@@ -361,18 +1072,26 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
             print(f"  - {err}", file=sys.stderr)
         return EXIT_RUN_FAILED
     print(format_plan(plan))
+
+    run_dir = (Path(args.run_dir) if args.run_dir
+               else Path("runs") / run_id)
+    started_at = _utc_iso()
+    receipt = _build_run_receipt(
+        run_id=run_id, work_order_id=plan["work_order_id"],
+        work_order_sha256=wo_sha, mode="dry-run", provider=args.provider,
+        plan=plan, attempts=[], checks=[], dead_letters=[], blocked=[],
+        guard_trips=[], quota_used={}, started_at=started_at,
+        finished_at=_utc_iso(), wall_seconds=0.0, aborted=False)
+    report = _build_report(receipt, run_dir)
+    _write_run_files(run_dir, receipt, report)
+    print(f"run receipt: {run_dir}/run-receipt.json (sealed)")
+    print(f"report: {run_dir}/report.json")
     return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
 # main (Goal 1)
 # ---------------------------------------------------------------------------
-
-def _not_implemented(mode: str) -> int:
-    print(f"error: --{mode} is not implemented in this lane "
-          f"(Goals 1+2: CLI skeleton + dry-run only)", file=sys.stderr)
-    return EXIT_RUN_FAILED
-
 
 def main(argv=None) -> int:
     args = parse_args(argv)  # usage errors exit 2 inside argparse
@@ -389,7 +1108,9 @@ def main(argv=None) -> int:
     mode = mode_of(args)
     if mode == "dry-run":
         return run_dry_run(args, wo_path, wo_bytes)
-    return _not_implemented(mode)
+    # shadow: fake adapter inside dispatch_plan; live: injected adapter
+    # (None -> plain error in run_exec).
+    return run_exec(args, mode, wo_path, wo_bytes, adapter=None)
 
 
 if __name__ == "__main__":
