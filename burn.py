@@ -48,6 +48,7 @@ _sqspec.loader.exec_module(_sqmod)
 del _sysconfig, _ilu, _stdlib, _sqspec, _sqmod
 
 import json
+import os
 import re
 import shlex
 import signal
@@ -74,6 +75,16 @@ import governor as G
 import router as R
 import registry as reg
 import budget as B
+
+# PIPE-006: minimal pipeline mode (flag-guarded, additive). The pipeline
+# modules are KEEP/NEW per SPEC/11-migration.md section 2; burn.py only
+# gains the flag-guarded entry run_pipeline_cycle() -- no existing symbol
+# is touched.
+from pipeline import flags as _pflags
+from pipeline import (allocate as _p_alloc, checks as _p_checks,
+                      partition as _p_part, prompts as _p_prompts,
+                      retry as _p_retry, worker as _p_worker,
+                      workorder as _p_wo)
 
 OUTDIR = CDIR / "burn-outputs"
 STOPFILE = CDIR / "burn.STOP"
@@ -1016,7 +1027,329 @@ def preflight() -> None:
         log(f"nvidia preflight EXC: {e}")
 
 
+# ---------------------------------------------------------------- pipeline mode (PIPE-006)
+
+PIPELINE_WORKORDER_ENV = "PIPELINE_WORKORDER"
+# Bounded Repeat: structural waves only, never a timer loop.
+_PIPELINE_MAX_WAVES = 25
+
+
+class PipelineWorkorderError(ValueError):
+    """Malformed or invalid pipeline work order: fail-closed, never guessed."""
+
+
+class _PipelineDryRunAdapter:
+    """Deterministic local worker backend for pipeline mode. Zero provider
+    calls: each unit produces a fixed-shape synthetic artifact. Real
+    execution backends land when enforced mode leaves the dry-run stage."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def execute(self, envelope: dict) -> dict:
+        self.calls.append(envelope)
+        tier = envelope.get("tier", "?")
+        eid = str(envelope.get("envelope_id") or "?")
+        return {
+            "artifact_text": (
+                "pipeline dry-run artifact\n"
+                f"tier={tier}\nenvelope_id={eid}\n"),
+            "response": None,
+            "elapsed_seconds": 0,
+        }
+
+
+def _pipeline_workorder_path() -> Path:
+    raw = os.environ.get(PIPELINE_WORKORDER_ENV, "").strip()
+    return Path(raw) if raw else CDIR / "pipeline-workorder.txt"
+
+
+def _pipeline_dryrun_governor(proposal: dict) -> dict:
+    """Fail-closed stub for dry-run pipeline cycles: allows, but the receipt
+    names the dry-run so nobody mistakes it for a real governor verdict."""
+    tid = str(proposal.get("task_id", ""))
+    return {
+        "allowed": True,
+        "governor_receipt_ref": "gov-pipeline-dryrun-" + tid[-12:],
+        "reason_code": "dry-run",
+    }
+
+
+def run_pipeline_cycle(workorder_path=None, *, adapter=None, govern_fn=None,
+                       dispatch_client=None, run_dir=None,
+                       now_fn=None) -> dict:
+    """Minimal pipeline mode entry (PIPE-006).
+
+    Loop: Partition -> Group -> tiered Assign -> Schedule -> tiered Workers
+    -> Record -> checks -> retry -> Repeat, using the committed pipeline
+    modules (workorder, partition, allocate, checks, worker, prompts, retry).
+    This is the ONE pipeline entry point: no second driver loop.
+
+    Called ONLY when PIPELINE_MODE=enforced (SPEC/11-migration.md section 3).
+    In any other mode, or when PIPELINE_KILL is set, this is a no-op
+    returning the legacy path: the burn engine continues exactly as today.
+    """
+    flag_state = {"mode": _pflags.mode(), "killed": _pflags.killed(),
+                  "source": "env"}
+    if not _pflags.enabled():
+        return {"path": "legacy", "flags": flag_state}
+
+    wopath = Path(workorder_path) if workorder_path else \
+        _pipeline_workorder_path()
+    try:
+        text = wopath.read_text(encoding="utf-8")
+    except OSError as e:
+        log(f"pipeline: workorder unreadable {wopath}: {e}; legacy path")
+        return {"path": "legacy", "flags": flag_state,
+                "error": f"workorder unreadable: {e}"}
+
+    run_id = "pipe-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    rundir = Path(run_dir) if run_dir else CDIR / "pipeline-runs" / run_id
+    adapter = adapter or _PipelineDryRunAdapter()
+    govern_fn = govern_fn or _pipeline_dryrun_governor
+
+    # ---- Prompts / Partition / Group -----------------------------------
+    pw, errors = _p_wo.parse_workorder(text, created_by="burn-pipeline")
+    if pw is None:
+        raise PipelineWorkorderError("; ".join(errors))
+    valid, verrs = _p_wo.validate_parsed(pw)
+    if not valid:
+        raise PipelineWorkorderError("; ".join(verrs))
+    pw_dict = pw.to_dict()
+    t3_units = _p_part.partition_checklist(pw_dict)
+    t2_bundles = _p_part.group_related(pw_dict, t3_units)
+
+    version, _ = _p_prompts.pin(_p_prompts.DEFAULT_PROMPT_ID)
+    prompt_text = _p_prompts.get(_p_prompts.DEFAULT_PROMPT_ID, version)
+
+    def _stamp(env: dict, aid: str) -> dict:
+        # The allocator's assignment contract needs assignment_id; the
+        # worker envelopes key on unit_ref/bundle_ref/kit_ref instead.
+        # The driver mints deterministic assignment ids (one per envelope).
+        env = dict(env)
+        env.setdefault("assignment_id", aid)
+        return env
+
+    t3_envs = [_stamp(_p_worker.t3_envelope(u, prompt_text),
+                      f"was-{run_id}-{u['unit_id']}")
+               for u in t3_units]
+    t2_envs = [_stamp(_p_worker.t2_envelope(b, {}, prompt_text),
+                      f"was-{run_id}-{b['bundle_id']}")
+               for b in t2_bundles]
+
+    # ---- tiered Assign --------------------------------------------------
+    coord = _p_alloc.QuotaCoordinator(log_path=rundir / "quota.jsonl")
+    refusals: list = []
+    allocs = _p_alloc.assign_tiered(
+        t3_envs, t2_envs, None, coord.snapshot(),
+        govern_fn=govern_fn, coordinator=coord, refusals_out=refusals)
+    t2_allocs = [a for a in allocs if a["tier"] == 2]
+
+    by_assignment = {e["assignment_id"]: (3, u)
+                     for e, u in zip(t3_envs, t3_units)}
+    by_assignment.update({e["assignment_id"]: (2, b)
+                          for e, b in zip(t2_envs, t2_bundles)})
+
+    terminal: dict = {}      # result-ref -> check-result dict
+    unit_text: dict = {}     # unit_id/bundle_id -> artifact text
+    ev_by_ref: dict = {}     # unit_id/bundle_id -> artifact sha256
+    checks_out: dict = {}    # task_id -> check-result dict
+    attempts: dict = {}      # task_id -> attempt count
+    counts = {"waves": 0, "attempts": 0, "passed": 0, "failed": 0,
+              "retried": 0, "dead_letter": 0, "blocked": 0,
+              "refusals": len(refusals)}
+
+    def _failure_class(attempt) -> str:
+        reason = (attempt.receipt or {}).get("failure_reason") or ""
+        if reason.startswith("timeout:"):
+            return "RETRYABLE"
+        if reason.startswith(("response_rejected:", "adapter_malformed:")):
+            return "PERMANENT"
+        return "RETRYABLE"
+
+    def _check_result(tier: int, alloc: dict, src: dict, text: str):
+        """Deterministic per-tier check ops (PIPE-007 modules)."""
+        task_id = alloc["task_id"]
+        if tier == 3:
+            res = _p_checks.check_t3_completion(
+                {"task_id": task_id, "tier": 3, "item_id": src["unit_id"],
+                 "completion_condition":
+                 {"required_fields": ["content", "item_id"]}},
+                {"task_id": task_id, "item_id": src["unit_id"],
+                 "content": text})
+            return res, src["unit_id"]
+        if tier == 2:
+            refs = list(src["t3_result_refs"])
+            arts = [{"task_id": task_id, "item_id": r,
+                     "content": unit_text.get(r, "")} for r in refs]
+            res = _p_checks.check_t2_consistency(
+                {"task_id": task_id, "item_ids": refs, "comparisons": []},
+                arts)
+            return res, src["bundle_id"]
+        # tier 1: coherence over T2 check refs + per-item evidence
+        full = src["context_scope"]["full_checklist"]
+        nsha: dict = {}
+        for u in t3_units:
+            s = ev_by_ref.get(u["unit_id"])
+            if s:
+                nsha.setdefault(u["goal_n"], []).append(s)
+        for b in t2_bundles:
+            s = ev_by_ref.get(b["bundle_id"])
+            if s:
+                for n in b["goal_ns"]:
+                    nsha.setdefault(n, []).append(s)
+        ev_item = {}
+        for item in full:
+            n = int(str(item).split(":", 1)[0])
+            ev_item[item] = nsha.get(n, [])
+        t2_refs = []
+        for a in t2_allocs:
+            cr = checks_out.get(a["task_id"])
+            if cr is None:
+                continue
+            t2_refs.append({"check_id": cr["task_id"],
+                            "outcome": "pass" if cr["pass"] else "fail"})
+        res = _p_checks.check_t1_coherence(
+            {"task_id": task_id, "tier2_refs": t2_refs,
+             "evidence_per_item": ev_item, "checklist": full,
+             "acceptance": {}},
+            {"task_id": task_id, "content": text})
+        return res, "t1:" + task_id
+
+    def _run_waves(pool: list) -> None:
+        """Schedule -> tiered Workers -> Record -> checks -> retry -> Repeat
+        until the pool drains or the wave bound is hit."""
+        pool = list(pool)
+        while pool and counts["waves"] < _PIPELINE_MAX_WAVES:
+            counts["waves"] += 1
+            ready = _p_alloc.schedule_order(pool, terminal)
+            if not ready:
+                log("pipeline: structurally stuck "
+                    f"({len(pool)} allocations unschedulable)")
+                break
+            progressed = False
+            for alloc in ready:
+                task_id = alloc["task_id"]
+                tier, src = by_assignment[alloc["unit_ref"]]
+                if tier == 2 and not all(
+                        r in terminal for r in src.get("t3_result_refs", [])):
+                    # Documented structural gap (see demo_e2e_test.py note):
+                    # schedule_order reads the canonical tier3_result_refs
+                    # key, but worker envelopes carry the batch t3_result_refs
+                    # shorthand, so T2 is not gated there. The driver holds
+                    # T2 until the T3 results it consumes are terminal.
+                    continue
+                progressed = True
+                n = attempts.get(task_id, 0)
+                attempt = _p_worker.run_unit(
+                    alloc["assignment"], alloc, adapter, attempt_index=n,
+                    artifact_dir=rundir / "artifacts",
+                    dispatch_client=dispatch_client, now_fn=now_fn)
+                attempts[task_id] = n + 1
+                counts["attempts"] += 1
+                fclass = _failure_class(attempt)
+                passed = False
+                if attempt.terminal_state == "completed":
+                    text = Path(attempt.artifact_ref).read_text(
+                        encoding="utf-8")
+                    ref = ("t1:" + task_id if tier == 1 else
+                           src["unit_id"] if tier == 3 else src["bundle_id"])
+                    unit_text[ref] = text
+                    ev_by_ref[ref] = ((attempt.receipt or {})
+                                      .get("artifact_sha256") or "")
+                    res, term_ref = _check_result(tier, alloc, src, text)
+                    checks_out[task_id] = res.to_dict()
+                    if res.passed is True:
+                        passed = True
+                        terminal[term_ref] = res.to_dict()
+                        counts["passed"] += 1
+                    else:
+                        fclass = "VERIFICATION_FAILURE"
+                        counts["failed"] += 1
+                else:
+                    counts["failed"] += 1
+                if passed:
+                    pool = [a for a in pool if a["task_id"] != task_id]
+                    continue
+                action = _p_retry.next_action(fclass, n + 1, tier)
+                if action == "retry_at_tail":
+                    counts["retried"] += 1
+                    bo = _p_retry.backoff_for(fclass, n + 1, tier)
+                    # Dry-run cycles never sleep: real pacing belongs to the
+                    # burn pacers and quota buckets, not the retry table.
+                    log(f"pipeline: {task_id} t{tier} {fclass} -> retry "
+                        f"(backoff {bo}s skipped: dry-run)")
+                    continue  # stays in pool; schedule_order re-releases
+                pool = [a for a in pool if a["task_id"] != task_id]
+                if action == "dead_letter":
+                    counts["dead_letter"] += 1
+                    _p_retry.write_dead_letter(
+                        task_id, tier, fclass, n + 1,
+                        reason=f"pipeline exhausted: {fclass}",
+                        path=rundir / "dead-letter.jsonl")
+                else:  # blocked / failed: terminal, recorded, never silent
+                    counts["blocked" if action == "blocked"
+                           else "failed"] += 1
+                    log(f"pipeline: {task_id} t{tier} {fclass} -> {action}")
+            if not progressed:
+                log("pipeline: wave made no progress; "
+                    f"{len(pool)} allocations pending")
+                break
+
+    _run_waves(list(allocs))
+
+    # ---- Tier 1: assembled from real T2 evidence, then run ----------------
+    t2_evidence = [ev_by_ref[b["bundle_id"]] for b in t2_bundles
+                   if ev_by_ref.get(b["bundle_id"])]
+    if t2_bundles and len(t2_evidence) == len(t2_bundles):
+        kit = _p_alloc.assemble_t1_kit(
+            pw_dict, [b["bundle_id"] for b in t2_bundles], t2_evidence,
+            specs_ref="sha256:" + _p_checks.content_hash(text),
+            constraints_ref="sha256:" + _p_checks.content_hash(
+                pw_dict.get("development_rules") or []),
+            run_id=run_id)
+        t1_env = _stamp(_p_worker.t1_envelope(kit, prompt_text),
+                        kit["assignment_id"])
+        t1_allocs = _p_alloc.assign_tiered(
+            [], [], t1_env, coord.snapshot(),
+            govern_fn=govern_fn, coordinator=coord, refusals_out=refusals)
+        counts["refusals"] = len(refusals)
+        for a in t1_allocs:
+            by_assignment[a["unit_ref"]] = (1, kit)
+        _run_waves(t1_allocs)
+
+    # ---- Record -----------------------------------------------------------
+    receipt = {
+        "schema": "lucidota-pipeline/1#cycle-receipt",
+        "run_id": run_id,
+        "workorder": str(wopath),
+        "flags": flag_state,
+        "partition": {"t3_units": len(t3_units),
+                      "t2_bundles": len(t2_bundles)},
+        "counts": counts,
+        "refusals": refusals,
+        "terminal_refs": sorted(terminal),
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    rundir.mkdir(parents=True, exist_ok=True)
+    (rundir / "cycle-receipt.json").write_text(
+        json.dumps(receipt, indent=1), encoding="utf-8")
+    ledger_note("pipeline-cycle", {"run_id": run_id, "flags": flag_state,
+                                   "counts": counts,
+                                   "receipt": str(rundir)})
+    log(f"pipeline: cycle {run_id} done counts={counts}")
+    return {"path": "pipeline", "flags": flag_state, "run_id": run_id,
+            "receipt": receipt}
+
+
 def main() -> None:
+    # PIPE-006: PIPELINE_MODE=enforced runs the minimal pipeline loop INSTEAD
+    # of the legacy pacers (the one pipeline entry point -- no second driver
+    # loop). Any other mode/kill: run_pipeline_cycle() is a no-op returning
+    # the legacy path, and the engine continues exactly as before.
+    cycle = run_pipeline_cycle()
+    if cycle["path"] == "pipeline":
+        return
     # SIGTERM hardening (wave-41, from wave-40 burn-death-investigation next_gap):
     # the 04:03Z incident was a VM reboot that SIGTERM/SIGKILLed the engine
     # mid-loop, and since main() caught only KeyboardInterrupt the death left
