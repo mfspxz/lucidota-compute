@@ -1,0 +1,39 @@
+{
+ "ts": "2026-10-09T04:01:54Z",
+ "rpm_60s": {},
+ "counts": {
+  "nvidia_ok": 0,
+  "nvidia_fail": 10,
+  "gemini_ok": 0,
+  "gemini_fail": 2,
+  "verify_ok": 2,
+  "verify_fail": 4,
+  "overrides": 228,
+  "blocked": 0,
+  "rate_limited": 226
+ },
+ "nvidia_paused": {
+  "paused": true,
+  "reason": "band utilization 0.581 >= guard 0.55"
+ },
+ "ai_router_live": false,
+ "queue_pending": 759,
+ "cycle": 7,
+ "cloudflare": {
+  "ai-router": {
+   "reachable": false,
+   "http": 0,
+   "note": "HTTPError: HTTP Error 401: Unauthorized"
+  },
+  "lucidota-exchange": {
+   "reachable": true,
+   "http": 200,
+   "note": "{\"ok\":true,\"version\":\"0.6.13\",\"resources\":32,\"at\":\"2026-10-09T04:01:50.052Z\"}"
+  },
+  "ctcc-router": {
+   "reachable": false,
+   "http": 0,
+   "note": "HTTPError: HTTP Error 404: Not Found"
+  }
+ }
+}

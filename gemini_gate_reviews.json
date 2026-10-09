@@ -1,0 +1,68 @@
+[
+ {
+  "gate": "contract",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-1898cd50cb0b\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"4fa68a186ea51d815794b5e6c196f54fa818eb3e3cf225cc64eccfe88d47fd38\", \"input_ref\": \"prompt-sha256:4fa68a186ea51d815794b5e6c196f54fa818eb3e3cf225cc64eccfe88d47fd38\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-1898cd50cb0b.txt\", \"output_tokens\": 158, \"latency_ms\": 2636, \"cost\": {\"prompt_tokens\": 265, \"total_tokens\": 423, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:20:10Z\"}",
+  "reviewed_at": "2026-10-08T20:20:10Z"
+ },
+ {
+  "gate": "tests",
+  "verifier_verdict": "FAIL",
+  "gemini_review": "{\"execution_id\": \"exec-db0f1fb5cfd3\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"4eec54c3ddc7193bb7d76421fce5d6415893463592c76cd6cf5d97db879a9f81\", \"input_ref\": \"prompt-sha256:4eec54c3ddc7193bb7d76421fce5d6415893463592c76cd6cf5d97db879a9f81\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-db0f1fb5cfd3.txt\", \"output_tokens\": 153, \"latency_ms\": 1514, \"cost\": {\"prompt_tokens\": 369, \"total_tokens\": 522, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:20:19Z\"}",
+  "reviewed_at": "2026-10-08T20:20:19Z"
+ },
+ {
+  "gate": "adversarial",
+  "verifier_verdict": "FAIL",
+  "gemini_review": "{\"execution_id\": \"exec-1c51c3278270\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"57d22a309045effcd0ea92977b68917af59adeff017deab457afc41a1a37b4ed\", \"input_ref\": \"prompt-sha256:57d22a309045effcd0ea92977b68917af59adeff017deab457afc41a1a37b4ed\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-1c51c3278270.txt\", \"output_tokens\": 175, \"latency_ms\": 7668, \"cost\": {\"prompt_tokens\": 245, \"total_tokens\": 420, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:20:33Z\"}",
+  "reviewed_at": "2026-10-08T20:20:33Z"
+ },
+ {
+  "gate": "boundaries",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-cbaef42cf120\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"cb036279153f0d0d0fa7014e1951d3cd8068e0416ae6f37b2d9340ca42c8c9bb\", \"input_ref\": \"prompt-sha256:cb036279153f0d0d0fa7014e1951d3cd8068e0416ae6f37b2d9340ca42c8c9bb\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-cbaef42cf120.txt\", \"output_tokens\": 183, \"latency_ms\": 2535, \"cost\": {\"prompt_tokens\": 246, \"total_tokens\": 429, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:20:43Z\"}",
+  "reviewed_at": "2026-10-08T20:20:43Z"
+ },
+ {
+  "gate": "independent",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-5836a915ed1f\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"f92bb09134b665340c04d1df0f815a2dcd625a97e49d46efc96e0300f8d2a02c\", \"input_ref\": \"prompt-sha256:f92bb09134b665340c04d1df0f815a2dcd625a97e49d46efc96e0300f8d2a02c\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-5836a915ed1f.txt\", \"output_tokens\": 150, \"latency_ms\": 1356, \"cost\": {\"prompt_tokens\": 241, \"total_tokens\": 391, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:20:51Z\"}",
+  "reviewed_at": "2026-10-08T20:20:51Z"
+ },
+ {
+  "gate": "dogfood",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-933791fd4537\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"90c8dc82eac14b3cfb9928e8b175abdfbaded0a9e6424057bc01adaca4e7a7cc\", \"input_ref\": \"prompt-sha256:90c8dc82eac14b3cfb9928e8b175abdfbaded0a9e6424057bc01adaca4e7a7cc\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-933791fd4537.txt\", \"output_tokens\": 168, \"latency_ms\": 1791, \"cost\": {\"prompt_tokens\": 238, \"total_tokens\": 406, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:21:00Z\"}",
+  "reviewed_at": "2026-10-08T20:21:00Z"
+ },
+ {
+  "gate": "benchmark",
+  "verifier_verdict": "FAIL",
+  "gemini_review": "{\"execution_id\": \"exec-c9443401ba84\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"2cb34b64adfc7ce3cd4b832914a51041cf97fcec6ca1ba5a4f0bc953d5a94e16\", \"input_ref\": \"prompt-sha256:2cb34b64adfc7ce3cd4b832914a51041cf97fcec6ca1ba5a4f0bc953d5a94e16\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-c9443401ba84.txt\", \"output_tokens\": 169, \"latency_ms\": 12317, \"cost\": {\"prompt_tokens\": 234, \"total_tokens\": 403, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:21:20Z\"}",
+  "reviewed_at": "2026-10-08T20:21:20Z"
+ },
+ {
+  "gate": "security",
+  "verifier_verdict": "FAIL",
+  "gemini_review": "{\"execution_id\": \"exec-7c26eda54432\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"c78f3cb2a7bebc9dd45d900dd1889f791bf9c67199d9eee0ce14c9bfdcfa6d9b\", \"input_ref\": \"prompt-sha256:c78f3cb2a7bebc9dd45d900dd1889f791bf9c67199d9eee0ce14c9bfdcfa6d9b\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-7c26eda54432.txt\", \"output_tokens\": 154, \"latency_ms\": 1525, \"cost\": {\"prompt_tokens\": 247, \"total_tokens\": 401, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:21:28Z\"}",
+  "reviewed_at": "2026-10-08T20:21:28Z"
+ },
+ {
+  "gate": "recovery",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-64e374b31e87\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"cc17eebbf90376bb01c67f68a5d0efeae0d6b7e3486030c1173caa32d31949ca\", \"input_ref\": \"prompt-sha256:cc17eebbf90376bb01c67f68a5d0efeae0d6b7e3486030c1173caa32d31949ca\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-64e374b31e87.txt\", \"output_tokens\": 169, \"latency_ms\": 1708, \"cost\": {\"prompt_tokens\": 222, \"total_tokens\": 391, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:21:37Z\"}",
+  "reviewed_at": "2026-10-08T20:21:37Z"
+ },
+ {
+  "gate": "reproducible",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-d7b51f86b72e\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"7a542f70a6db474e23530890445d176aa0938e3c07bd2a22fe727b229a433bf1\", \"input_ref\": \"prompt-sha256:7a542f70a6db474e23530890445d176aa0938e3c07bd2a22fe727b229a433bf1\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-d7b51f86b72e.txt\", \"output_tokens\": 188, \"latency_ms\": 2058, \"cost\": {\"prompt_tokens\": 244, \"total_tokens\": 432, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:21:46Z\"}",
+  "reviewed_at": "2026-10-08T20:21:46Z"
+ },
+ {
+  "gate": "evidence_complete",
+  "verifier_verdict": "PASS",
+  "gemini_review": "{\"execution_id\": \"exec-f0cde54a9eb4\", \"source_id\": \"gemini-direct\", \"task_features\": null, \"request_hash\": \"87855d5305bad70ac26e6e7b579c30900e632477bb4a46f3d07b7eda2575ffc9\", \"input_ref\": \"prompt-sha256:87855d5305bad70ac26e6e7b579c30900e632477bb4a46f3d07b7eda2575ffc9\", \"configuration\": {\"model\": \"gemini-flash-lite-latest\", \"max_tokens\": 400}, \"status\": \"success\", \"raw_output_ref\": \"/home/hatch/workspace/compute/raw/exec-f0cde54a9eb4.txt\", \"output_tokens\": 178, \"latency_ms\": 2629, \"cost\": {\"prompt_tokens\": 286, \"total_tokens\": 464, \"purpose\": \"independent gate review\", \"task_class\": \"review\"}, \"error\": null, \"created_at\": \"2026-10-08T20:21:56Z\"}",
+  "reviewed_at": "2026-10-08T20:21:56Z"
+ }
+]

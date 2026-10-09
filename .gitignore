@@ -14,3 +14,7 @@ routing-observations.jsonl
 falsification.jsonl
 claims.jsonl
 *.seal.json
+target/
+node_modules/
+.venv/
+state/
