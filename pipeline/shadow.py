@@ -474,6 +474,15 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
         "queued_ids": [str(r.get("task_id", "")) if isinstance(r, dict)
                        else "" for r in all_recs[:256]],
         "queued_ids_capped": len(all_recs) > 256,
+        # Full snapshot task-id set (uncapped): the known set for the
+        # actual-dispatch readers. "New" = absent from this snapshot at
+        # plan time, which IS the "created after plan time" contract --
+        # the capped top-256 queued_ids alone misclassifies pre-trial
+        # terminal tasks as new dispatches (comparator defect, trial 3).
+        # Sorted unique for a stable, compact plan record.
+        "queued_ids_all": sorted(
+            {str(r.get("task_id", "")) for r in all_recs
+             if isinstance(r, dict) and str(r.get("task_id", ""))}),
         "stream_scope": {"per_lane": SHADOW_STREAM_PEEK,
                          "lanes": sorted(
                              {str(c.get("lane", "")) for c in cands
@@ -559,13 +568,27 @@ def _read_actuals(path: Path, since_ts: str, row_fn):
     return actuals, skipped
 
 
+def _plan_known_ids(plan: dict) -> set:
+    """Full snapshot task-id known set for the actual-dispatch readers.
+
+    Prefers the uncapped ``queued_ids_all`` recorded by build_shadow_plan;
+    falls back to the capped ``queued_ids`` for plans written before the
+    trial-3 known-set fix. A task present in the snapshot existed at plan
+    time, so absence from the snapshot is exactly the "created after plan
+    time" contract."""
+    ids = plan.get("queued_ids_all")
+    if ids is None:
+        ids = plan.get("queued_ids", []) or []
+    return {str(i) for i in ids if str(i)}
+
+
 def actuals_from_queue(prev_plan: dict, current_records: list) -> list:
     """Actual dispatches from queue status transitions: a task the plan saw
     as queued whose status is no longer "queued" was dispatched by the
     engine. Provider/model/ts are unknown here (the queue fold doesn't
     record them) -- the receipt payload carries evidence="queue-transition"
     so the basis is explicit, and ORDER_DIFF stays silent on these."""
-    before = set(prev_plan.get("queued_ids", []))
+    before = _plan_known_ids(prev_plan)
     cur = {str(r.get("task_id", "")): r.get("status")
            for r in current_records or []}
     out = []
@@ -583,13 +606,15 @@ def actuals_new_tasks(prev_plan: dict, current_records: list) -> list:
 
     A record is "new" when its task_id is absent from the plan's
     queued_ids AND its status is terminal (dispatched and finished).
-    Each carries its stream slot fingerprint for matching against
-    planned pacer-stream slots; records without pacer provenance get
-    slot_id None and can only ever be UNPLANNED_DISPATCH (honest: the
-    allocator could not have planned them, and the coverage report
-    counts them as out-of-scope, not as allocator misses).
+    The known set is the plan's full snapshot (queued_ids_all); a task
+    absent from it was created after plan time. Each carries its stream
+    slot fingerprint for matching against planned pacer-stream slots;
+    records without pacer provenance get slot_id None and can only ever
+    be UNPLANNED_DISPATCH (honest: the allocator could not have planned
+    them, and the coverage report counts them as out-of-scope, not as
+    allocator misses).
     """
-    known = set(prev_plan.get("queued_ids", []) or [])
+    known = _plan_known_ids(prev_plan)
     out = []
     for r in current_records or []:
         if not isinstance(r, dict):

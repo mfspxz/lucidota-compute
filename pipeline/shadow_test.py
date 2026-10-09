@@ -375,6 +375,41 @@ def test_actuals_new_tasks(tmp_path):
     assert all(a["evidence"] == "queue-new" for a in actuals)
 
 
+def test_known_ids_full_snapshot(tmp_path):
+    p = _plan(tmp_path, n=300)
+    assert p["queued_ids_capped"] is True
+    assert len(p["queued_ids"]) == 256  # legacy capped field kept
+    assert p["queued_ids_all"] == sorted(f"t-{i:03d}" for i in range(300))
+    assert len(set(p["queued_ids_all"])) == 300
+
+
+def test_new_tasks_ignore_old_history(tmp_path):
+    # Trial-3 comparator defect: plan caps queued_ids at top-256 but the
+    # queue holds ~2400 records with ~1300 historical terminal tasks.
+    # Pre-trial tasks must NOT read as new dispatches.
+    plan = _plan(tmp_path, n=300)
+    cur = ([{"task_id": f"t-{i:03d}", "status": "completed",
+             "created_at": "2026-10-08"} for i in range(260, 290)]
+           + [{"task_id": f"t-{i:03d}", "status": "failed",
+               "created_at": "2026-10-07"} for i in range(290, 300)]
+           + [{"task_id": "t-brand-new", "status": "completed",
+               "created_at": "2026-10-09T14:00:00Z"}])
+    actuals = shadow.actuals_new_tasks(plan, cur)
+    by_id = {a["task_id"]: a for a in actuals}
+    # 40 pre-existing terminal tasks (beyond the 256 cap) excluded;
+    # only the genuinely new task counts as a new dispatch.
+    assert set(by_id) == {"t-brand-new"}
+    assert by_id["t-brand-new"]["evidence"] == "queue-new"
+
+
+def test_known_ids_fallback_old_plan(tmp_path):
+    plan = _plan(tmp_path, n=2)
+    old = {"queued_ids": plan["queued_ids"]}  # no queued_ids_all
+    assert shadow._plan_known_ids(old) == {"t-000", "t-001"}
+    assert shadow._plan_known_ids(plan) == {"t-000", "t-001"}
+    assert shadow._plan_known_ids({}) == set()
+
+
 def test_coverage_vacuous_is_not_pass(tmp_path):
     rep = shadow.coverage_report(plans=[], classified=[])
     assert rep["coverage"] is None
