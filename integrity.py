@@ -87,14 +87,18 @@ def _strip_meta(record: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Float codec + i64 interop pin — enforced at the append_chained boundary.
+# Float codec + i64 interop pin — enforced at BOTH append boundaries
+# (append_chained AND atomic_append_jsonl).
 #
 # LEDGER-FLOAT-1 (2026-10-08, ADR-FLOAT-1) adopted the {"$float": repr(f)}
 # canonical encoding for floats. Wave-37 (pl-chained-parity-decisions) moved
-# the encoding from ledger.record()'s boundary to HERE so every chained log
-# (executions.jsonl AND falsification.jsonl) gets the same guarantee: no raw
-# float ever reaches the hash input, so every chained record is re-hashable
-# by the Rust reference (canon::canonical rejects floats outright).
+# the encoding from ledger.record()'s boundary to the chained boundary so
+# every chained log (executions.jsonl AND falsification.jsonl) gets the same
+# guarantee: no raw float ever reaches the hash input, so every chained
+# record is re-hashable by the Rust reference (canon::canonical rejects
+# floats outright). Wave-39 (atomic-append-parity) extends the same boundary
+# to atomic_append_jsonl (the non-chained path, e.g. dispatches.jsonl):
+# floats are encoded and out-of-range integers rejected there too.
 # Encoding (not rejection) preserves the audit trail for real float-valued
 # fields like precision_requirement — the rejected alternative.
 #
@@ -173,12 +177,12 @@ _I64MAX = 2**63 - 1
 
 
 def _reject_out_of_range_ints(obj, where: str = "record"):
-    """Enforce the i64 interop contract (PL-REQ-019, XIMPL-2) on chained records.
+    """Enforce the i64 interop contract (PL-REQ-019, XIMPL-2) at append boundaries.
 
     The Rust reference (canon::canonical) rejects integers outside i64
-    range; chaining one here would produce a record the reference can never
+    range; writing one here would produce a record the reference can never
     re-hash. Fail-closed at the write boundary: raises ValueError, nothing
-    is chained. Wire-safe: the 2026-10-09 scan found zero out-of-range
+    is written. Wire-safe: the 2026-10-09 scan found zero out-of-range
     integers in any existing chained log, so no history is affected.
     """
     if isinstance(obj, bool):
@@ -225,10 +229,21 @@ def atomic_append_jsonl(path: str | Path, record: dict) -> dict:
     at any point leaves the old file or the new file — never a torn
     partial line. Callers must hold an inter-process lock across
     read-modify-write (see _locked) to avoid lost updates.
+
+    Parity boundary (wave-39 atomic-append-parity): the same rules as
+    append_chained — floats are encoded {"$float": repr(f)} (LEDGER-FLOAT-1)
+    and out-of-i64-range integers are rejected fail-closed (PL-REQ-019 /
+    XIMPL-2) BEFORE serialization, so the non-chained path can no longer
+    diverge from the Rust reference (canon::canonical). Existing bytes are
+    never rewritten; readers stay migration-aware (raw floats and $float
+    tags both decode via _decode_floats). Returns the record as written
+    (normalized form).
     """
     import os
     path = Path(path)
-    data = (_canonical(record) + "\n").encode("utf-8")
+    rec = _encode_floats(dict(record))
+    _reject_out_of_range_ints(rec)
+    data = (_canonical(rec) + "\n").encode("utf-8")
     existing = path.read_bytes() if path.exists() else b""
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     with open(tmp, "wb") as f:
@@ -242,7 +257,7 @@ def atomic_append_jsonl(path: str | Path, record: dict) -> dict:
         os.fsync(dfd)
     finally:
         os.close(dfd)
-    return record
+    return rec
 
 
 def _read_chunks(path: Path) -> list[bytes]:

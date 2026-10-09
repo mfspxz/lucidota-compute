@@ -283,6 +283,40 @@ check("i64 pin rejects nested out-of-range int", nested_raised)
 append_chained(p_pi, {"flag": True})
 check("bool values chain fine under the pin", True)
 
+# 18 — wave-39 atomic-append-parity: the NON-chained boundary
+# (atomic_append_jsonl) enforces the same Rust-parity rules as append_chained.
+from integrity import atomic_append_jsonl
+p_ap = fresh_tmp()
+written = atomic_append_jsonl(p_ap, {"score": 0.9, "nested": {"x": [1.5, -0.0]},
+                                     "inf": float("inf"), "i": 42})
+line_ap = p_ap.read_text().splitlines()[-1]
+parsed_ap = json.loads(line_ap)
+check("atomic_append encodes floats (no raw float on the wire)",
+      '"$float"' in line_ap and not _has_float(parsed_ap), line_ap[:80])
+check("atomic_append returns the normalized record as written",
+      written.get("score") == {"$float": "0.9"}
+      and written.get("nested") == {"x": [{"$float": "1.5"}, {"$float": "-0.0"}]},
+      "")
+check("atomic_append record decodes back to native floats",
+      integrity._decode_floats(parsed_ap)["score"] == 0.9
+      and integrity._decode_floats(parsed_ap)["nested"]["x"][0] == 1.5)
+check("atomic_append legacy raw-float bytes still decode",
+      integrity._decode_floats({"epoch": 1728000000.5})["epoch"] == 1728000000.5)
+n_ap_before = len(p_ap.read_text().splitlines())
+ap_rejected = 0
+for bad_int in [2**63, 2**64 - 1, 2**100, -(2**63) - 1]:
+    try:
+        atomic_append_jsonl(p_ap, {"i": bad_int})
+    except ValueError:
+        ap_rejected += 1
+check("atomic_append rejects out-of-i64 ints fail-closed (4/4)",
+      ap_rejected == 4, f"rejected={ap_rejected}")
+check("rejected int appended nothing",
+      len(p_ap.read_text().splitlines()) == n_ap_before,
+      f"lines={len(p_ap.read_text().splitlines())}")
+check("atomic_append in-range i64 boundaries fine",
+      atomic_append_jsonl(p_ap, {"a": 2**63 - 1, "b": -(2**63)})["a"] == 2**63 - 1)
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} integrity tests pass")

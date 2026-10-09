@@ -32,7 +32,7 @@ from pathlib import Path
 CDIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CDIR))
 
-from integrity import atomic_append_jsonl, _locked as _integrity_lock
+from integrity import atomic_append_jsonl, _locked as _integrity_lock, _decode_floats
 
 DISPATCHES_PATH = CDIR / "dispatches.jsonl"
 
@@ -98,7 +98,12 @@ def _load_events() -> list[dict]:
         line = line.strip()
         if line:
             try:
-                out.append(json.loads(line))
+                # Migration-aware read (wave-39 atomic-append-parity): new
+                # records encode floats as {"$float": repr(f)} at the write
+                # boundary; old bytes carry raw floats. _decode_floats is
+                # dual-accept — both decode to native floats, so downstream
+                # float arithmetic (staleness checks) keeps working.
+                out.append(_decode_floats(json.loads(line)))
             except Exception:
                 pass
     return out
