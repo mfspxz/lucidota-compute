@@ -660,7 +660,8 @@ def _fold_row(rec: dict):
         return None
     return {"task_id": str(rec.get("task_id", "")),
             "provider": str(rec.get("source", "")),
-            "model": "",
+            "model": str(rec.get("model", "")),
+            "slot_id": str(rec.get("slot_id", "")),
             "ts": str(rec.get("at", ""))}
 
 

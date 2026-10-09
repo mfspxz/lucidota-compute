@@ -86,6 +86,7 @@ from pipeline import (allocate as _p_alloc, checks as _p_checks,
                       retry as _p_retry, worker as _p_worker,
                       workorder as _p_wo)
 from pipeline import shadow as _p_shadow  # PIPE-010: shadow wiring (new)
+from pipeline import synthetic_dispatch as _p_synth  # PIPE-010 trial-5: synthetic dispatch harness
 
 OUTDIR = CDIR / "burn-outputs"
 STOPFILE = CDIR / "burn.STOP"
@@ -100,6 +101,30 @@ NVIDIA_CADENCE = 60.0 / 37   # ~37 RPM vs 39 RPM hard bucket
 VERIFY_CADENCE = 150.0
 SUPERVISOR_CADENCE = 300.0
 NVIDIA_BAND_GUARD = 0.55     # pause nvidia lane above this band utilization
+
+# PIPE-010 synthetic-dispatch harness (trial 5): deterministic completion
+# for shadow trials. Trial 4 measured 0 provider completions
+# (adapter-bucket rate limiting) so coverage was vacuous; this harness
+# closes that methodology gap. Flag-gated, NEVER the default path: real
+# dispatches are untouched unless PIPELINE_SYNTHETIC_DISPATCH=1.
+def _synthetic_on() -> bool:
+    """Read at call time, never cached (migration spec: flags uncached)."""
+    return os.environ.get("PIPELINE_SYNTHETIC_DISPATCH", "") == "1"
+
+
+def _synthetic_seed() -> int:
+    try:
+        return int(os.environ.get("PIPELINE_SYNTHETIC_SEED", "7") or 7)
+    except ValueError:
+        return 7
+
+
+def _synthetic_cadence() -> float:
+    try:
+        return max(0.05, float(
+            os.environ.get("PIPELINE_SYNTHETIC_CADENCE", "1.0") or 1.0))
+    except ValueError:
+        return 1.0
 
 AI_ROUTER_KEY = "ai-router/ai-router-free@worker-2026-10-07"
 AI_ROUTER_HEALTH = "https://ai-router.cutecity.workers.dev/health"
@@ -678,6 +703,64 @@ def dispatch_gemini(spec: dict) -> None:
         log(f"gemini-lane {tid} EXC\n{traceback.format_exc(limit=3)}")
 
 
+_synth_quota_box = {"q": None}
+
+
+def _synth_quota():
+    """One virtual quota pool per engine process (synthetic mode only)."""
+    q = _synth_quota_box["q"]
+    if q is None:
+        try:
+            limit = int(os.environ.get("PIPELINE_SYNTHETIC_QUOTA",
+                                       "100000") or 100000)
+        except ValueError:
+            limit = 100000
+        q = _p_synth.VirtualQuota(
+            limit=limit, log_path=CDIR / "synthetic-usage.jsonl")
+        _synth_quota_box["q"] = q
+    return q
+
+
+def _append_dispatch_fold(actual: dict) -> None:
+    """Append one synthetic actual to the dispatch fold (engine-locked)."""
+    with _lock:
+        with open(CDIR / "dispatches.jsonl", "a",
+                  encoding="utf-8") as fh:
+            fh.write(json.dumps(actual, sort_keys=True) + "\n")
+
+
+def dispatch_synthetic(spec: dict) -> None:
+    """Synthetic lane: deterministic completion, 0 real provider calls.
+
+    Runs ONLY under PIPELINE_SYNTHETIC_DISPATCH=1 (the pacer is only
+    started in that mode). The fake provider completes every dispatch:
+    virtual quota consumed, fold actual recorded with provider/ts/slot
+    metadata, queue row marked completed. Never touches a real adapter
+    or the network. spec["lane"] stays the corpus lane ("gemini") so
+    the stream slot fingerprint matches the plan's stream scope."""
+    spec = dict(spec)
+    corpus_lane = "gemini"  # the pacer runs on the gemini corpus
+    spec["lane"] = corpus_lane
+    rec = _queue_add(spec)
+    tid = rec["task_id"]
+    try:
+        ad = _p_synth.SyntheticDispatchAdapter(
+            seed=_synthetic_seed(), quota=_synth_quota(),
+            usage_log=CDIR / "synthetic-usage.jsonl")
+        actual = ad.complete_spec(spec, tid, corpus_lane)
+        _append_dispatch_fold(actual)
+        _queue_mark(tid, "completed")
+        _bump("synthetic_ok")
+    except _p_synth.SyntheticQuotaExceeded:
+        _queue_mark(tid, "blocked")
+        _bump("synthetic_quota")
+        log(f"synthetic-lane {tid}: virtual quota exhausted")
+    except Exception:
+        _queue_mark(tid, "failed")
+        _bump("synthetic_fail")
+        log(f"synthetic-lane {tid} EXC\n{traceback.format_exc(limit=3)}")
+
+
 VERIFY_CMDS = [
     {"cmd": ["cargo", "test", "-q"], "cwd": "/home/hatch/workspace/proof-ledger/rs",
      "timeout": 900, "label": "pl-cargo-test"},
@@ -1173,8 +1256,17 @@ def _maybe_shadow_plan(cycle: int) -> None:
         prev = _p_shadow.latest_plan(window_id=wid, before_cycle=cycle)
         if prev is not None:
             cur = Q._load()
-            actuals = _p_shadow.actuals_from_queue(prev, cur)
-            actuals.extend(_p_shadow.actuals_new_tasks(prev, cur))
+            if _synthetic_on():
+                # Synthetic mode: actuals come from the dispatch fold,
+                # which carries provider/ts/slot metadata (ORDER_DIFF
+                # and PROVIDER_DIFF become exercisable); the
+                # queue-transition readers are metadata-silent by
+                # design and stay the default elsewhere.
+                actuals, _skipped = _p_shadow.actuals_from_dispatch_fold(
+                    since_ts=prev.get("ts", ""))
+            else:
+                actuals = _p_shadow.actuals_from_queue(prev, cur)
+                actuals.extend(_p_shadow.actuals_new_tasks(prev, cur))
             rcpts = _p_shadow.compare_shadow(
                 plan=prev, actual_dispatches=actuals,
                 window_id=wid, cycle=prev.get("cycle"))
@@ -1220,6 +1312,12 @@ def _nvidia_gate() -> bool:
 
 
 def preflight() -> None:
+    if _synthetic_on():
+        # Synthetic mode: no real adapters exist to smoke-check, and the
+        # fake provider needs no preflight. Skipping avoids spending real
+        # quota/buckets the trial is designed to bypass.
+        log("preflight: synthetic mode -- real smoke checks skipped")
+        return
     log("preflight: adapter smoke checks")
     try:
         import gemini_rpm, nvidia_rpm
@@ -1609,16 +1707,28 @@ def main() -> None:
     # Gemini lane is synchronous (pool=None): the acquire-per-task happens
     # in the pacer thread itself, so dispatches can never bunch up the way
     # a pool decouples submission from execution.
-    threads = [
-        threading.Thread(target=_pacer,
-                         args=("nvidia", NVIDIA_CADENCE, dispatch_nvidia,
-                               "nvidia", nvidia_pool, _nvidia_gate),
-                         daemon=True),
-        threading.Thread(target=_pacer,
-                         args=("gemini", GEMINI_CADENCE, dispatch_gemini,
-                               "gemini", None, None),
-                         daemon=True),
-    ]
+    if _synthetic_on():
+        # Trial-5 harness: ONE pacer on the gemini corpus dispatches
+        # through the fake provider; the real lanes stay down so no
+        # real provider call can happen in this mode.
+        log("synthetic dispatch mode: real lanes down, fake provider up")
+        threads = [
+            threading.Thread(target=_pacer,
+                             args=("synthetic", _synthetic_cadence(),
+                                   dispatch_synthetic, "gemini", None, None),
+                             daemon=True),
+        ]
+    else:
+        threads = [
+            threading.Thread(target=_pacer,
+                             args=("nvidia", NVIDIA_CADENCE, dispatch_nvidia,
+                                   "nvidia", nvidia_pool, _nvidia_gate),
+                             daemon=True),
+            threading.Thread(target=_pacer,
+                             args=("gemini", GEMINI_CADENCE, dispatch_gemini,
+                                   "gemini", None, None),
+                             daemon=True),
+        ]
     for t in threads:
         t.start()
     cycle = 0
