@@ -134,16 +134,22 @@ def mode_of(args: argparse.Namespace) -> str:
 # Small helpers
 # ---------------------------------------------------------------------------
 
-def _utc_stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
-
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def make_run_id(wo_sha256: str) -> str:
-    return f"run-{_utc_stamp()}-{wo_sha256[:8]}"
+    # Red-team 7B: second-granularity stamps collide when two runs of the
+    # same work order start in the same second -> identical run dir ->
+    # silent last-writer-wins clobber of run-receipt.json/report.json
+    # (the foreign-receipt check passes: same work_order_sha256).
+    # Microseconds + pid make every run in every process unique.
+    # run_id identifies a RUN, not a work order: re-runs legitimately
+    # differ, and no consumer depends on same-second determinism.
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    return (f"run-{stamp}.{now.microsecond:06d}-"
+            f"{os.getpid()}-{wo_sha256[:8]}")
 
 
 def _canonical_bytes(obj) -> bytes:
