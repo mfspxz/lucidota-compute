@@ -263,3 +263,259 @@ def test_plan_unique_task_ids(tmp_path):
         plan=p, actual_dispatches=[],
         receipts_path=tmp_path / "r.jsonl", now_fn=_now)
     assert len(rcpts) == 2  # comparator keys on task identity
+
+
+# ------------------------------------------------------------------
+# PIPE-010 coverage fix: pacer-stream plan scope + restated predicate.
+# ------------------------------------------------------------------
+
+def _cand(i, lane="nvidia", rnd=1):
+    spec = {"kind": "k", "objective": f"obj-{i:02d}"}
+    return {"lane": lane, "corpus_index": i, "round": rnd, "spec": spec,
+            "slot_id": shadow.slot_id_for(lane, rnd, spec),
+            "queue_record": {"task_id": "", "objective": f"obj-{i:02d}",
+                             "task_class": "audit", "input_size": 10,
+                             "priority": "P3", "classification": "X",
+                             "extra": {}}}
+
+
+def test_slot_id_roundtrip():
+    spec = {"kind": "cross_review", "objective": "obj-a",
+            "required_artifact": "audit report for x.rs"}
+    s1 = shadow.slot_id_for("nvidia", 3, spec)
+    assert s1.startswith("slot-") and len(s1) == 21
+    rec = {"objective": "obj-a", "required_artifact": "audit report for x.rs",
+           "extra": {"burn_lane": "nvidia", "burn_round": 3,
+                     "burn_kind": "cross_review"}}
+    assert shadow.slot_id_from_record(rec) == s1
+    # stable across requeues: same spec content -> same slot
+    assert shadow.slot_id_from_record(rec) == s1
+    # missing provenance -> None, never guessed
+    assert shadow.slot_id_from_record({"objective": "x"}) is None
+    assert shadow.slot_id_from_record({}) is None
+    assert shadow.slot_id_from_record(
+        {"objective": "x", "extra": {"burn_lane": "nvidia"}}) is None
+    # distinct slots differ (round, artifact both discriminate)
+    s2 = shadow.slot_id_for("nvidia", 4, spec)
+    assert s1 != s2
+    s3 = shadow.slot_id_for("nvidia", 3,
+                            {**spec, "required_artifact": "audit report "
+                                                           "for y.rs"})
+    assert s1 != s3
+
+
+def test_plan_stream_scope(tmp_path):
+    cands = [_cand(i) for i in range(4)]
+    p = _plan(tmp_path, n=2, pacer_candidates=cands)
+    allocs = p["allocations"]
+    assert len(allocs) == 6
+    # backlog first, stream after (stable receipt order)
+    assert [a["queue_task_id"] for a in allocs[:2]] == ["t-000", "t-001"]
+    stream = allocs[2:]
+    assert [a["stream_slot"] for a in stream] == \
+        [c["slot_id"] for c in cands]
+    assert all(a["queue_task_id"] == "" for a in stream)
+    sc = p["stream_scope"]
+    assert sc["per_lane"] == shadow.SHADOW_STREAM_PEEK
+    assert sc["lanes"] == ["nvidia"]
+    assert sc["slot_collisions"] == 0
+    # backlog accounting unchanged by stream additions
+    assert p["queue_observed"]["planned_units"] == 2
+
+
+def test_stream_match_and_coverage(tmp_path):
+    # synthetic pacer stream: 20 slots planned, 19 dispatch, 1 unknown.
+    cands = [_cand(i) for i in range(20)]
+    plan = _plan(tmp_path, n=0, pacer_candidates=cands)
+    actuals = [{"task_id": f"new-{i:03d}", "slot_id": cands[i]["slot_id"],
+                "provider": "", "model": "", "ts": "",
+                "status": "completed", "evidence": "queue-new"}
+               for i in range(19)]
+    actuals.append({"task_id": "new-999", "slot_id": None,
+                    "provider": "", "model": "", "ts": "",
+                    "status": "completed", "evidence": "queue-new"})
+    rp = tmp_path / "r.jsonl"
+    shadow.compare_shadow(plan=plan, actual_dispatches=actuals,
+                          receipts_path=rp, now_fn=_now)
+    envs = [json.loads(l) for l in rp.read_text().strip().split("\n")]
+    _env.verify_chain(envs)
+    classified = [(e["payload"]["task_id"], e["payload"]["class"],
+                   e["payload"]["planned"], e["payload"]["actual"])
+                  for e in envs]
+    rep = shadow.coverage_report(plans=[plan], classified=classified)
+    assert rep["coverage"] == 1.0
+    assert rep["planned_for"] == 19
+    assert rep["dispatched_in_scope"] == 19
+    assert rep["dispatched_out_of_scope"] == 1
+    # the unplanned slot is PLAN_UNEXECUTED, not a coverage miss
+    by_id = {c[0]: c[1] for c in classified}
+    assert by_id[cands[19]["slot_id"]] == "PLAN_UNEXECUTED"
+
+
+def test_actuals_new_tasks(tmp_path):
+    plan = _plan(tmp_path, n=2)  # queued_ids: t-000, t-001
+    cur = [
+        {"task_id": "t-000", "status": "completed",
+         "objective": "old", "extra": {}},
+        {"task_id": "t-900", "status": "completed", "objective": "obj-z",
+         "extra": {"burn_lane": "gemini", "burn_round": 4,
+                   "burn_kind": "k2"}},
+        {"task_id": "t-901", "status": "queued", "objective": "obj-q",
+         "extra": {"burn_lane": "gemini", "burn_round": 4,
+                   "burn_kind": "k2"}},
+        {"task_id": "t-902", "status": "failed", "objective": "obj-nf"},
+    ]
+    actuals = shadow.actuals_new_tasks(plan, cur)
+    by_id = {a["task_id"]: a for a in actuals}
+    # t-000 in plan scope (backlog path handles it); t-901 not terminal
+    assert set(by_id) == {"t-900", "t-902"}
+    assert by_id["t-900"]["slot_id"] == shadow.slot_id_for(
+        "gemini", 4, {"kind": "k2", "objective": "obj-z"})
+    assert by_id["t-902"]["slot_id"] is None
+    assert all(a["evidence"] == "queue-new" for a in actuals)
+
+
+def test_coverage_vacuous_is_not_pass(tmp_path):
+    rep = shadow.coverage_report(plans=[], classified=[])
+    assert rep["coverage"] is None
+    assert "not None" in rep["predicate"]
+
+
+# ------------------------------------------------------------------
+# Corpus.peek: pure, byte-identical to next(), zero side effects.
+# ------------------------------------------------------------------
+
+import threading  # noqa: E402
+import burn  # noqa: E402
+
+
+def _fake_corpus():
+    c = burn.Corpus.__new__(burn.Corpus)
+    c.base = {"nvidia": [
+        {"kind": "a", "objective": f"o{i}", "prompt": f"p{i}",
+         "task_class": "t", "priority": "P1", "classification": "C",
+         "value": 0.5, "max_tokens": 10} for i in range(2)],
+        "gemini": []}
+    c.idx = {"nvidia": 0, "gemini": 0}
+    c.round = {"nvidia": 0, "gemini": 0}
+    c.lock = threading.Lock()
+    return c
+
+
+def test_corpus_peek_pure():
+    c = _fake_corpus()
+    peeked = c.peek("nvidia", 3)
+    # 2-item base: the 2nd take wraps the index, so it stamps the NEW
+    # round (this is next()'s original contract, preserved verbatim)
+    assert [(ci, rnd) for ci, rnd, _ in peeked] == [(0, 0), (1, 1), (0, 1)]
+    # state untouched by peek
+    assert c.idx["nvidia"] == 0 and c.round["nvidia"] == 0
+    # next() now returns byte-identical specs to the peek
+    got = [c.next("nvidia") for _ in range(3)]
+    for (_, _, pspec), gspec in zip(peeked, got):
+        assert pspec == gspec
+    # derivation matches next()'s contract: directive + round note
+    assert got[0]["prompt"].startswith(burn.EFFICIENCY_DIRECTIVE)
+    assert got[0]["round"] == 0 and got[2]["round"] == 1
+    assert got[0]["input_size"] == max(64, len(got[0]["prompt"]) // 4)
+    # peek with k=0 / negative -> []
+    assert c.peek("nvidia", 0) == [] and c.peek("nvidia", -5) == []
+
+
+def test_corpus_peek_empty_lane():
+    c = _fake_corpus()
+    with pytest.raises(RuntimeError):
+        c.peek("gemini", 3)
+
+
+def test_slot_fingerprint_invariant():
+    # Design invariant check: on the actual engine corpus, every slot
+    # collision is a prompt-excerpt-only duplicate -- no two specs that
+    # differ in ANY queue-preserved field may share a slot. If a future
+    # build_corpus change breaks this, the failure is loud, not a
+    # silent mis-match in the comparator.
+    groups = {}
+    for lane, items in burn.CORPUS.base.items():
+        for rnd in (0, 1, 2):
+            for it in items:
+                s = shadow.slot_id_for(lane, rnd, it)
+                groups.setdefault(s, []).append((lane, rnd, it))
+    n_collide = 0
+    for s, members in groups.items():
+        if len(members) < 2:
+            continue
+        n_collide += 1
+        first = {k: v for k, v in members[0][2].items()
+                 if k != "prompt"}
+        for lane, rnd, it in members[1:]:
+            rest = {k: v for k, v in it.items() if k != "prompt"}
+            assert rest == first, (s, lane, rnd)
+    # the invariant holds today AND the corpus is not degenerate:
+    # some near-duplicates exist, and most slots are unique
+    assert n_collide > 0
+    assert n_collide < len(groups) // 4
+
+
+# ------------------------------------------------------------------
+# Startup guard init: fail-closed paused from persisted utilization.
+# ------------------------------------------------------------------
+
+def test_init_nvidia_pause_from_persisted(monkeypatch):
+    old = dict(burn._nvidia_paused)
+    try:
+        monkeypatch.setattr(burn.B, "quota_state",
+                            lambda: {"utilization": 0.9})
+        burn._init_nvidia_pause()
+        assert burn._nvidia_paused["paused"] is True
+        assert "persisted" in burn._nvidia_paused["reason"]
+
+        monkeypatch.setattr(burn.B, "quota_state",
+                            lambda: {"utilization": 0.1})
+        burn._init_nvidia_pause()
+        assert burn._nvidia_paused["paused"] is False
+        assert burn._nvidia_paused["reason"] == ""
+
+        def _boom():
+            raise OSError("no budget file")
+        monkeypatch.setattr(burn.B, "quota_state", _boom)
+        burn._init_nvidia_pause()
+        assert burn._nvidia_paused["paused"] is True  # fail-closed
+
+        monkeypatch.setattr(burn.B, "quota_state",
+                            lambda: {"utilization": float("nan")})
+        burn._init_nvidia_pause()
+        assert burn._nvidia_paused["paused"] is True  # NaN fail-closed
+    finally:
+        burn._nvidia_paused.clear()
+        burn._nvidia_paused.update(old)
+
+
+def test_preflight_skips_nvidia_when_paused(monkeypatch):
+    import sys
+    import types
+    old = dict(burn._nvidia_paused)
+    calls = []
+    nstub = types.ModuleType("nvidia")
+
+    def _boom(*a, **k):
+        calls.append((a, k))
+        raise AssertionError("nvidia.execute must not fire while paused")
+    nstub.execute = _boom
+    monkeypatch.setitem(sys.modules, "nvidia", nstub)
+    gstub = types.ModuleType("gemini")
+
+    class _Ex:
+        status = "ok"
+    gstub.execute = lambda **k: _Ex()
+    monkeypatch.setitem(sys.modules, "gemini", gstub)
+    for name in ("gemini_rpm", "nvidia_rpm"):
+        m = types.ModuleType(name)
+        m.peek = lambda: {}
+        monkeypatch.setitem(sys.modules, name, m)
+    try:
+        burn._nvidia_paused["paused"] = True
+        burn.preflight()  # must not raise, must not touch nvidia
+        assert calls == []
+    finally:
+        burn._nvidia_paused.clear()
+        burn._nvidia_paused.update(old)

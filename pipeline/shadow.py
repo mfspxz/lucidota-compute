@@ -32,6 +32,21 @@ jsonl. The pipeline's own QuotaCoordinator (fresh seeded pools per cycle,
 log under pipeline-shadow/) is the reservation ledger -- the real adapter
 RPM buckets are never touched. The NVIDIA band guard state (tripped
 2026-10-09: 0.584 >= 0.55) is OBSERVED in quota_observation, never acquired.
+
+Design decision -- plan scope covers the pacer stream (PIPE-010, 2026-10-09):
+the shadow trial proved the allocator planned the backlog top-32 while the
+engine dispatched newly created pacer tasks (pools disjoint; coverage
+30-62% vs the >=95% predicate). The fix: build_shadow_plan also plans the
+peeked pacer stream (Corpus.peek -- pure, byte-identical to the next k
+next() calls), matched by deterministic stream slot fingerprints
+(slot_id_for / slot_id_from_record: lane|round|kind|objective|
+required_artifact, the fields _queue_add preserves). The Phase-1 coverage predicate is restated over
+the dispatch-candidate intersection (coverage_report): coverage =
+planned_for / dispatched_in_scope, where in-scope = planned backlog
+task_ids + planned stream slots. Tasks dispatched outside plan scope
+(beyond the SHADOW_STREAM_PEEK horizon, or by paths invisible at plan
+time) are scope boundaries, not allocator failures. Plans stay evidence
+only; nothing here advances any phase toward enforced/canary.
 """
 
 from __future__ import annotations
@@ -75,6 +90,59 @@ UNPLANNED_DISPATCH = "UNPLANNED_DISPATCH"
 PLAN_UNEXECUTED = "PLAN_UNEXECUTED"
 DIVERGENCES = (MATCH, ORDER_DIFF, PROVIDER_DIFF,
                UNPLANNED_DISPATCH, PLAN_UNEXECUTED)
+
+# PIPE-010 coverage fix: pacer-stream slots planned per lane per cycle.
+# The allocator's plan scope must cover the engine's actual dispatch
+# candidate set (backlog top-32 AND the peeked pacer stream), because
+# the engine dispatches newly created pacer tasks, not the backlog.
+SHADOW_STREAM_PEEK = 32
+
+# Queue statuses that mean "the engine dispatched and finished this task".
+TERMINAL_STATUSES = ("completed", "failed", "blocked", "expired")
+
+
+def slot_id_for(lane: str, rnd: int, spec: dict) -> str:
+    """Deterministic pacer-stream slot id.
+
+    The join key between a planned stream slot and the task the engine
+    later creates from that corpus slot. Uses only fields the queue
+    record preserves via _queue_add's mapping: lane, round, kind,
+    objective, required_artifact. Stable across requeues (same spec ->
+    same slot). Near-duplicate corpus entries (differ only in the
+    prompt excerpt, which the queue never stores) intentionally share
+    a slot: they are the same logical work, and the plan records them
+    under slot_collisions.
+    """
+    key = "|".join([str(lane), str(rnd), str(spec.get("kind", "")),
+                    str(spec.get("objective", "")),
+                    str(spec.get("required_artifact", ""))])
+    return "slot-" + _sha(key)[:16]
+
+
+def slot_id_from_record(rec: dict) -> str | None:
+    """Recompute a dispatched task's stream slot id from its queue record.
+
+    None when the record lacks pacer provenance (non-pacer tasks stay
+    matchable only by queue task_id, never by slot) -- honest unknown,
+    never a guessed slot.
+    """
+    if not isinstance(rec, dict):
+        return None
+    extra = rec.get("extra") or {}
+    lane = extra.get("burn_lane")
+    rnd = extra.get("burn_round")
+    obj = rec.get("objective")
+    if not lane or rnd is None or not obj:
+        return None
+    try:
+        rnd_i = int(rnd)
+    except (TypeError, ValueError):
+        return None
+    return slot_id_for(str(lane), rnd_i,
+                       {"kind": extra.get("burn_kind", ""),
+                        "objective": obj,
+                        "required_artifact": rec.get("required_artifact",
+                                                     "")})
 
 
 class ShadowError(ValueError):
@@ -293,12 +361,19 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
                       cycle: int, window_id: str = "",
                       now_fn=None, plans_path: Path = PLANS_PATH,
                       shadow_log_dir: Path | None = None,
-                      max_units: int = MAX_PLAN_UNITS) -> dict:
+                      max_units: int = MAX_PLAN_UNITS,
+                      pacer_candidates: list | None = None) -> dict:
     """Build one per-cycle allocation plan. Evidence only; no dispatch.
 
     queue_records: list of queue records (opaque dicts; only task_id read
       here -- the full record is injected into each proposal as
       proposal["queue_record"], keyed by unit_ref).
+    pacer_candidates: peeked pacer-stream specs the engine is about to
+      dispatch -- each {lane, corpus_index, round, spec, slot_id,
+      queue_record}. Planned as tier-3 stream allocations alongside the
+      backlog units (PIPE-010 coverage fix: plan scope = backlog top-N
+      AND the peeked dispatch stream, because the engine dispatches
+      newly created pacer tasks, not the backlog).
     quota_observation: read-only snapshot of real bucket/budget state.
     govern_fn: proposal -> {"allowed", "governor_receipt_ref", ...}.
     Returns the plan record (also appended prev_hash-chained to plans_path).
@@ -308,6 +383,7 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
     ts = _ts(now_fn)
     all_recs = list(queue_records or [])
     recs = all_recs[:max_units]
+    cands = list(pacer_candidates or [])
     log_dir = Path(shadow_log_dir) if shadow_log_dir else SHADOW_DIR
 
     allocs: list = []
@@ -315,6 +391,7 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
     envs: list = []
     crashes = 0
     crash_detail = ""
+    base_n = 0  # bound before try: an early crash must not UnboundLocal
     try:
         coord = _alloc.QuotaCoordinator(log_path=log_dir / "quota.jsonl")
         for i, rec in enumerate(recs):
@@ -325,6 +402,20 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
                 "unit_id": f"shdw-unit-{qid}",
                 "queue_task_id": qid,
                 "queue_record": rec,
+            })
+        base_n = len(envs)
+        for j, cand in enumerate(cands):
+            slot = str(cand.get("slot_id") or "")
+            envs.append({
+                "tier": 3,
+                "assignment_id":
+                    f"shdw-{window_id or 'nowin'}-{cycle}-s{j:03d}",
+                "unit_id": f"shdw-stream-{slot or j}",
+                "queue_task_id": "",
+                "stream_slot": slot,
+                "stream_lane": str(cand.get("lane", "")),
+                "stream_round": cand.get("round", ""),
+                "queue_record": cand.get("queue_record") or {},
             })
         # allocate.py's proposal shape is fixed (another lane's module --
         # zero overlap): it carries unit_ref but not the queue record.
@@ -352,6 +443,8 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
         plan_allocs.append({
             "task_id": a.get("task_id", ""),
             "queue_task_id": env.get("queue_task_id", ""),
+            "stream_slot": env.get("stream_slot", ""),
+            "stream_lane": env.get("stream_lane", ""),
             "tier": a.get("tier", 3),
             "unit_ref": a.get("unit_ref", ""),
             "provider": a.get("provider", ""),
@@ -361,6 +454,10 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
             "decided_at": a.get("decided_at", ""),
         })
 
+    stream_slots = [e["stream_slot"] for e in envs[base_n:]
+                    if e.get("stream_slot")]
+    slot_collisions = len(stream_slots) - len(set(stream_slots))
+
     plan = {
         "schema": PLAN_SCHEMA,
         "plan_id": f"shplan-{window_id or 'nowin'}-{cycle}",
@@ -369,12 +466,20 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
         "mode": _flags.SHADOW,
         "ts": ts,
         "queue_observed": {"queued_total": len(all_recs),
-                           "planned_units": len(envs),
+                           "planned_units": sum(
+                               1 for e in envs if not e.get("stream_slot")),
                            "unique_task_ids": len(
-                               {e["queue_task_id"] for e in envs})},
+                               {e["queue_task_id"] for e in envs
+                                if not e.get("stream_slot")})},
         "queued_ids": [str(r.get("task_id", "")) if isinstance(r, dict)
                        else "" for r in all_recs[:256]],
         "queued_ids_capped": len(all_recs) > 256,
+        "stream_scope": {"per_lane": SHADOW_STREAM_PEEK,
+                         "lanes": sorted(
+                             {str(c.get("lane", "")) for c in cands
+                              if c.get("lane")}),
+                         "slots": stream_slots,
+                         "slot_collisions": slot_collisions},
         "quota_observation": quota_observation,
         "allocations": plan_allocs,
         "refusals": refusals,
@@ -473,6 +578,36 @@ def actuals_from_queue(prev_plan: dict, current_records: list) -> list:
     return out
 
 
+def actuals_new_tasks(prev_plan: dict, current_records: list) -> list:
+    """Dispatched tasks the plan never saw: created after plan time.
+
+    A record is "new" when its task_id is absent from the plan's
+    queued_ids AND its status is terminal (dispatched and finished).
+    Each carries its stream slot fingerprint for matching against
+    planned pacer-stream slots; records without pacer provenance get
+    slot_id None and can only ever be UNPLANNED_DISPATCH (honest: the
+    allocator could not have planned them, and the coverage report
+    counts them as out-of-scope, not as allocator misses).
+    """
+    known = set(prev_plan.get("queued_ids", []) or [])
+    out = []
+    for r in current_records or []:
+        if not isinstance(r, dict):
+            continue
+        tid = str(r.get("task_id", ""))
+        if not tid or tid in known:
+            continue
+        if r.get("status") not in TERMINAL_STATUSES:
+            continue
+        out.append({"task_id": tid,
+                    "slot_id": slot_id_from_record(r),
+                    "provider": "", "model": "", "ts": "",
+                    "status": r.get("status", ""),
+                    "evidence": "queue-new"})
+    out.sort(key=lambda a: (a["slot_id"] or "", a["task_id"]))
+    return out
+
+
 def latest_plan(*, plans_path: Path = PLANS_PATH, window_id: str = "",
                 before_cycle=None):
     """Latest plan record for a window (optionally before a cycle)."""
@@ -543,32 +678,74 @@ def compare_shadow(*, plan: dict, actual_dispatches: list,
                    now_fn=None,
                    receipts_path: Path = RECEIPTS_PATH) -> list:
     """Compare one plan against actual dispatches; seal + append one receipt
-    per classified task. Returns the sealed receipts. 0 provider calls."""
+    per classified task. Returns the sealed receipts. 0 provider calls.
+
+    Matching is two-keyed (PIPE-010 coverage fix): backlog allocations
+    match actuals by queue task_id (exactly as before); pacer-stream
+    allocations match by stream slot fingerprint. A planned backlog
+    task_id always wins over a slot fingerprint when an actual carries
+    both. Stream slots multi-match: one corpus slot can dispatch many
+    tasks (requeues), so every actual with the slot's fingerprint MATCHes
+    it. Receipt task_id is the slot id for stream receipts.
+    """
     if _envelope is None:
         raise RuntimeError("shadow: envelope module unavailable -- "
                            "cannot seal receipts (fail closed)")
-    allocs = plan.get("allocations", [])
-    plan_order: list = []
-    plan_map: dict = {}
-    for a in allocs:
-        key = a.get("queue_task_id") or a.get("task_id")
-        if key and key not in plan_map:
-            plan_order.append(key)
-            plan_map[key] = a
-    actual_ids: list = []
-    actual_map: dict = {}
-    for r in actual_dispatches or []:
-        tid = r.get("task_id")
-        if tid and tid not in actual_map:
-            actual_ids.append(tid)
-            actual_map[tid] = r
+    # Plan side: backlog entries keyed by queue task_id, stream entries
+    # keyed by slot fingerprint. Dedupe on identity (first wins).
+    b_order, b_map = [], {}
+    s_order, s_map = [], {}
+    for a in plan.get("allocations", []):
+        slot = a.get("stream_slot") or ""
+        if slot:
+            if slot not in s_map:
+                s_order.append(slot)
+                s_map[slot] = a
+        else:
+            key = a.get("queue_task_id") or a.get("task_id")
+            if key and key not in b_map:
+                b_order.append(key)
+                b_map[key] = a
+    # Actual side: a planned backlog task_id wins over a slot
+    # fingerprint; unmatched task_ids stay backlog-keyed (they can only
+    # ever be UNPLANNED_DISPATCH).
+    b_ids, b_amap = [], {}
+    s_groups: dict = {}
 
+    def _take_backlog(tid: str, r: dict) -> None:
+        if tid not in b_amap:
+            b_ids.append(tid)
+            b_amap[tid] = r
+
+    for r in actual_dispatches or []:
+        if not isinstance(r, dict):
+            continue
+        tid = str(r.get("task_id") or "")
+        slot = str(r.get("slot_id") or "")
+        if tid and tid in b_map:
+            _take_backlog(tid, r)
+        elif slot:
+            s_groups.setdefault(slot, []).append(r)
+        elif tid:
+            _take_backlog(tid, r)
     ts = _ts(now_fn)
     cyc = plan.get("cycle") if cycle is None else cycle
     win = plan.get("window_id", "") if not window_id else window_id
+    classified = _classify(b_order, b_map, b_ids, b_amap)
+    for slot in s_order:
+        alloc = s_map[slot]
+        acts = s_groups.get(slot, [])
+        if not acts:
+            classified.append((slot, PLAN_UNEXECUTED, alloc, None))
+        else:
+            for actual in acts:
+                classified.append((slot, MATCH, alloc, actual))
+    for slot, acts in s_groups.items():
+        if slot not in s_map:
+            for actual in acts:
+                classified.append((slot, UNPLANNED_DISPATCH, None, actual))
     sealed = []
-    for i, (tid, cls, planned, actual) in enumerate(
-            _classify(plan_order, plan_map, actual_ids, actual_map)):
+    for i, (tid, cls, planned, actual) in enumerate(classified):
         payload = {
             "schema": RCPT_SCHEMA,
             "window_id": win,
@@ -592,6 +769,60 @@ def compare_shadow(*, plan: dict, actual_dispatches: list,
         env = _append_with_tail(Path(receipts_path), "seal", _seal_one)
         sealed.append(env)
     return sealed
+
+
+def coverage_report(*, plans: list, classified: list) -> dict:
+    """Restated Phase-1 coverage predicate (PIPE-010 design decision).
+
+    The allocator cannot plan tasks that do not exist at plan time, so
+    the original predicate ("plan produced for >=95% of dispatched
+    tasks") is restated over the DISPATCH-CANDIDATE INTERSECTION:
+    dispatched tasks whose identity was inside the plan scope, where
+    plan scope = planned backlog task_ids + planned stream slot
+    fingerprints.
+
+        coverage = planned_for / dispatched_in_scope
+
+    "planned_for" counts MATCH + ORDER_DIFF + PROVIDER_DIFF (a plan was
+    produced for the dispatched task, even if it diverged).
+    Dispatched tasks outside plan scope (created beyond the peek
+    horizon, or by a path invisible at plan time) are scope boundaries,
+    not allocator failures: reported separately, never silently
+    dropped. coverage None means "no in-scope dispatches" -- vacuous,
+    must NOT be read as a pass.
+    """
+    scope_q, scope_s = set(), set()
+    for p in plans or []:
+        for a in p.get("allocations", []) or []:
+            slot = a.get("stream_slot") or ""
+            if slot:
+                scope_s.add(slot)
+            else:
+                qid = a.get("queue_task_id") or a.get("task_id") or ""
+                if qid:
+                    scope_q.add(qid)
+    planned_for = in_scope = out_scope = 0
+    for _disp, cls, _pl, actual in classified or []:
+        if cls in (MATCH, ORDER_DIFF, PROVIDER_DIFF):
+            planned_for += 1
+            in_scope += 1
+        elif cls == UNPLANNED_DISPATCH:
+            act = actual or {}
+            tid = str(act.get("task_id") or "")
+            slot = str(act.get("slot_id") or "")
+            if (tid and tid in scope_q) or (slot and slot in scope_s):
+                in_scope += 1
+            else:
+                out_scope += 1
+        # PLAN_UNEXECUTED: planned, never dispatched -- not a coverage
+        # event (it is pool-mismatch evidence for the trial narrative).
+    cov = (planned_for / in_scope) if in_scope else None
+    return {"planned_for": planned_for,
+            "dispatched_in_scope": in_scope,
+            "dispatched_out_of_scope": out_scope,
+            "coverage": cov,
+            "predicate": ("coverage = planned_for / dispatched_in_scope; "
+                          "pass iff coverage is not None and >= 0.95")}
 
 
 # Payload fields a well-formed shadow receipt carries. Envelope

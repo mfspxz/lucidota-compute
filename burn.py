@@ -350,6 +350,26 @@ EFFICIENCY_DIRECTIVE = (
 )
 
 
+def _derive_spec(spec: dict, lane: str, rnd: int) -> dict:
+    """Stamp one corpus spec exactly as the pacer would dispatch it.
+
+    Pure function of (spec, lane, rnd): shared by Corpus.next and
+    Corpus.peek so a peeked stream is byte-identical to what the pacer
+    will actually generate -- including requeue double-stamping, which
+    is a deterministic consequence of the base item's current content.
+    """
+    note = ROUND_NOTES.get(rnd % 3, "")
+    prompt = spec["prompt"] + note
+    if lane == "nvidia":
+        # Reasoning models otherwise spend the whole token budget
+        # thinking and emit nothing (measured 2026-10-08).
+        prompt = EFFICIENCY_DIRECTIVE + prompt
+    spec["prompt"] = prompt
+    spec["round"] = rnd
+    spec["input_size"] = max(64, len(spec["prompt"]) // 4)
+    return spec
+
+
 class Corpus:
     def __init__(self):
         self.base = build_corpus()
@@ -357,27 +377,50 @@ class Corpus:
         self.round = {"nvidia": 0, "gemini": 0}
         self.lock = threading.Lock()
 
+    def _take_locked(self, lane: str):
+        """Advance one step. Lock must be held.
+        Returns (corpus_index, round, stamped spec)."""
+        items = self.base[lane]
+        if not items:
+            raise RuntimeError(f"empty corpus lane {lane}")
+        n = len(items)
+        ci = self.idx[lane] % n
+        ni = (self.idx[lane] + 1) % n
+        nrnd = self.round[lane] + (1 if ni == 0 else 0)
+        spec = _derive_spec(dict(items[ci]), lane, nrnd)
+        self.idx[lane], self.round[lane] = ni, nrnd
+        return ci, nrnd, spec
+
     def next(self, lane: str) -> dict:
+        with self.lock:
+            _, _, spec = self._take_locked(lane)
+            return spec
+
+    def peek(self, lane: str, k: int) -> list:
+        """Next k specs the pacer would generate, WITHOUT advancing state.
+
+        Pure read under the lock: byte-identical to the next k next()
+        calls (same derivation, same order, same requeue-shifted base),
+        zero side effects. The shadow planner uses this to put the
+        pacer-generated dispatch stream inside the plan scope
+        (PIPE-010 coverage fix): plans are evidence only, dispatch
+        untouched.
+        """
         with self.lock:
             items = self.base[lane]
             if not items:
                 raise RuntimeError(f"empty corpus lane {lane}")
-            i = self.idx[lane]
-            spec = dict(items[i])
-            self.idx[lane] = (i + 1) % len(items)
-            if self.idx[lane] == 0:
-                self.round[lane] += 1
-            rnd = self.round[lane]
-            note = ROUND_NOTES.get(rnd % 3, "")
-            prompt = spec["prompt"] + note
-            if lane == "nvidia":
-                # Reasoning models otherwise spend the whole token budget
-                # thinking and emit nothing (measured 2026-10-08).
-                prompt = EFFICIENCY_DIRECTIVE + prompt
-            spec["prompt"] = prompt
-            spec["round"] = rnd
-            spec["input_size"] = max(64, len(spec["prompt"]) // 4)
-            return spec
+            n = len(items)
+            i, rnd = self.idx[lane], self.round[lane]
+            out = []
+            for _ in range(max(0, int(k))):
+                ci = i % n
+                ni = (i + 1) % n
+                nrnd = rnd + (1 if ni == 0 else 0)
+                out.append((ci, nrnd,
+                            _derive_spec(dict(items[ci]), lane, nrnd)))
+                i, rnd = ni, nrnd
+            return out
 
 
 CORPUS = Corpus()
@@ -404,6 +447,28 @@ def _queue_add(spec: dict) -> dict:
                      classification=spec["classification"],
                      task_class=spec["task_class"],
                      input_size=spec["input_size"], extra=extra)
+
+
+def _spec_queue_record(spec: dict, lane: str) -> dict:
+    """Synthetic queue record for a peeked corpus spec.
+
+    Mirrors _queue_add's field mapping exactly, minus task_id (minted
+    only at real creation). Lets the shadow planner run the real
+    govern_fn over pacer-stream candidates without creating queue rows
+    or dispatching anything. Evidence only.
+    """
+    extra = {"purpose": spec["purpose"], "value": spec["value"],
+             "burn_lane": lane, "burn_kind": spec["kind"],
+             "burn_round": spec.get("round", 0)}
+    if spec.get("campaign"):
+        extra["campaign"] = spec["campaign"]
+    return {"task_id": "", "objective": spec["objective"],
+            "required_artifact": spec.get("required_artifact", ""),
+            "priority": spec["priority"],
+            "classification": spec["classification"],
+            "task_class": spec["task_class"],
+            "input_size": spec["input_size"], "extra": extra,
+            "status": "queued"}
 
 
 def _queue_mark(task_id: str, status: str, decision_hash: str = "") -> None:
@@ -909,6 +974,38 @@ def measured_rates(window_s: int = 60) -> dict:
     return {k: round(v * scale, 2) for k, v in sorted(rates.items())}
 
 
+def _init_nvidia_pause() -> None:
+    """PIPE-010 hardening: close the startup guard-evasion race.
+
+    _nvidia_paused used to initialize False, so the nvidia pacer fired
+    real dispatches for ~30-60s before supervisor cycle 1 ran
+    budget_guard() (4-6 calls per engine start on an already-tripped
+    lane). Now the paused state initializes from persisted utilization
+    (budget calls.jsonl via B.quota_state()) BEFORE preflight/pacers
+    start. Fail-closed: any read failure, missing budget, or NaN ->
+    utilization treated as 1.0 -> start paused. The pause threshold
+    matches budget_guard() exactly (no resume hysteresis at startup;
+    the guard re-evaluates every cycle).
+    """
+    try:
+        u = B.quota_state().get("utilization", 1.0)
+    except Exception:
+        u = 1.0
+    if not isinstance(u, (int, float)) or u != u:  # NaN guard
+        u = 1.0
+    with _lock:
+        if u >= NVIDIA_BAND_GUARD:
+            _nvidia_paused["paused"] = True
+            _nvidia_paused["reason"] = (
+                f"startup: persisted utilization {u:.3f} >= guard "
+                f"{NVIDIA_BAND_GUARD}")
+            log(f"BUDGET-GUARD: nvidia lane PAUSED at startup "
+                f"({_nvidia_paused['reason']})")
+        else:
+            _nvidia_paused["paused"] = False
+            _nvidia_paused["reason"] = ""
+
+
 def budget_guard() -> None:
     qs = B.quota_state()
     u = qs.get("utilization", 1.0)
@@ -1020,6 +1117,35 @@ def _shadow_govern(proposal: dict) -> dict:
                 "detail": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+def _shadow_pacer_candidates() -> list:
+    """Peek the pacer stream for the shadow plan's scope.
+
+    Evidence only: pure reads (Corpus.peek), no dispatch, no queue
+    rows. Gated lanes (nvidia paused) are skipped -- their stream will
+    not dispatch, so planning it would only manufacture
+    PLAN_UNEXECUTED noise. Part of the PIPE-010 coverage fix: the
+    allocator's plan scope must cover the engine's actual dispatch
+    candidate set, not just the backlog top-32.
+    """
+    cands: list = []
+    for lane in ("nvidia", "gemini"):
+        if lane == "nvidia":
+            with _lock:
+                if _nvidia_paused["paused"]:
+                    continue
+        try:
+            peeked = CORPUS.peek(lane, _p_shadow.SHADOW_STREAM_PEEK)
+        except Exception as exc:
+            log(f"shadow peek {lane} EXC: {exc}")
+            continue
+        for cidx, rnd, spec in peeked:
+            slot = _p_shadow.slot_id_for(lane, rnd, spec)
+            cands.append({"lane": lane, "corpus_index": cidx,
+                          "round": rnd, "spec": spec, "slot_id": slot,
+                          "queue_record": _spec_queue_record(spec, lane)})
+    return cands
+
+
 def _maybe_shadow_plan(cycle: int) -> None:
     """Build one shadow plan per cycle + compare the previous plan.
     Never raises into the engine: a shadow failure is logged, the cycle
@@ -1030,16 +1156,20 @@ def _maybe_shadow_plan(cycle: int) -> None:
         wid = _shadow_window_id()
         plan = _p_shadow.build_shadow_plan(
             queue_records=Q.pending(),
+            pacer_candidates=_shadow_pacer_candidates(),
             quota_observation=_shadow_quota_observation(),
             govern_fn=_shadow_govern,
             cycle=cycle, window_id=wid)
         log(f"shadow: plan {plan['plan_id']} "
             f"alloc={len(plan['allocations'])} "
+            f"stream={len(plan['stream_scope']['slots'])} "
             f"refusals={len(plan['refusals'])} "
             f"crashes={plan['allocator_crashes']}")
         prev = _p_shadow.latest_plan(window_id=wid, before_cycle=cycle)
         if prev is not None:
-            actuals = _p_shadow.actuals_from_queue(prev, Q._load())
+            cur = Q._load()
+            actuals = _p_shadow.actuals_from_queue(prev, cur)
+            actuals.extend(_p_shadow.actuals_new_tasks(prev, cur))
             rcpts = _p_shadow.compare_shadow(
                 plan=prev, actual_dispatches=actuals,
                 window_id=wid, cycle=prev.get("cycle"))
@@ -1099,18 +1229,26 @@ def preflight() -> None:
             f"{_read_output(ex).strip()[:40]}")
     except Exception as e:
         log(f"gemini preflight EXC: {e}")
-    try:
-        import nvidia as nad
-        # Preflight through the same model the router selects (best
-        # effective quality). gpt-oss-20b currently returns null content.
-        ex = nad.execute("nvidia/nemotron-3-super-120b-a12b",
-                         "Reply with exactly: ok",
-                         max_tokens=64, purpose="burn-engine preflight",
-                         task_class="inference", timeout=150)
-        log(f"nvidia preflight: {ex.status} "
-            f"{_read_output(ex).strip()[:40]}")
-    except Exception as e:
-        log(f"nvidia preflight EXC: {e}")
+    with _lock:
+        _nv_paused_at_start = _nvidia_paused["paused"]
+    if _nv_paused_at_start:
+        # PIPE-010 hardening: the lane is paused from persisted
+        # utilization -- a smoke check would spend the budget the guard
+        # is protecting. Skip it; the guard re-evaluates every cycle.
+        log("nvidia preflight skipped: lane paused at startup")
+    else:
+        try:
+            import nvidia as nad
+            # Preflight through the same model the router selects (best
+            # effective quality). gpt-oss-20b currently returns null content.
+            ex = nad.execute("nvidia/nemotron-3-super-120b-a12b",
+                             "Reply with exactly: ok",
+                             max_tokens=64, purpose="burn-engine preflight",
+                             task_class="inference", timeout=150)
+            log(f"nvidia preflight: {ex.status} "
+                f"{_read_output(ex).strip()[:40]}")
+        except Exception as e:
+            log(f"nvidia preflight EXC: {e}")
 
 
 # ---------------------------------------------------------------- pipeline mode (PIPE-006)
@@ -1456,6 +1594,10 @@ def main() -> None:
     ledger_note("burn-start", {
         "corpus": {k: len(v) for k, v in CORPUS.base.items()},
         "cadence": {"gemini_s": GEMINI_CADENCE, "nvidia_s": NVIDIA_CADENCE}})
+    # PIPE-010 hardening: seed the nvidia pause state from persisted
+    # utilization BEFORE preflight/pacers start (closes the startup
+    # guard-evasion race). Fail-closed: unknown utilization -> paused.
+    _init_nvidia_pause()
     preflight()
     nvidia_pool = ThreadPoolExecutor(max_workers=48,
                                      thread_name_prefix="nv")
