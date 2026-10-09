@@ -36,9 +36,11 @@ RPM buckets are never touched. The NVIDIA band guard state (tripped
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -103,31 +105,179 @@ def _canon(obj: dict) -> str:
                       ensure_ascii=False)
 
 
-def _tail_seal(path: Path, key: str) -> str:
-    """Seal (or prev_hash) of the last record in a jsonl file; GENESIS."""
-    prev = "GENESIS"
+# ---------------------------------------------------------------------------
+# Locked JSONL I/O: line-atomic appends, snapshot reads, fork-free chains.
+# ---------------------------------------------------------------------------
+#
+# Crash/kill + concurrency contract (red-team cycle 4):
+# - Writers take an exclusive advisory lock (fcntl LOCK_EX) plus a
+#   process-wide thread lock around every append. One logical write per
+#   append, fsync'd: concurrent LOCK_SH readers never observe a torn
+#   line, and concurrent writers cannot interleave bytes.
+# - Readers snapshot the whole file under a shared advisory lock
+#   (LOCK_SH): a reader racing a writer sees a clean prefix -- never a
+#   torn tail, never a codec accident.
+# - The read-tail -> seal -> append sequence is one critical section
+#   (_append_with_tail): two writers can never seal onto the same stale
+#   prev_hash, so the hash chain cannot fork. A fork that arrives by any
+#   other path (hand-edited file) still fails closed at verify_chain.
+# - Hostile lines (non-dict JSON, 100k-deep nesting, invalid UTF-8) are
+#   handled deterministically: data readers skip-and-count, verifiers
+#   fail closed with the line named. No raw AttributeError /
+#   RecursionError / UnicodeDecodeError ever escapes.
+# - A torn tail from a kill -9 is skipped at tail-read (the chain
+#   continues from the last complete record) but fails closed at
+#   verify_receipts with the exact line named: an incomplete write is
+#   indistinguishable from tampering, so verification must not silently
+#   pass over it. Repair = remove the torn line, then the chain
+#   verifies again.
+
+_APPEND_THREAD_LOCK = threading.Lock()
+
+
+def _snapshot_bytes(path: Path) -> bytes | None:
+    """Whole-file snapshot under a shared advisory lock.
+
+    None when the file does not exist (preserves every reader's
+    historical missing-file contract). Any other OSError also yields
+    None -- a file we cannot read is treated as absent, as before.
+    """
     try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                prev = rec.get(key, prev) or prev
+        fd = os.open(path, os.O_RDONLY)
     except OSError:
-        pass
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        try:
+            chunks = []
+            while True:
+                b = os.read(fd, 1 << 20)
+                if not b:
+                    break
+                chunks.append(b)
+            return b"".join(chunks)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _snapshot_lines(path: Path) -> list[str] | None:
+    """Snapshot text lines of path, or None if missing.
+
+    Undecodable bytes become U+FFFD (errors="replace"): they can only
+    make a line unparseable, which every reader already handles
+    deterministically. Never raises UnicodeDecodeError.
+    """
+    data = _snapshot_bytes(path)
+    if data is None:
+        return None
+    return data.decode("utf-8", errors="replace").splitlines()
+
+
+def _loads_line(line: str):
+    """Parse one stripped line. Returns (True, obj) or (False, None);
+    never raises. ValueError covers malformed JSON; RecursionError
+    covers hostile 100k-deep nesting -- both mean "corrupt line"."""
+    try:
+        return True, json.loads(line)
+    except (ValueError, RecursionError):
+        return False, None
+
+
+def _tail_from_lines(lines, key: str) -> str:
+    """Seal (or prev_hash) of the last well-formed record; GENESIS.
+
+    Corrupt lines (unparseable, non-dict) are skipped: the tail is the
+    last complete record, so a crash-torn tail does not brick the
+    chain -- but verify_* still fails closed on the torn line itself.
+    """
+    prev = "GENESIS"
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        ok, rec = _loads_line(line)
+        if not ok or not isinstance(rec, dict):
+            continue
+        prev = rec.get(key, prev) or prev
     return prev
 
 
+def _tail_seal(path: Path, key: str) -> str:
+    """Seal (or prev_hash) of the last record in a jsonl file; GENESIS."""
+    lines = _snapshot_lines(Path(path))
+    if lines is None:
+        return "GENESIS"
+    return _tail_from_lines(lines, key)
+
+
 def _append(path: Path, record: dict) -> None:
+    """Append one canonical-JSON line, atomically.
+
+    Serialized across threads (module lock) and processes (advisory
+    LOCK_EX); a single logical write under O_APPEND, then fsync. No
+    torn or interleaved lines, even for multi-hundred-KB records under
+    16-way concurrent writers.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(_canon(record) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    data = (_canon(record) + "\n").encode("utf-8")
+    with _APPEND_THREAD_LOCK:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                view = memoryview(data)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+                os.fsync(fd)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _append_with_tail(path: Path, key: str, build) -> dict:
+    """Read the tail seal, build the record from it, append -- atomically.
+
+    The whole read-tail -> build -> append sequence holds the thread
+    lock and an exclusive advisory file lock, so concurrent writers
+    cannot seal onto the same stale prev_hash (chain fork). `build`
+    receives the tail seal/prev_hash and returns the record to append.
+    Returns the built record.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _APPEND_THREAD_LOCK:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                chunks = []
+                os.lseek(fd, 0, os.SEEK_SET)
+                while True:
+                    b = os.read(fd, 1 << 20)
+                    if not b:
+                        break
+                    chunks.append(b)
+                prev = _tail_from_lines(
+                    b"".join(chunks).decode("utf-8", errors="replace")
+                    .splitlines(), key)
+                record = build(prev)
+                data = (_canon(record) + "\n").encode("utf-8")
+                os.lseek(fd, 0, os.SEEK_END)
+                view = memoryview(data)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+                os.fsync(fd)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return record
 
 
 def window_id(now_fn=None) -> str:
@@ -230,12 +380,17 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
         "refusals": refusals,
         "allocator_crashes": crashes,
         "crash_detail": crash_detail,
-        "prev_hash": _tail_seal(Path(plans_path), "seal"),
     }
-    plan["seal"] = _sha(_canon({k: v for k, v in plan.items()
-                                if k != "seal"}))
-    _append(Path(plans_path), plan)
-    return plan
+
+    def _finish(prev: str) -> dict:
+        # Read-tail -> seal -> append is one locked critical section:
+        # concurrent plan builders cannot fork the plans chain.
+        plan["prev_hash"] = prev
+        plan["seal"] = _sha(_canon({k: v for k, v in plan.items()
+                                    if k != "seal"}))
+        return plan
+
+    return _append_with_tail(Path(plans_path), "seal", _finish)
 
 
 # ---------------------------------------------------------------------------
@@ -278,26 +433,23 @@ def _exec_row(rec: dict):
 def _read_actuals(path: Path, since_ts: str, row_fn):
     actuals: list = []
     skipped = 0
-    try:
-        fh = open(path, encoding="utf-8")
-    except OSError:
+    lines = _snapshot_lines(Path(path))
+    if lines is None:
         return actuals, skipped
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                skipped += 1
-                continue
-            row = row_fn(rec)
-            if row is None:
-                continue
-            if row["ts"] < since_ts or not row["task_id"]:
-                continue
-            actuals.append(row)
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        ok, rec = _loads_line(line)
+        if not ok or not isinstance(rec, dict):
+            skipped += 1
+            continue
+        row = row_fn(rec)
+        if row is None:
+            continue
+        if row["ts"] < since_ts or not row["task_id"]:
+            continue
+        actuals.append(row)
     actuals.sort(key=lambda r: r["ts"])
     return actuals, skipped
 
@@ -325,26 +477,23 @@ def latest_plan(*, plans_path: Path = PLANS_PATH, window_id: str = "",
                 before_cycle=None):
     """Latest plan record for a window (optionally before a cycle)."""
     best = None
-    try:
-        fh = open(plans_path, encoding="utf-8")
-    except OSError:
+    lines = _snapshot_lines(Path(plans_path))
+    if lines is None:
         return None
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if window_id and rec.get("window_id") != window_id:
-                continue
-            if (before_cycle is not None
-                    and rec.get("cycle", 0) >= before_cycle):
-                continue
-            if best is None or rec.get("ts", "") >= best.get("ts", ""):
-                best = rec
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        ok, rec = _loads_line(line)
+        if not ok or not isinstance(rec, dict):
+            continue
+        if window_id and rec.get("window_id") != window_id:
+            continue
+        if (before_cycle is not None
+                and rec.get("cycle", 0) >= before_cycle):
+            continue
+        if best is None or rec.get("ts", "") >= best.get("ts", ""):
+            best = rec
     return best
 
 
@@ -432,37 +581,80 @@ def compare_shadow(*, plan: dict, actual_dispatches: list,
             "actual": actual,
             "ts": ts,
         }
-        env = _envelope.wrap(
-            ACTOR, f"shdwrcpt-{win or 'nowin'}-{cyc}-{i:04d}",
-            "claimed", payload,
-            prev_hash=_tail_seal(Path(receipts_path), "seal"), ts=ts)
-        _append(Path(receipts_path), env)
+
+        def _seal_one(prev: str, _payload=payload, _i=i) -> dict:
+            # Tail-read -> seal -> append is one locked critical
+            # section: concurrent comparators cannot fork the chain.
+            return _envelope.wrap(
+                ACTOR, f"shdwrcpt-{win or 'nowin'}-{cyc}-{_i:04d}",
+                "claimed", _payload, prev_hash=prev, ts=ts)
+
+        env = _append_with_tail(Path(receipts_path), "seal", _seal_one)
         sealed.append(env)
     return sealed
 
 
+# Payload fields a well-formed shadow receipt carries. Envelope
+# authenticity is necessary but not sufficient: a sealed receipt with a
+# wrong schema version, an unknown field, or an out-of-vocabulary
+# divergence class is rejected here, fail closed (cycle-1 precedent:
+# never silently accepted).
+_RCPT_FIELDS = frozenset({
+    "schema", "window_id", "cycle", "plan_id", "plan_ts",
+    "task_id", "class", "planned", "actual", "ts",
+})
+
+
+def _check_receipt_schema(env: dict, index: int) -> None:
+    """Fail-closed payload-schema check for one verified envelope."""
+    payload = env.get("payload")
+    # envelope.verify_chain already proved payload is a dict.
+    schema = payload.get("schema")
+    if schema != RCPT_SCHEMA:
+        raise ShadowError(
+            f"shadow receipt {index}: wrong payload schema {schema!r} "
+            f"(want {RCPT_SCHEMA!r})")
+    unknown = sorted(k for k in payload if k not in _RCPT_FIELDS)
+    if unknown:
+        raise ShadowError(
+            f"shadow receipt {index}: unknown payload fields {unknown}")
+    cls = payload.get("class")
+    if cls not in DIVERGENCES:
+        raise ShadowError(
+            f"shadow receipt {index}: unknown divergence class {cls!r}")
+
+
 def verify_receipts(receipts_path: Path = RECEIPTS_PATH) -> dict:
     """Phase-1 predicate (c), executable: every shadow receipt must
-    chain-verify via envelope.verify_chain. Returns counts; raises on
-    any verification failure (fail closed)."""
+    chain-verify via envelope.verify_chain AND carry a well-formed
+    shadow-receipt payload schema. Returns counts; raises on any
+    verification failure (fail closed).
+
+    The file is read as one LOCK_SH snapshot: a writer racing this call
+    can only extend the file after the snapshot, so verification always
+    covers a clean prefix -- never a torn tail, never a codec accident.
+    """
     if _envelope is None:
         raise RuntimeError("shadow: envelope module unavailable")
-    envs = []
-    try:
-        with open(receipts_path, encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                line = line.strip()
-                if line:
-                    try:
-                        envs.append(json.loads(line))
-                    except ValueError:
-                        # A corrupt line is a verification failure, not a
-                        # skipped row: fail closed with a verification
-                        # verdict, never a raw JSONDecodeError.
-                        raise ShadowError(
-                            f"corrupt shadow receipt line {lineno}: "
-                            "verification failed")
-    except OSError:
+    lines = _snapshot_lines(Path(receipts_path))
+    if lines is None:
         return {"receipts": 0, "verified": True}
+    envs = []
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line:
+            continue
+        ok, env = _loads_line(line)
+        if not ok:
+            # A corrupt line is a verification failure, not a skipped
+            # row: fail closed with a verification verdict, never a raw
+            # JSONDecodeError (or RecursionError on hostile nesting).
+            raise ShadowError(
+                f"corrupt shadow receipt line {lineno}: "
+                "verification failed")
+        envs.append(env)
+    # Authenticity first, then payload-schema binding.
     _envelope.verify_chain(envs)
+    for i, env in enumerate(envs):
+        _check_receipt_schema(env, i)
     return {"receipts": len(envs), "verified": True}

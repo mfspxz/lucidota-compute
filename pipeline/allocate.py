@@ -251,6 +251,11 @@ class QuotaCoordinator:
         self._lock = threading.Lock()
         self._log_path = Path(log_path) if log_path else _DEFAULT_LOG
         self._now_fn = now_fn
+        #: Anomalies observed by the last replay_log() into this coordinator
+        #: (corrupt lines skipped, unknown events, unknown pools, missing
+        #: log). Fresh coordinators have none. Replay never fails silently:
+        #: anything it could not apply deterministically is listed here.
+        self.replay_anomalies: list[str] = []
 
     # -- log -------------------------------------------------------------
     def _append_log(self, record: dict) -> None:
@@ -423,44 +428,129 @@ class QuotaCoordinator:
     @classmethod
     def replay_log(cls, log_path, now_fn=None) -> "QuotaCoordinator":
         """Rebuild pool accounting from the append-only log (kill-and-replay).
-        Terminal reservations (consumed/released/expired) free their held units;
-        only still-reserved reservations hold capacity."""
+
+        Terminal reservations (consumed/released/expired) free their held
+        units; only still-reserved reservations hold capacity. A reserved
+        reservation whose expires_ts has already passed under now_fn is
+        rebuilt as "expired" (never re-held): replay accounts for TTL, it
+        does not resurrect dead holds.
+
+        Fail-closed, never silent (RT4B): a torn or corrupt line (a kill can
+        only tear the TAIL of an append-only log; multi-writer interleaving
+        can tear anywhere) is SKIPPED and recorded in replay_anomalies --
+        never half-applied, never a crash. Structurally malformed events
+        (missing keys, bad types), unknown pools, and unknown event names
+        are likewise skipped-and-counted. A missing log file is treated as
+        a fresh start and flagged. replay_log is read-only: it never writes
+        to the log, so double replay is a no-op by construction.
+        """
         coord = cls(pools={}, log_path=log_path, now_fn=now_fn)
+        anomalies: list[str] = []
         path = Path(log_path)
         if not path.exists():
             seed = seed_pools()
             coord.pools = dict(seed["pools"])
+            anomalies.append(f"log missing: {path} treated as fresh start")
+            coord.replay_anomalies = anomalies
             return coord
+        seed = seed_pools()["pools"]
         pools: dict[str, dict] = {}
         reservations: dict[str, dict] = {}
+
+        def _bad_event(line_no: int, why: str) -> None:
+            anomalies.append(f"line {line_no}: {why} -- skipped")
+
+        def _is_i64(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool)
+
         with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+            for line_no, line in enumerate(fh, 1):
+                stripped = line.strip()
+                if not stripped:
                     continue
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(stripped)
+                except json.JSONDecodeError:
+                    # Torn tail (kill mid-append) or corrupt line: drop the
+                    # entry, never half-apply it. Fail direction is
+                    # fail-closed for a torn "released" (hold stays) and
+                    # capacity-undercounting for a torn "reserved" (the
+                    # reservation was never durably confirmed); both are
+                    # recorded here, never silent.
+                    _bad_event(line_no, "torn/corrupt JSON")
+                    continue
+                if not isinstance(rec, dict):
+                    _bad_event(line_no, "non-object record")
+                    continue
                 event = rec.get("event")
                 if event == "reserved":
-                    reservations[rec["reservation_id"]] = dict(rec)
+                    rid = rec.get("reservation_id")
+                    pid = rec.get("pool_id")
+                    units = rec.get("units")
+                    state = rec.get("state", "reserved")
+                    if (not isinstance(rid, str) or not rid
+                            or not isinstance(pid, str) or not pid
+                            or not _is_i64(units) or units < 0
+                            or state not in RESERVATION_STATES):
+                        _bad_event(line_no, "malformed reserved event")
+                        continue
+                    if pid not in seed:
+                        _bad_event(line_no,
+                                   f"reserved event for unknown pool {pid!r}")
+                        continue
+                    reservations[rid] = dict(rec)
                 elif event in ("released", "consumed", "expired"):
-                    rid = rec["reservation_id"]
+                    rid = rec.get("reservation_id")
+                    if not isinstance(rid, str) or not rid:
+                        _bad_event(line_no, f"malformed {event} event")
+                        continue
+                    if event == "consumed":
+                        au = rec.get("actual_units", 0)
+                        if not _is_i64(au) or au < 0:
+                            _bad_event(line_no,
+                                       "consumed event with bad actual_units")
+                            continue
                     if rid in reservations:
                         reservations[rid]["state"] = event
                         if event == "consumed":
-                            reservations[rid]["actual_units"] = rec.get("actual_units", 0)
-        seed = seed_pools()["pools"]
+                            reservations[rid]["actual_units"] = rec.get(
+                                "actual_units", 0)
+                elif event in ("refused", "deduped"):
+                    continue  # routine, create no reservations
+                else:
+                    _bad_event(line_no, f"unknown event {event!r}")
+
+        now = _utc_now(now_fn)
         for pid, p in seed.items():
             pools[pid] = dict(p)
             pools[pid]["held"] = 0
             pools[pid]["consumed"] = 0
-        for r in reservations.values():
-            pool = pools.get(r["pool_id"])
-            if pool is None:
-                continue
+        for rid, r in reservations.items():
+            if r["state"] == "reserved":
+                # TTL is accounted at replay: an in-flight hold whose TTL
+                # already elapsed is expired, not re-held (RT4B-002).
+                try:
+                    exp = datetime.fromisoformat(
+                        r["expires_ts"].replace("Z", "+00:00"))
+                    if exp.tzinfo is None:
+                        exp = exp.replace(tzinfo=timezone.utc)
+                except (ValueError, AttributeError, KeyError):
+                    anomalies.append(
+                        f"reservation {rid}: bad expires_ts -- kept reserved")
+                else:
+                    if exp <= now:
+                        r["state"] = "expired"
+            pool = pools[r["pool_id"]]
             if r["state"] == "reserved":
                 pool["held"] += r["units"]
             elif r["state"] == "consumed":
-                pool["consumed"] += r.get("actual_units", r["units"])
+                au = r.get("actual_units", r["units"])
+                if not _is_i64(au) or au < 0:
+                    anomalies.append(
+                        f"reservation {rid}: bad stored actual_units -- "
+                        f"used reserved units")
+                    au = r["units"]
+                pool["consumed"] += au
             key = r.get("idempotency_key", "")
             if isinstance(key, str) and key:
                 # Rebuild the idempotency index for live AND terminal
@@ -470,6 +560,7 @@ class QuotaCoordinator:
                 coord._idempotency[key] = r["reservation_id"]
         coord.pools = pools
         coord.reservations = reservations
+        coord.replay_anomalies = anomalies
         return coord
 
 

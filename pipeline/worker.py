@@ -589,8 +589,21 @@ def run_unit(envelope: dict, allocation: dict, adapter,
     # A raising adapter is a failed attempt, never an escaped exception:
     # the supervised dispatch always closes via fail_dispatch + sealed
     # receipt, so a crashing worker cannot leave a zombie "executing".
+    # BaseExceptions need explicit handling because `except Exception`
+    # does not catch them:
+    #   - SystemExit from a hostile adapter must not exit the driver
+    #     process (sys.exit() with no code exits 0: silent success).
+    #     Fail closed as a named failed attempt instead.
+    #   - KeyboardInterrupt still aborts the run (operator intent), but
+    #     only after the attempt is recorded failed and fail_dispatch
+    #     runs, so the interrupt cannot leave a zombie "executing".
     try:
         result = adapter.execute(envelope)
+    except KeyboardInterrupt:
+        fail("adapter_keyboard_interrupt: KeyboardInterrupt")
+        raise
+    except SystemExit as exc:
+        return fail(f"adapter_system_exit: SystemExit code={exc.code!r}")
     except Exception as exc:
         return fail(f"adapter_exception: {type(exc).__name__}: {exc}")
     if not isinstance(result, dict):
