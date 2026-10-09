@@ -429,8 +429,22 @@ class AttemptRecord:
     allocation_ref: str
     artifact_ref: str
     check_result_ref: str | None
-    terminal_state: str  # completed | failed | timeout
+    terminal_state: str  # closed vocabulary, validated below
     receipt: dict = field(default_factory=dict)
+
+    # Valid states observed across producers: worker emits
+    # completed/failed/timeout; the driver stamps running/dead_letter/blocked
+    # via apply_terminal_state (ATTEMPT_TERMINAL). A typo'd state would sail
+    # through driver.py's `== "completed"` comparisons and misroute a
+    # completion as a failure -- fail closed at construction instead.
+    _TERMINAL_STATES = frozenset(
+        {"running", "completed", "failed", "timeout", "dead_letter", "blocked"})
+
+    def __post_init__(self) -> None:
+        if self.terminal_state not in self._TERMINAL_STATES:
+            raise ValueError(
+                f"terminal_state {self.terminal_state!r} not in closed "
+                f"vocabulary {sorted(self._TERMINAL_STATES)}")
 
     def to_dict(self) -> dict:
         return {
