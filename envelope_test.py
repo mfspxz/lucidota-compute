@@ -266,6 +266,37 @@ def test_verify_chain_start_prev_anchoring():
     print("12. verify_chain start_prev anchoring: OK")
 
 
+def test_ximpl2_i64_interop_pin():
+    # XIMPL-2: integers outside [-2^63, 2^63-1] are rejected fail-closed
+    # (the Rust reference cannot represent them; PL-REQ-019).
+    for bad in (2**63, 2**64 - 1, 2**64, 10**100, -(2**63) - 1):
+        try:
+            E.canonical({"n": bad})
+        except E.EnvelopeError:
+            pass
+        else:
+            raise AssertionError(f"out-of-i64-range int accepted: {bad}")
+        # nested positions too
+        try:
+            E.canonical({"a": [{"b": bad}]})
+        except E.EnvelopeError:
+            pass
+        else:
+            raise AssertionError(f"nested out-of-i64-range int accepted: {bad}")
+    # boundaries accepted; bools are not ints
+    for good in (2**63 - 1, -(2**63), 0, True, False):
+        E.canonical({"n": good})
+    print("13. XIMPL-2 i64 interop pin (incl. nested, bool exclusion): OK")
+
+
+def test_ximpl1_utf8_raw_parity():
+    # XIMPL-1: non-ASCII canonicalizes to raw UTF-8, byte-identical to Rust.
+    c = E.canonical({"name": "café", "text": "日本語🎃"})
+    assert "café".encode("utf-8").decode("utf-8") in c
+    assert "\\u" not in c, f"escaped non-ASCII leaked: {c!r}"
+    print("14. XIMPL-1 UTF-8 raw parity (no \\\\uXXXX escapes): OK")
+
+
 if __name__ == "__main__":
     test_python_wrap_rust_verify()
     test_rust_wrap_python_verify()
@@ -275,4 +306,6 @@ if __name__ == "__main__":
     test_two_tier_mixed_chain()
     test_production_mixed_chain_tamper()
     test_verify_chain_start_prev_anchoring()
+    test_ximpl2_i64_interop_pin()
+    test_ximpl1_utf8_raw_parity()
     print("envelope interop: ALL OK")

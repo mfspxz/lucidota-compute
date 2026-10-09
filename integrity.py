@@ -62,7 +62,13 @@ CHAINED_LOGS = ("executions", "falsification")
 
 
 def _canonical(obj) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    # ensure_ascii=False is REQUIRED for cross-implementation parity:
+    # the Rust reference (pl::canon, serde_json::to_string) emits raw UTF-8.
+    # ensure_ascii=True would \uXXXX-escape non-ASCII and break hash identity
+    # (XIMPL-1). Measured 2026-10-08: all existing chained logs are
+    # ASCII-only, so this is byte-identical on all existing data.
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
 
 
 def _strip_meta(record: dict) -> dict:

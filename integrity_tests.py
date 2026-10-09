@@ -175,6 +175,13 @@ info = chain_info(p5)
 check("chain_info detail", info["chained"] == 2 and info["unchained"] == 1
       and not info["ok"] and info["first_bad_line"] == 3, str(info))
 
+# 15 — XIMPL-1: _canonical emits raw UTF-8 (no \uXXXX escapes), matching the
+# Rust reference. Byte-identical on ASCII input (existing chained data).
+from integrity import _canonical
+c = _canonical({"name": "café", "text": "日本語🎃"})
+check("canonical raw UTF-8 (XIMPL-1)", "\\u" not in c and "café" in c, c[:60])
+check("canonical ASCII-stable", _canonical({"a": 1}) == '{"a":1}')
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} integrity tests pass")

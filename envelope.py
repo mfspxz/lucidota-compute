@@ -90,13 +90,42 @@ def _reject_floats(obj, where: str = "payload"):
             _reject_floats(v, f"{where}[{i}]")
 
 
+_I64_MIN = -(2 ** 63)
+_I64_MAX = 2 ** 63 - 1
+
+
+def _reject_out_of_range_ints(obj, where: str = "payload"):
+    """Enforce the i64 interop contract (PL-REQ-019, XIMPL-2).
+
+    The Rust reference cannot represent integers outside i64/u64 (serde_json
+    without arbitrary_precision parses >u64 as f64 and rejects it). Payloads
+    MUST NOT carry integers outside [-2^63, 2^63-1]; fail closed at
+    canonicalization time. Note bool is an int subclass — excluded.
+    """
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, int):
+        if not (_I64_MIN <= obj <= _I64_MAX):
+            raise EnvelopeError(
+                f"envelope: integer out of i64 interop range ({where}): "
+                f"value has {obj.bit_length()} bits")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _reject_out_of_range_ints(v, f"{where}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _reject_out_of_range_ints(v, f"{where}[{i}]")
+
+
 def canonical(obj) -> str:
-    """Canonical JSON: keys sorted, compact separators, raw UTF-8, no floats.
+    """Canonical JSON: keys sorted, compact separators, raw UTF-8, no floats,
+    integers pinned to the i64 interop range (PL-REQ-019, XIMPL-2).
 
     ensure_ascii=False is REQUIRED: the reference (Rust) canonicalizes to
     raw UTF-8 bytes. ensure_ascii=True would emit \\uXXXX escapes and break
     cross-implementation hash identity (XIMPL-1, 2026-10-08)."""
     _reject_floats(obj)
+    _reject_out_of_range_ints(obj)
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False)
 
