@@ -212,6 +212,15 @@ ok, bad = verify_chain(p_mig)
 check("tampered legacy record rejected", not ok and bad == 1,
       f"ok={ok} bad={bad}")
 
+# 16b — wave-38 canonical-audit-crossrepo: _canonical_legacy byte-pin.
+# The pre-XIMPL-1 form (ensure_ascii=True) is explicitly allowed ONLY as the
+# verify_chain migration fallback. This pin locks its exact bytes so any
+# future drift in the legacy computation is caught loudly.
+from integrity import _canonical_legacy
+check("legacy canonical byte-pin",
+      _canonical_legacy({"café": "日本語", "a": 1})
+      == '{"a":1,"caf\\u00e9":"\\u65e5\\u672c\\u8a9e"}')
+
 # 17 — wave-37 pl-chained-parity-decisions: the append_chained boundary
 # enforces Rust-parity normalization. Floats are encoded to the LEDGER-FLOAT-1
 # tagged form (no raw float ever reaches the hash input); integers outside

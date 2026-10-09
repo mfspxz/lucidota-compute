@@ -46,7 +46,13 @@ def sha(b: bytes) -> str:
 
 
 def canon_json(obj) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+    # XIMPL-1 pinned form: ensure_ascii=False is REQUIRED. The default
+    # (ensure_ascii=True) emits \uXXXX escapes for non-ASCII and breaks hash
+    # identity against the Rust reference — the exact TM-6 drift class
+    # (wave-38 canonical-audit-crossrepo). This script's sandbox ledger is
+    # self-consistent either way, but the helper must model the real form.
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode()
 
 
 def main() -> int:
@@ -86,6 +92,13 @@ def main() -> int:
                          result="pass", observed_at="2026-10-08T20:00:00Z",
                          stdout_digest=sha(b"e2e"))
     check("sandbox PL ledger chained (2 records)", h_assert and h_verify)
+    # XIMPL-1 pin (wave-38 canonical-audit-crossrepo): canon_json must emit
+    # raw UTF-8, byte-identical to integrity._canonical on the same input.
+    import integrity as _ig
+    _pin_obj = {"statement": "café — 日本語🎃", "z": 1, "a": 2}
+    check("canon_json pinned form (XIMPL-1 raw UTF-8)",
+          canon_json(_pin_obj) == _ig._canonical(_pin_obj).encode("utf-8"),
+          canon_json(_pin_obj)[:40].hex())
 
     # --- file the claim (classification 0: contract, tests, evidence_complete)
     claim = court.Claim(claim_id="e2e-claim", subject="canon->court wiring",
