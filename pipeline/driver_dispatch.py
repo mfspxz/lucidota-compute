@@ -56,6 +56,7 @@ try:  # package import (pipeline.driver_dispatch)
     from .worker import (
         AttemptRecord,
         WorkerError,
+        _check_i64,
         t1_envelope,
         t2_envelope,
         t3_envelope,
@@ -70,6 +71,7 @@ except ImportError:  # top-level import (tests run inside pipeline/)
     from worker import (
         AttemptRecord,
         WorkerError,
+        _check_i64,
         t1_envelope,
         t2_envelope,
         t3_envelope,
@@ -301,7 +303,8 @@ def dispatch_plan(scheduled_allocations: list,
                   mode: str = "live",
                   t3_results: dict | None = None,
                   now_fn=None,
-                  dispatch_client=None) -> list[AttemptRecord]:
+                  dispatch_client=None,
+                  attempt_index_map: dict | None = None) -> list[AttemptRecord]:
     """Dispatch every scheduled allocation in order via worker.run_unit.
 
     Returns the AttemptRecords in dispatch order. Every attempt emits an
@@ -312,6 +315,16 @@ def dispatch_plan(scheduled_allocations: list,
     its unit_ref -> {artifact_ref, receipt} in the t3_results used for T2
     envelope building, so a mixed T3+T2 schedule dispatches T2 with the
     T3 evidence in context.
+
+    attempt_index_map (optional {task_id: attempt_index}) threads the
+    attempt number into run_unit: the artifact filename stem derives
+    deterministically from (task_id, tier, envelope_id, attempt_index), so
+    two attempts of the same task with different indices land on distinct
+    paths and each sealed receipt keeps matching its own file bytes.
+    Without the map every allocation dispatches at attempt_index=0
+    (backwards compatible; a retry then overwrites the previous attempt's
+    artifact — the C16-001 misbinding). Values must be i64 >= 0; a
+    malformed map is a DispatchError, never a silent default.
 
     mode="dry-run" raises (the driver never dispatches on a dry run).
     mode="shadow" swaps in a FakeAdapter and logs would-dispatch records.
@@ -328,6 +341,11 @@ def dispatch_plan(scheduled_allocations: list,
             "dispatch_plan: live mode requires an injected provider adapter")
     if run_dir is None or str(run_dir) == "":
         raise DispatchError("dispatch_plan: run_dir is required")
+    if attempt_index_map is not None and not isinstance(
+            attempt_index_map, dict):
+        raise DispatchError(
+            "dispatch_plan: attempt_index_map must be a mapping "
+            f"(got {type(attempt_index_map).__name__})")
 
     effective_adapter = FakeAdapter() if mode == "shadow" else adapter
 
@@ -352,8 +370,30 @@ def dispatch_plan(scheduled_allocations: list,
         artifact_dir = Path(run_dir) / "artifacts" / str(task_id)
         artifact_dir.mkdir(parents=True, exist_ok=True)
 
+        # C16-001: the attempt index must travel with the allocation. The
+        # artifact filename stem is deterministic in (task_id, tier,
+        # envelope_id, attempt_index): without the index, a retry lands on
+        # the same path, overwrites the previous attempt's bytes, and
+        # invalidates that attempt's sealed receipt (artifact_sha256
+        # mismatch). Threading the index gives every attempt its own
+        # artifact + receipt that keep verifying.
+        attempt_index = 0
+        if attempt_index_map is not None:
+            raw_index = attempt_index_map.get(task_id, 0)
+            try:
+                attempt_index = _check_i64("attempt_index", raw_index)
+            except ValueError as exc:
+                raise DispatchError(
+                    f"dispatch_plan: attempt_index_map[{task_id!r}] "
+                    f"rejected: {exc}") from exc
+            if attempt_index < 0:
+                raise DispatchError(
+                    f"dispatch_plan: attempt_index_map[{task_id!r}] "
+                    "must be >= 0")
+
         record = run_unit(envelope, allocation, effective_adapter,
-                          attempt_index=0, artifact_dir=artifact_dir,
+                          attempt_index=attempt_index,
+                          artifact_dir=artifact_dir,
                           dispatch_client=dispatch_client, now_fn=now_fn)
         records.append(record)
 

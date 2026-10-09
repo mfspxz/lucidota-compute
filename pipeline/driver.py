@@ -960,9 +960,16 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                 resv_id = reservation["reservation_id"]
 
                 try:
+                    # C16-001: thread the driver's 1-based attempt counter
+                    # into dispatch_plan as a 0-based attempt index, so a
+                    # retry lands on a distinct artifact path and every
+                    # sealed receipt keeps matching its own file bytes
+                    # (without this, the retry overwrites attempt 1's
+                    # artifact and invalidates its receipt).
                     records = driver_dispatch.dispatch_plan(
                         [alloc], None, adapter, run_dir, mode=mode,
                         t3_results=t3_results,
+                        attempt_index_map={task_id: n - 1},
                         dispatch_client=dispatch_client)
                     record = records[0]
                 except driver_dispatch.DispatchError as exc:

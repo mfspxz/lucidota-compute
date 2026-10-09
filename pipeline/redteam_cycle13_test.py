@@ -136,8 +136,16 @@ def _failure_reasons(rd):
 def test_13a_fifo_refused_no_hang(tmp_path, monkeypatch, tampered):
     """C13-001 regression: a FIFO swapped in for the artifact is refused
     fast -- the run completes, the read attempt fails closed with a named
-    reason, the retried write is refused too (C13-004), and no write or
-    read ever blocks."""
+    reason, the tamper event is sealed, and no write or read ever blocks.
+
+    Post-C16-001 topology note: the retry now threads a distinct attempt
+    index, so it lands on a FRESH artifact path and completes instead of
+    colliding with the planted FIFO. The pre-C16 expectation (the retried
+    write is refused with artifact_write_error) described the stuck
+    attempt_index=0 collision, not a security property. The C13-004
+    write-side property itself (FIFO at the target path -> fast sealed
+    refusal) is pinned by test_c16_fifo_attempt_retry_recovers.
+    """
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -161,16 +169,37 @@ def test_13a_fifo_refused_no_hang(tmp_path, monkeypatch, tampered):
     assert any("artifact_not_regular" in t for t in tamper), \
         "read-side tamper event missing from sealed receipt"
     reasons = [a.get("failure_reason") or "" for a in r["attempts"]]
-    assert any("artifact_write_error" in fr for fr in reasons), \
-        "no attempt recorded the write-side tamper failure"
+    # Post-C16-001: the retry writes to a fresh path, so no write-side
+    # refusal occurs; the tampered attempt is retried and completes.
+    # (The tamper evidence lives in tamper_events -- the attempts log
+    # records the attempt's own receipt, whose failure_reason is None.)
+    assert not any("artifact_write_error" in fr for fr in reasons), \
+        "retry should land on a fresh path, not re-hit the FIFO"
+    first_tid = r["attempts"][0]["task_id"]
+    first_attempts = [a["attempt"] for a in r["attempts"]
+                      if a["task_id"] == first_tid]
+    assert first_attempts == [1, 2], \
+        f"tampered task must show the failed-then-retried pair, got {first_attempts}"
+    states = [a.get("terminal_state") for a in r["attempts"]]
+    assert "completed" in states, "retry on fresh path must complete"
     assert driver.verify_run_receipt(r) == []
 
 
 def test_13b_symlink_refused(tmp_path, monkeypatch, tampered, capsys):
     """C13-001 regression: a symlink swapped in for the artifact is
-    refused -- foreign content never reaches the tier checks, and the
-    run aborts cleanly (no traceback) when the persistent symlink trips
-    the pre-existing write-path refusal on retry."""
+    refused -- foreign content never reaches the tier checks, the
+    read-side tamper is sealed as evidence, and the retried attempt
+    completes on a fresh path.
+
+    Post-C16-001 topology note: the retry threads a distinct attempt
+    index, so it no longer collides with the planted symlink. The
+    pre-C16 expectation (run aborts with EXIT_RUN_FAILED when the retry
+    trips the write-path symlink refusal) described the stuck
+    attempt_index=0 collision. The symlink-at-target write refusal
+    itself (C6C-004) remains pinned at unit level by
+    test_c6c_planted_symlink_refused; the read-side refusal
+    (C13-001) and the foreign-content barrier are asserted here.
+    """
     monkeypatch.chdir(tmp_path)
     marker = "LAUNDERED-13b-zz9"
     (tmp_path / "secret.txt").write_text(
@@ -208,9 +237,16 @@ def test_13b_symlink_refused(tmp_path, monkeypatch, tampered, capsys):
     assert adapter.swapped, "swap never landed (harness broken)"
     assert not any(marker in c for c in seen), \
         "foreign content reached the tier-3 check"
+    # Post-C16-001: the retry lands on a fresh path and the run recovers;
+    # the read-side tamper is sealed as evidence in the run receipt.
+    assert box.get("rc") == 0, "run should recover on the fresh retry path"
+    r = json.loads((Path(rd) / "run-receipt.json").read_text())
+    tamper = [e.get("reason", "") for e in r.get("tamper_events", [])]
+    assert any("artifact_not_regular" in t for t in tamper), \
+        "read-side tamper event missing from sealed receipt"
+    assert driver.verify_run_receipt(r) == []
     err = capsys.readouterr().err
-    assert box.get("rc") == driver.EXIT_RUN_FAILED
-    assert "run aborted" in err and "Traceback" not in err
+    assert "Traceback" not in err
 
 
 def test_13a2_read_artifact_shapes(tmp_path):
