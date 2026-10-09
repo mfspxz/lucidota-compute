@@ -152,9 +152,21 @@ def _idempotency_key(pool_id: str, task_id: str, tier: int, units: int) -> str:
 
 
 def _utc_now(now_fn=None) -> datetime:
-    if now_fn is not None:
-        return now_fn()
-    return datetime.now(timezone.utc)
+    """now_fn seam with a validated contract (C15-003).
+
+    now_fn must return a datetime: naive is assumed UTC (consistent with
+    _iso); anything else is a plain AllocatorError at the seam, never a
+    raw TypeError downstream in TTL comparisons.
+    """
+    if now_fn is None:
+        return datetime.now(timezone.utc)
+    now = now_fn()
+    if not isinstance(now, datetime):
+        raise AllocatorError(
+            f"now_fn must return a datetime, got {type(now).__name__}")
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now
 
 
 def _iso(dt: datetime) -> str:

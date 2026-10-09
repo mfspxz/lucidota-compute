@@ -272,6 +272,58 @@ def _tail_from_lines(lines, key: str) -> str:
     return prev
 
 
+def verify_plan_chain(plans: list) -> list[str]:
+    """Verify a plan chain: every plan's seal recomputes over its content
+    (excluding the seal itself) and prev_hash links to the previous seal
+    (GENESIS for the first). Returns violations (empty = valid).
+
+    C15-001: plans are sealed at write time but nothing verified them
+    before compare -- a tampered plans file would classify silently.
+    Fail-closed: non-dict entries, seal mismatches and chain breaks are
+    violations, never skipped.
+    """
+    violations: list[str] = []
+    prev = "GENESIS"
+    for i, plan in enumerate(plans or []):
+        if not isinstance(plan, dict):
+            violations.append(f"plan {i}: non-dict entry")
+            continue
+        want = _sha(_canon({k: v for k, v in plan.items()
+                            if k != "seal"}))
+        if plan.get("seal") != want:
+            violations.append(f"plan {i}: seal mismatch (tampered?)")
+            continue
+        if plan.get("prev_hash") != prev:
+            violations.append(f"plan {i}: chain break")
+            continue
+        prev = plan["seal"]
+    return violations
+
+
+def load_verified_plans(path) -> list[dict]:
+    """Load plans from a JSONL file, verifying the chain first (C15-001).
+
+    Raises ShadowError on any violation: compare must never run on
+    tampered plans. This is the hardened load path for compare_shadow.
+    """
+    path = Path(path)
+    plans: list[dict] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        ok, rec = _loads_line(line)
+        if not ok or not isinstance(rec, dict):
+            raise ShadowError(
+                f"plans file has a torn/corrupt line: {path}")
+        plans.append(rec)
+    violations = verify_plan_chain(plans)
+    if violations:
+        raise ShadowError(
+            f"plan chain verification failed: {violations[0]}")
+    return plans
+
+
 def _tail_seal(path: Path, key: str) -> str:
     """Seal (or prev_hash) of the last record in a jsonl file; GENESIS."""
     lines = _snapshot_lines(Path(path))
@@ -307,6 +359,17 @@ def _append(path: Path, record: dict) -> None:
             os.close(fd)
 
 
+def _refuse_nonregular_path(path: Path) -> None:
+    """Fail closed on a symlinked or non-regular append target (C15-002).
+
+    Same class as C12-001/C13-001: a planted FIFO corrupts the tail read
+    side, a symlink redirects the chain to an attacker-chosen file. The
+    paths are module constants, but the check is cheap defense in depth.
+    """
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ShadowError(f"refusing non-regular plans path: {path}")
+
+
 def _append_many_with_tail(path: Path, key: str, builds) -> list[dict]:
     """Batch variant of _append_with_tail: seal N records in ONE locked
     critical section (C11-001).
@@ -325,6 +388,7 @@ def _append_many_with_tail(path: Path, key: str, builds) -> list[dict]:
     already skips on the next read.
     """
     path = Path(path)
+    _refuse_nonregular_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     builds = list(builds)
     records: list[dict] = []
@@ -372,6 +436,7 @@ def _append_with_tail(path: Path, key: str, build) -> dict:
     Returns the built record.
     """
     path = Path(path)
+    _refuse_nonregular_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _APPEND_THREAD_LOCK:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
