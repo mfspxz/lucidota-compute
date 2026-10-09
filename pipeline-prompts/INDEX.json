@@ -1,0 +1,12 @@
+{
+  "entries": {
+    "default-tier-rules": {
+      "1": {
+        "path": "default-tier-rules/1.txt",
+        "sha256": "18c3dbd60c99757891d0a248b96480e2295280b69a3708e7b736eaea8e231304"
+      }
+    }
+  },
+  "note": "Content-addressed prompt entries. Each entry is pinned by sha256; the prompts registry distributes pins and verifies these files via verify_disk_index(). Entries are developer-supplied; the registry never authors prompt text.",
+  "prompts_version": "prompts/1"
+}
