@@ -332,6 +332,26 @@ def _tail_seal(path: Path, key: str) -> str:
     return _tail_from_lines(lines, key)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write all bytes + fsync; OSError (ENOSPC, EIO, ...) becomes a named
+    ShadowError.
+
+    A failed receipt/plan append is a subsystem failure with a name, never
+    a raw OSError escaping the shadow layer (C19-003: simulated disk-full
+    must surface as ShadowError so the engine's error taxonomy holds). The
+    record is still lost -- the name only makes the loss identifiable.
+    """
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except OSError as exc:
+        raise ShadowError(
+            f"shadow append failed: {type(exc).__name__}: {exc}") from exc
+
+
 def _append(path: Path, record: dict) -> None:
     """Append one canonical-JSON line, atomically.
 
@@ -348,11 +368,7 @@ def _append(path: Path, record: dict) -> None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                view = memoryview(data)
-                while view:
-                    n = os.write(fd, view)
-                    view = view[n:]
-                os.fsync(fd)
+                _write_all(fd, data)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -414,11 +430,7 @@ def _append_many_with_tail(path: Path, key: str, builds) -> list[dict]:
                 data = b"".join(
                     (_canon(r) + "\n").encode("utf-8") for r in records)
                 os.lseek(fd, 0, os.SEEK_END)
-                view = memoryview(data)
-                while view:
-                    n = os.write(fd, view)
-                    view = view[n:]
-                os.fsync(fd)
+                _write_all(fd, data)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -456,11 +468,7 @@ def _append_with_tail(path: Path, key: str, build) -> dict:
                 record = build(prev)
                 data = (_canon(record) + "\n").encode("utf-8")
                 os.lseek(fd, 0, os.SEEK_END)
-                view = memoryview(data)
-                while view:
-                    n = os.write(fd, view)
-                    view = view[n:]
-                os.fsync(fd)
+                _write_all(fd, data)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:

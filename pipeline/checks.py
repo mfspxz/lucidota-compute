@@ -520,6 +520,12 @@ GOVERNOR_POLICY_VERSION = "gov-1.1"
 _MAX_RECEIPT_BYTES = 1 << 20
 _READ_BLOCK = 65536
 
+# Bounded oracle output: a genuine oracle returns a handful of refs and a
+# small measured dict. 1MiB caps hostile oracle outputs (million-key
+# measured dicts, 100MB string values) before they bloat sealed receipts
+# (C19-002). Same precedent as _MAX_RECEIPT_BYTES.
+_MAX_ORACLE_RESULT_BYTES = 1 << 20
+
 
 class _ReceiptError(Exception):
     """Internal: receipt verification failed with a short named reason."""
@@ -715,8 +721,24 @@ def compare_against_policy(task: Dict[str, Any], decision: Dict[str, Any],
         raise
     except SystemExit:
         return _oracle_fail(task_id, "oracle_system_exit", oname)
+    except Exception as exc:
+        # C19-002: the oracle is UNTRUSTED input -- a raising oracle is a
+        # failed check, never a raw escape. (KeyboardInterrupt/SystemExit
+        # are BaseExceptions: handled above, never reach this branch.)
+        return _oracle_fail(task_id,
+                            f"oracle_exception:{type(exc).__name__}", oname)
     if not isinstance(result, dict):
         return _oracle_fail(task_id, "oracle_result_not_dict", oname)
+    try:
+        result_size = len(json.dumps(result))
+    except (ValueError, TypeError, RecursionError) as exc:
+        # Unserializable (or hostile-nesting, C17-001 treatment) oracle
+        # output can never become a receipt: fail closed, named.
+        return _oracle_fail(
+            task_id, f"oracle_result_unserializable:{type(exc).__name__}",
+            oname)
+    if result_size > _MAX_ORACLE_RESULT_BYTES:
+        return _oracle_fail(task_id, "oracle_result_too_large", oname)
     if any(k not in _ORACLE_RESULT_KEYS for k in result):
         return _oracle_fail(task_id, "oracle_unknown_keys", oname)
     verdict = result.get("verdict")
@@ -884,11 +906,15 @@ def route_track_stop(task: Dict[str, Any], action: Dict[str, Any],
     if backend is not None:
         try:
             applied = backend(task_id, to_state)
+            # bool() inside the try: a hostile return object with a
+            # raising __bool__ is a backend failure like any other
+            # (C19-002) -- failed check, never a raw escape.
+            applied = bool(applied)
         except Exception as exc:  # backend failure -> check fails, never passes
             measured["backend_error"] = type(exc).__name__
             return CheckResult(task_id=task_id, tier=1, op=op, passed=False,
                                evidence_refs=[], measured=measured)
-        measured["applied"] = bool(applied)
+        measured["applied"] = applied
         if not applied:
             return CheckResult(task_id=task_id, tier=1, op=op, passed=False,
                                evidence_refs=[], measured=measured)

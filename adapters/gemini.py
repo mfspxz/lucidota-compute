@@ -207,6 +207,18 @@ def execute(model: str = DEFAULT_MODEL, prompt: str = "",
                        for c in d.get("candidates", [])
                        for p in c.get("content", {}).get("parts", []))
         usage = d.get("usageMetadata", {})
+    except RecursionError:
+        # Hostile deeply-nested provider body -- same treatment as C17-001:
+        # a codec accident like any other unparseable response, named not
+        # raw. Named explicitly rather than relying on the broad except
+        # below, so a hostile body can never surface an unnamed failure.
+        ex = Execution(source_id=SOURCE_ID, status="invalid",
+                       request_hash=rh,
+                       configuration={"model": model}, latency_ms=lat,
+                       error={"message": "unparseable response: "
+                              "RecursionError (hostile nesting depth)"})
+        ledger_record(ex)
+        return ex
     except Exception as e:
         ex = Execution(source_id=SOURCE_ID, status="invalid",
                        request_hash=rh,
