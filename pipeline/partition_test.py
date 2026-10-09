@@ -268,6 +268,29 @@ def test_demo_bundle_completion():
     assert "check-g1-b" in g1["completion"]
 
 
+def test_depends_on_bundles_emitted():
+    # Cross-bundle depends_on: bundle B (goals dep on bundle A's goals)
+    # records A's bundle_id; T3-resolved deps and self-deps are excluded.
+    goals = [
+        make_goal(1, body="base"),                    # -> T3
+        make_goal(2, depends_on=[1], group="g1"),    # -> bundle A {2}
+        make_goal(3, depends_on=[2], group="g2"),    # -> bundle B {3}, dep A
+        make_goal(4, depends_on=[2]),                # -> singleton {4}, dep A
+    ]
+    pw = make_pw(goals, registry=GENERIC_REGISTRY)
+    bundles = group_related(pw, partition_checklist(pw))
+    by_ns = {tuple(b["goal_ns"]): b for b in bundles}
+    a, b, c = by_ns[(2,)], by_ns[(3,)], by_ns[(4,)]
+    assert a["depends_on_bundles"] == []  # dep 1 resolved to a T3 unit
+    assert b["depends_on_bundles"] == [a["bundle_id"]]
+    assert c["depends_on_bundles"] == [a["bundle_id"]]
+    # Deterministic: sorted and stable across runs.
+    again = group_related(pw, partition_checklist(pw))
+    by_ns2 = {tuple(x["goal_ns"]): x for x in again}
+    assert by_ns2[(3,)]["depends_on_bundles"] == b["depends_on_bundles"]
+    assert by_ns2[(3,)]["bundle_id"] == b["bundle_id"]
+
+
 def test_subdivided_grouped_stays():
     registry = [{"goal_type": "longform", "subdivision_permitted": True}]
     goals = [

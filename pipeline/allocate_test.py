@@ -92,9 +92,13 @@ def t2_bundle(i, t3_refs):
         "run_id": RUN, "task_id": f"task-b{'%011x' % i}",
         "attempt_id": f"att-b{'%011x' % i}", "tier": 2,
         "envelope_id": f"wre-b{'%011x' % i}",
+        "bundle_id": f"t2-b{'%010x' % i}",
+        # Canonical gate key: top-level "t3_result_refs" (as emitted by
+        # partition.group_related). No adapter, no context_scope nesting.
+        "t3_result_refs": list(t3_refs),
+        "depends_on_bundles": [],
         "context_scope": {
             "item_ids": ["1", "2"],
-            "tier3_result_refs": list(t3_refs),
             "shared_context": "shared",
         },
         "completion_condition": "every member item consumed + group output produced",
@@ -249,6 +253,60 @@ def test_schedule_order_is_deterministic(tmp_path):
     # Structural order: all T3 before T2 before T1.
     tiers = [a["tier"] for a in schedule_order(allocs, terminal)]
     assert tiers == sorted(tiers, key={3: 0, 2: 1, 1: 2}.get)
+
+
+def test_t2_gate_raw_partition_envelope():
+    # Regression: the T2 gate must fire on RAW partition envelopes (no
+    # adapter). Raw bundles carry top-level "t3_result_refs" and no
+    # context_scope; the old context_scope["tier3_result_refs"] reader left
+    # the gate inert on them.
+    from workorder import parse_workorder
+    from partition import group_related, partition_checklist
+    text = (
+        "Objective: raw gate proof.\n\n"
+        "Development rules:\n- Preserve existing work.\n\n"
+        "Goal 1 [inspect]: first.\nDone-When: one done\n\n"
+        "Goal 2 [implement]: second.\nDepends-On: 1\nDone-When: two done\n"
+    )
+    pw, errors = parse_workorder(text, created_by="test")
+    assert pw is not None and errors == []
+    pw_dict = pw.to_dict()
+    t3_units = partition_checklist(pw_dict)
+    bundles = group_related(pw_dict, t3_units)
+    assert len(t3_units) == 1 and len(bundles) == 1
+    bundle = bundles[0]
+    assert "context_scope" not in bundle  # raw: no adapter ran
+    assert bundle["t3_result_refs"] == [t3_units[0]["unit_id"]]
+    alloc = {"tier": 2, "task_id": "task-raw1", "assignment": bundle}
+    assert schedule_order([alloc], {}) == []  # gate holds: ref not terminal
+    terminal = {t3_units[0]["unit_id"]: {"pass": True}}
+    assert schedule_order([alloc], terminal) == [alloc]  # gate releases
+
+
+def test_inter_bundle_depends_on_blocks():
+    # Bundle B's group depends on bundle A's goals: B waits until A's own
+    # t3_result_refs are terminal.
+    a = t2_bundle(20, ["chk-a-0"])
+    a["bundle_id"] = "t2-aaaa000001"
+    b = t2_bundle(21, [])
+    b["bundle_id"] = "t2-bbbb000002"
+    b["depends_on_bundles"] = ["t2-aaaa000001"]
+    allocs = [
+        {"tier": 2, "task_id": "task-a", "assignment": a},
+        {"tier": 2, "task_id": "task-b", "assignment": b},
+    ]
+    assert schedule_order(allocs, {}) == []  # A waits on chk-a-0, B on A
+    ready = schedule_order(allocs, {"chk-a-0": {"pass": True}})
+    assert [x["task_id"] for x in ready] == ["task-a", "task-b"]
+
+
+def test_unknown_dep_bundle_blocks():
+    # Fail-closed: a depends_on_bundles entry naming a bundle absent from
+    # this batch blocks scheduling (unverifiable dependency).
+    b = t2_bundle(22, [])
+    b["depends_on_bundles"] = ["t2-missing-nope"]
+    allocs = [{"tier": 2, "task_id": "task-c", "assignment": b}]
+    assert schedule_order(allocs, {"anything": {}}) == []
 
 
 # ---------------------------------------------------------------------------

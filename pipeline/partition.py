@@ -380,8 +380,10 @@ def group_related(pw: dict, t3_units: list[dict]) -> list[dict]:
     """Group op: goals sharing a group id -> one Tier 2 bundle.
 
     Non-standalone ungrouped goals -> singleton Tier 2 bundles.
-    Bundles record t3_result_refs (T3 units their depends_on resolve to)
-    and shared_context_refs. Deterministic.
+    Bundles record t3_result_refs (T3 units their depends_on resolve to),
+    depends_on_bundles (other T2 bundles their members' depends_on resolve
+    to -- used by schedule_order for inter-bundle ordering), and
+    shared_context_refs. Deterministic.
     """
     goals = pw.get("goals") or []
     constraints = _partition_constraints(pw)
@@ -410,6 +412,33 @@ def group_related(pw: dict, t3_units: list[dict]) -> list[dict]:
     )
     for sub in singles:
         bundles.append(_t2_bundle(pw, None, [sub], t3_by_n))
+
+    # Inter-bundle ordering: a bundle whose members depend on goals that live
+    # in ANOTHER bundle records those bundle ids. schedule_order (allocate.py)
+    # blocks the bundle until each depended-on bundle's t3_result_refs are
+    # terminal. Deps resolving to T3 units are already in t3_result_refs;
+    # self-deps are excluded. Deterministic: bundle ids are content-derived,
+    # output is sorted.
+    deps_by_n: dict[int, set[int]] = {}
+    for sub in members:
+        n = sub.get("n")
+        if isinstance(n, int) and not isinstance(n, bool):
+            deps_by_n.setdefault(n, set()).update(
+                d for d in (sub.get("depends_on") or [])
+                if isinstance(d, int) and not isinstance(d, bool)
+            )
+    bundle_by_n: dict[int, str] = {}
+    for b in bundles:
+        for n in b["goal_ns"]:
+            bundle_by_n[n] = b["bundle_id"]
+    for b in bundles:
+        dep_bids: set[str] = set()
+        for n in b["goal_ns"]:
+            for dep in deps_by_n.get(n, ()):
+                bid = bundle_by_n.get(dep)
+                if bid is not None and bid != b["bundle_id"]:
+                    dep_bids.add(bid)
+        b["depends_on_bundles"] = sorted(dep_bids)
     return bundles
 
 

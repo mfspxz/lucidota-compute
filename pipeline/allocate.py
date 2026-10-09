@@ -655,24 +655,53 @@ def schedule_order(allocations: list, terminal_results: dict) -> list:
 
     Structural ordering (not heuristic):
       - Tier 3 units: schedulable immediately (max parallelism).
-      - Tier 2 bundles: schedulable when ALL their t3_result_refs are terminal.
+      - Tier 2 bundles: schedulable when ALL of their t3_result_refs are
+        terminal AND, for each bundle id in depends_on_bundles, that
+        bundle's own t3_result_refs are terminal (inter-bundle ordering).
+        A depends_on_bundles entry naming a bundle absent from this batch
+        blocks scheduling (fail-closed: unverifiable dependency).
       - Tier 1 kit: schedulable when ALL t2_result_refs are terminal AND
         evidence_refs is non-empty.
     Within a tier, allocations sort by task_id for determinism.
+
+    Canonical gate key: top-level "t3_result_refs", as emitted by
+    partition.group_related. (An earlier revision read
+    context_scope["tier3_result_refs"], which left the gate inert on raw
+    partition envelopes -- key-name drift, fixed here.)
     """
+    # Inter-bundle ordering index: bundle_id -> its t3_result_refs.
+    # Keyed by bundle_id, falling back to assignment_id (the e2e adapter sets
+    # assignment_id = bundle_id; raw partition envelopes carry bundle_id).
+    bundle_refs: dict[str, list] = {}
+    for alloc in allocations:
+        if alloc.get("tier") != 2:
+            continue
+        env = alloc.get("assignment", {})
+        if not isinstance(env, dict):
+            continue
+        key = env.get("bundle_id") or env.get("assignment_id")
+        if key:
+            bundle_refs[key] = list(env.get("t3_result_refs") or [])
     ready: list[dict] = []
     for alloc in allocations:
         tier = _check_tier(alloc.get("tier"))
         envelope = alloc.get("assignment", {})
+        if not isinstance(envelope, dict):
+            envelope = {}
         scope = envelope.get("context_scope", {}) if isinstance(envelope, dict) else {}
         if tier == 3:
             ready.append(alloc)
         elif tier == 2:
-            # Canonical key per 03-schemas.md sec 21: "tier3_result_refs"
-            # (the batch brief's "t3_result_refs" shorthand is a schema defect;
-            # coded to the canonical contract -- see QUOTA-SEEDS.md).
-            refs = scope.get("tier3_result_refs", [])
-            if all(_ref_is_terminal(r, terminal_results) for r in refs):
+            refs = list(envelope.get("t3_result_refs") or [])
+            blocked = False
+            for dep_bid in envelope.get("depends_on_bundles") or []:
+                dep_refs = bundle_refs.get(dep_bid)
+                if dep_refs is None:
+                    blocked = True  # fail-closed: dep bundle not in batch
+                    break
+                refs.extend(dep_refs)
+            if not blocked and all(_ref_is_terminal(r, terminal_results)
+                                   for r in refs):
                 ready.append(alloc)
         elif tier == 1:
             # Canonical keys per sec 21: "tier2_result_refs", "evidence_refs".

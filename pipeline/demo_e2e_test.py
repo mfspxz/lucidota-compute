@@ -133,11 +133,17 @@ def test_e2e_synthetic_workorder_three_tiers(tmp_path):
     t2_envs = [
         _envelope(b["bundle_id"], 2,
                   {"item_ids": [str(n) for n in b["goal_ns"]],
-                   "tier3_result_refs": b["t3_result_refs"],
                    "shared_context": b["shared_context_refs"]},
                   b["completion"])
         for b in bundles
     ]
+    for env, b in zip(t2_envs, bundles):
+        # Canonical top-level keys (no key-mapping adapter): schedule_order
+        # reads t3_result_refs and depends_on_bundles off the envelope
+        # directly, exactly as partition.group_related emits them.
+        env["bundle_id"] = b["bundle_id"]
+        env["t3_result_refs"] = b["t3_result_refs"]
+        env["depends_on_bundles"] = b["depends_on_bundles"]
     t2_ref_ids = [b["bundle_id"] for b in bundles]
     kit = assemble_t1_kit(
         pw_dict, t2_ref_ids, ["ev-demo-1"],
@@ -158,20 +164,19 @@ def test_e2e_synthetic_workorder_three_tiers(tmp_path):
     assert tiers == [1, 2, 2, 2, 3]
     assert all(a["governor_receipt_ref"].startswith("gov-demo-") for a in allocs)
 
-    # Before any results: the Tier-3 unit is schedulable, plus the Tier-2
-    # bundles whose t3_result_refs are empty. NOTE (structural gap, recorded
-    # not fixed here): bundles for goals 3,4 and 5 declare depends_on edges
-    # to NON-standalone goals (2, and 3/4), which resolve to no T3 result
-    # refs -- so the scheduler gates them as immediately schedulable. Only
-    # the goal-2 bundle (dep on standalone goal 1) actually waits on the T3
-    # result. Inter-bundle depends_on ordering is not gated by
-    # schedule_order today; flagged for the conformance lane.
+    # Before any results: the Tier-3 unit is schedulable, plus Tier-2 bundles
+    # whose wait-set is vacuously terminal. Inter-bundle ordering (one level):
+    # bundle{3,4} waits on bundle{2}'s T3 refs ([u1]); bundle{5} depends on
+    # bundle{3,4}, whose own T3 refs are empty, so its wait-set is vacuously
+    # terminal and it schedules immediately. Waiting on a dep bundle's own
+    # T2 result (transitive completion gating) is NOT implemented -- recorded
+    # limitation, not silently fixed.
     sched0 = schedule_order(allocs, {})
     sched0_tiers = sorted(a["tier"] for a in sched0)
-    assert sched0_tiers == [2, 2, 3], sched0_tiers
+    assert sched0_tiers == [2, 3], sched0_tiers
     t3_alloc = [a for a in sched0 if a["tier"] == 3][0]
     waiting = [a for a in allocs if a not in sched0]
-    assert len(waiting) == 2  # goal-2 T2 bundle + T1 kit
+    assert len(waiting) == 3  # goal-2 bundle + goals-3,4 bundle + T1 kit
     assert {a["tier"] for a in waiting} == {1, 2}
 
     # ---- 4. Tier-3 check -------------------------------------------------
