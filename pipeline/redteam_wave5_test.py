@@ -464,13 +464,9 @@ def test_rt5_replayed_ref_gate_holds():
 
 
 # ---------------------------------------------------------------------------
-# RECORDED (not fixed): duplicate delivery double-spends quota.
-# Strict xfail: must XPASS-fail once the next wave adds idempotency keys.
+# FIXED (was RT5-R1): duplicate delivery is single-spend via idempotency keys.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(reason="RT5-R1: assign_tiered is not idempotent; "
-                          "duplicate delivery double-spends quota",
-                   strict=True)
 def test_rt5_duplicate_delivery_single_spend(tmp_path):
     c = make_coord(tmp_path)
     pool = nvidia_pool_id(c)

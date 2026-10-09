@@ -139,6 +139,18 @@ def _stable_task_id(assignment_id: str) -> str:
     return f"task-{digest}"
 
 
+def _idempotency_key(pool_id: str, task_id: str, tier: int, units: int) -> str:
+    """Deterministic idempotency key for the reserve path (RT5-R1).
+
+    Same logical allocation (same pool, task, tier, units) -> same key, so
+    at-least-once delivery of an assignment resolves to ONE reservation.
+    Distinct tasks hash to distinct keys: the double-spend refusal for
+    distinct task_ids is unaffected.
+    """
+    raw = f"{pool_id}|{task_id}|{tier}|{units}"
+    return "idem-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _utc_now(now_fn=None) -> datetime:
     if now_fn is not None:
         return now_fn()
@@ -231,6 +243,11 @@ class QuotaCoordinator:
         self.pools = dict(seed["pools"]) if pools is None else dict(pools)
         self.default_provider_plan = seed["default_provider_plan"]
         self.reservations: dict[str, dict] = {}
+        # Idempotency index: idempotency_key -> reservation_id. A second
+        # reserve() with a key that already resolved returns the EXISTING
+        # reservation record -- never mints a second one, never spends
+        # quota twice (RT5-R1: at-least-once delivery is single-spend).
+        self._idempotency: dict[str, str] = {}
         self._lock = threading.Lock()
         self._log_path = Path(log_path) if log_path else _DEFAULT_LOG
         self._now_fn = now_fn
@@ -257,9 +274,18 @@ class QuotaCoordinator:
         """reserve(pool_id, req) -> Reservation | Refusal.
 
         req: {"task_id", "attempt_id", "units" (>=1, default 1),
-              "minter" (default "allocator")}.
+              "minter" (default "allocator"),
+              "idempotency_key" (optional str)}.
         kind: "rpm" only. Any other kind (tpm/concurrency) is refused with
         NO_MEASURED_EVIDENCE -- TPM/concurrency were never measured (UF-007).
+
+        Idempotency (RT5-R1): when req carries a non-empty string
+        idempotency_key that already resolved to a reservation, the EXISTING
+        reservation record is returned unchanged -- no new reservation is
+        minted and no quota is spent. This holds for terminal reservations
+        too (consumed/released/expired): repeating the same logical operation
+        never re-spends. A caller that wants a NEW reservation must use a new
+        key. Requests without a key keep the old behavior exactly.
         """
         now = _utc_now(self._now_fn)
         if kind != "rpm":
@@ -288,6 +314,19 @@ class QuotaCoordinator:
                 # quota coordinator either.
                 return self._refuse(pool_id, req, "AUTHORITY_VIOLATION",
                                     f"minter={minter!r} is not the quota coordinator", now)
+            idem_key = req.get("idempotency_key")
+            if isinstance(idem_key, str) and idem_key:
+                existing_id = self._idempotency.get(idem_key)
+                if existing_id is not None:
+                    existing = self.reservations.get(existing_id)
+                    if existing is not None:
+                        # Duplicate delivery of the same logical operation:
+                        # return the recorded outcome, spend nothing.
+                        self._append_log({"event": "deduped",
+                                          "idempotency_key": idem_key,
+                                          "reservation_id": existing_id,
+                                          "state": existing["state"]})
+                        return existing
             if pool["held"] + units > pool["limit"]:
                 return self._refuse(
                     pool_id, req, "BUDGET_EXCEEDED",
@@ -302,6 +341,7 @@ class QuotaCoordinator:
                 "attempt_id": req.get("attempt_id", ""),
                 "units": units,
                 "state": "reserved",
+                "idempotency_key": idem_key if isinstance(idem_key, str) and idem_key else "",
                 "expires_ts": _iso(
                     datetime.fromtimestamp(now.timestamp() + RESERVATION_TTL_S,
                                            tz=timezone.utc)
@@ -309,6 +349,8 @@ class QuotaCoordinator:
             }
             pool["held"] += units
             self.reservations[reservation["reservation_id"]] = reservation
+            if reservation["idempotency_key"]:
+                self._idempotency[reservation["idempotency_key"]] = reservation["reservation_id"]
             self._append_log({"event": "reserved", **reservation})
             return reservation
 
@@ -419,6 +461,13 @@ class QuotaCoordinator:
                 pool["held"] += r["units"]
             elif r["state"] == "consumed":
                 pool["consumed"] += r.get("actual_units", r["units"])
+            key = r.get("idempotency_key", "")
+            if isinstance(key, str) and key:
+                # Rebuild the idempotency index for live AND terminal
+                # reservations: repeating a resolved key never re-spends,
+                # even across a crash. "deduped" events create no
+                # reservations and are ignored here.
+                coord._idempotency[key] = r["reservation_id"]
         coord.pools = pools
         coord.reservations = reservations
         return coord
@@ -566,6 +615,12 @@ def assign_tiered(t3_units: list, t2_bundles: list, t1_kit: dict | None,
     denied or unreservable proposals become Refusals (appended to refusals_out
     when provided), never silent drops.
 
+    Idempotency (RT5-R1): the reserve request carries a deterministic
+    idempotency key (pool_id + task_id + tier + units). Duplicate delivery of
+    the same envelope resolves to the EXISTING reservation -- single spend,
+    no new quota consumed. Distinct task_ids key differently, so the
+    double-spend refusal for distinct tasks is unaffected.
+
     Returns list[Allocation]: {task_id, tier, unit_ref, provider, model,
     reservation_id, quota_snapshot, governor_receipt_ref, decided_at} plus an
     additive "assignment" field carrying the envelope (needed by schedule_order;
@@ -613,7 +668,8 @@ def assign_tiered(t3_units: list, t2_bundles: list, t1_kit: dict | None,
         reserved = coord.reserve(
             lane["pool_id"],
             {"task_id": task_id, "attempt_id": attempt_id,
-             "units": 1, "minter": "pipeline-allocator"},
+             "units": 1, "minter": "pipeline-allocator",
+             "idempotency_key": _idempotency_key(lane["pool_id"], task_id, tier, 1)},
         )
         if reserved.get("refused"):
             if refusals_out is not None:
