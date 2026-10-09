@@ -307,6 +307,61 @@ def _append(path: Path, record: dict) -> None:
             os.close(fd)
 
 
+def _append_many_with_tail(path: Path, key: str, builds) -> list[dict]:
+    """Batch variant of _append_with_tail: seal N records in ONE locked
+    critical section (C11-001).
+
+    compare_shadow seals one receipt per classified task; doing a full
+    tail-read + fsync per receipt is O(n^2) I/O (measured 2026-10-09:
+    500 receipts 1.18s, 1000 3.95s, 2000 15.77s, 10k projected >400s;
+    cycle 9 recorded this as R22 "fine for Phase-1 volumes"). The tail
+    is read once here, each build(prev) chains prev -> seal through the
+    batch in order, and all lines are written + fsynced once: O(n) I/O.
+    Chain and fork-freedom properties are identical to the per-receipt
+    loop (each envelope's prev is the previous envelope's seal, same
+    claim_id sequence); the lock is simply held across the whole batch
+    instead of per receipt, which is strictly stronger serialization.
+    A SIGKILL mid-batch can only tear the tail, which _tail_from_lines
+    already skips on the next read.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    builds = list(builds)
+    records: list[dict] = []
+    with _APPEND_THREAD_LOCK:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                chunks = []
+                os.lseek(fd, 0, os.SEEK_SET)
+                while True:
+                    b = os.read(fd, 1 << 20)
+                    if not b:
+                        break
+                    chunks.append(b)
+                prev = _tail_from_lines(
+                    b"".join(chunks).decode("utf-8", errors="replace")
+                    .splitlines(), key)
+                for build in builds:
+                    record = build(prev)
+                    records.append(record)
+                    prev = record[key]
+                data = b"".join(
+                    (_canon(r) + "\n").encode("utf-8") for r in records)
+                os.lseek(fd, 0, os.SEEK_END)
+                view = memoryview(data)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+                os.fsync(fd)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return records
+
+
 def _append_with_tail(path: Path, key: str, build) -> dict:
     """Read the tail seal, build the record from it, append -- atomically.
 
@@ -773,7 +828,11 @@ def compare_shadow(*, plan: dict, actual_dispatches: list,
         if slot not in s_map:
             for actual in acts:
                 classified.append((slot, UNPLANNED_DISPATCH, None, actual))
-    sealed = []
+    # C11-001: seal the whole batch in one locked critical section
+    # instead of one tail-read per receipt (O(n^2) I/O). Chain order,
+    # claim_id sequence, and payload bytes are identical to the old
+    # per-receipt loop.
+    builds = []
     for i, (tid, cls, planned, actual) in enumerate(classified):
         payload = {
             "schema": RCPT_SCHEMA,
@@ -788,15 +847,16 @@ def compare_shadow(*, plan: dict, actual_dispatches: list,
             "ts": ts,
         }
 
-        def _seal_one(prev: str, _payload=payload, _i=i) -> dict:
-            # Tail-read -> seal -> append is one locked critical
-            # section: concurrent comparators cannot fork the chain.
+        def _seal_one(prev: str, _payload=payload, _i=i,
+                      _win=win, _cyc=cyc, _ts=ts) -> dict:
+            # Sealed inside _append_many_with_tail's single locked
+            # critical section: concurrent comparators cannot fork.
             return _envelope.wrap(
-                ACTOR, f"shdwrcpt-{win or 'nowin'}-{cyc}-{_i:04d}",
-                "claimed", _payload, prev_hash=prev, ts=ts)
+                ACTOR, f"shdwrcpt-{_win or 'nowin'}-{_cyc}-{_i:04d}",
+                "claimed", _payload, prev_hash=prev, ts=_ts)
 
-        env = _append_with_tail(Path(receipts_path), "seal", _seal_one)
-        sealed.append(env)
+        builds.append(_seal_one)
+    sealed = _append_many_with_tail(Path(receipts_path), "seal", builds)
     return sealed
 
 
