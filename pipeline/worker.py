@@ -701,7 +701,16 @@ def run_unit(envelope: dict, allocation: dict, adapter,
     # ENOSPC, file-where-dir-expected): a failed attempt with a sealed
     # receipt, never a raw escape. The path was containment-checked above;
     # the try here covers only write-time filesystem failures.
+    # C13-004: a hostile in-process actor can swap a FIFO/symlink/device
+    # in at the checked path after the containment check (same class as
+    # the driver-side C13-001). write_bytes() would block forever opening
+    # a FIFO for writing, or follow a symlink out -- refuse non-regular
+    # targets fast, as a named failed attempt, never a hang.
     artifact_path = Path(expected_artifact)
+    if artifact_path.is_symlink() or (
+            artifact_path.exists() and not artifact_path.is_file()):
+        return fail("artifact_write_error: non-regular file at artifact "
+                    "path (refusing to write through tamper)")
     try:
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         artifact_path.write_bytes(artifact_bytes)

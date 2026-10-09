@@ -507,6 +507,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        provider: str | None, plan: dict,
                        attempts: list, checks: list, dead_letters: list,
                        blocked: list, guard_trips: list, quota_used: dict,
+                       tamper_events: list | None = None,
                        started_at: str, finished_at: str,
                        wall_seconds: float, aborted: bool) -> dict:
     sealed = [{"receipt_id": a.get("receipt_id", ""),
@@ -533,6 +534,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "dead_letters": dead_letters,
         "blocked": list(blocked),
         "guard_trips": list(guard_trips),
+        "tamper_events": list(tamper_events or []),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "started_at": started_at,
         "finished_at": finished_at,
@@ -604,6 +606,8 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "blocked": [b["task_id"] for b in receipt["blocked"]],
         "guard_trips": [g.get("message") or g.get("reason_code", "")
                         for g in receipt["guard_trips"]],
+        "tamper_events": [e.get("reason", "") for e in
+                          receipt.get("tamper_events", [])],
     }
 
 
@@ -657,6 +661,9 @@ def format_report(report: dict) -> str:
     if report["guard_trips"]:
         for g in report["guard_trips"]:
             lines.append(f"guard_trip: {g}")
+    if report["tamper_events"]:
+        for e in report["tamper_events"]:
+            lines.append(f"tamper_event: {e}")
     lines.append(f"receipt: {report['receipt_path']}")
     return "\n".join(lines)
 
@@ -800,6 +807,17 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     if mode not in ("shadow", "live"):
         print(f"error: run_exec: unknown mode {mode!r}", file=sys.stderr)
         return EXIT_RUN_FAILED
+    # C13-003: the mode parameter must agree with the parsed args; a
+    # programmatic caller passing --live args with mode="shadow" (or any
+    # other mismatch) gets a plain error, never a silently confused run.
+    try:
+        args_mode = mode_of(args)
+    except AttributeError:
+        args_mode = None
+    if args_mode is not None and args_mode != mode:
+        print(f"error: run_exec: mode {mode!r} disagrees with args "
+              f"({args_mode!r}); refusing", file=sys.stderr)
+        return EXIT_RUN_FAILED
 
     try:
         wo_text = wo_bytes.decode("utf-8")
@@ -860,6 +878,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     dead_letters: list = []
     blocked: list = []
     guard_trips: list = []
+    tamper_events: list = []
     quota_used: dict = {}
     terminal: dict = {}       # ref -> check/marker dict (ordering gates)
     t3_results: dict = {}
@@ -959,26 +978,46 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                         quota_guard.reconcile(resv_id, 1)
                         quota_used[alloc["provider"]] = (
                             quota_used.get(alloc["provider"], 0) + 1)
+                        tamper_reason = None
                         try:
-                            text = Path(record.artifact_ref).read_text(
-                                encoding="utf-8")
-                        except OSError as exc:
+                            text = _read_unit_artifact(record.artifact_ref)
+                        except ArtifactNotRegular as exc:
+                            # Tamper evidence: fail the attempt (retryable
+                            # at tail -> dead letter with a sealed receipt),
+                            # never hang on a FIFO or ingest foreign content.
+                            # The retry-loop reason is dropped on retry, so
+                            # the event is also sealed into the run receipt.
+                            tamper_reason = f"artifact_not_regular: {exc}"
+                            tamper_events.append({
+                                "task_id": task_id, "tier": tier,
+                                "attempt": n, "reason": tamper_reason,
+                                "artifact_ref": record.artifact_ref,
+                                "at": _utc_iso(),
+                            })
+                        except OSError:
                             text = ""
-                        unit_texts[unit_ref] = text
-                        try:
-                            check_unit, check_art = _check_unit_shapes(
-                                tier, alloc, plan, unit_texts, t2_texts)
-                            check = driver_guards.run_tier_check(
-                                tier, check_unit, check_art)
-                        except Exception as exc:  # check itself broke
+                        if tamper_reason is not None:
                             outcome = retry_loop.handle_failure(
                                 task_id, tier, "VERIFICATION_FAILURE", n,
                                 deps.get(task_id, ()),
-                                reason=f"check_error: {type(exc).__name__}: {exc}")
+                                reason=tamper_reason)
                         else:
-                            outcome = retry_loop.handle_check(
-                                task_id, tier, n, check,
-                                deps.get(task_id, ()))
+                            unit_texts[unit_ref] = text
+                            try:
+                                check_unit, check_art = _check_unit_shapes(
+                                    tier, alloc, plan, unit_texts, t2_texts)
+                                check = driver_guards.run_tier_check(
+                                    tier, check_unit, check_art)
+                            except Exception as exc:  # check itself broke
+                                outcome = retry_loop.handle_failure(
+                                    task_id, tier, "VERIFICATION_FAILURE", n,
+                                    deps.get(task_id, ()),
+                                    reason=f"check_error: "
+                                           f"{type(exc).__name__}: {exc}")
+                            else:
+                                outcome = retry_loop.handle_check(
+                                    task_id, tier, n, check,
+                                    deps.get(task_id, ()))
                     else:
                         quota_guard.release(resv_id)
                         outcome = retry_loop.handle_failure(
@@ -1080,7 +1119,8 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         work_order_sha256=wo_sha, mode=mode, provider=args.provider,
         plan=plan, attempts=attempts, checks=checks,
         dead_letters=dead_letters, blocked=blocked,
-        guard_trips=guard_trips, quota_used=quota_used,
+        guard_trips=guard_trips, tamper_events=tamper_events,
+        quota_used=quota_used,
         started_at=started_at, finished_at=finished_at,
         wall_seconds=wall, aborted=aborted)
     report = _build_report(receipt, run_dir)
@@ -1160,6 +1200,11 @@ def main(argv=None) -> int:
         return EXIT_RUN_FAILED
 
     mode = mode_of(args)
+    # C13-002: --adapter is silently ignored outside --live (shadow pins
+    # its own FakeAdapter; dry-run never dispatches). Fail closed instead
+    # of letting a user believe their adapter is in play.
+    if args.adapter and mode != "live":
+        return _fail_usage("--adapter only applies to --live")
     if mode == "dry-run":
         return run_dry_run(args, wo_path, wo_bytes)
     if mode == "live":
@@ -1224,6 +1269,31 @@ class AdapterSpecError(Exception):
 
 class RunDirError(Exception):
     """Plain error for an unusable --run-dir (usage-level, exit 1)."""
+
+
+class ArtifactNotRegular(Exception):
+    """A completed unit's artifact was not a regular file at read time
+    (C13-001). The worker always writes a regular file; a symlink, FIFO,
+    socket or device here means the run dir was modified post-write
+    (e.g. a hostile in-process adapter's helper thread)."""
+
+
+def _read_unit_artifact(artifact_ref: str) -> str:
+    """Read one completed unit's artifact text, fail-closed.
+
+    Never read_text() a non-regular file: a FIFO would block the read
+    forever (whole-run DoS), a symlink would launder foreign content
+    into the tier checks and sealed receipts. A missing/unreadable
+    regular file still raises OSError (caller maps to empty text).
+    """
+    p = Path(artifact_ref)
+    # Mirror the C12-001 pattern: a symlink is never followed; a missing
+    # path still raises OSError below (caller's empty-text path); only an
+    # existing non-regular file is tamper evidence.
+    if p.is_symlink() or (p.exists() and not p.is_file()):
+        raise ArtifactNotRegular(
+            f"refusing non-regular artifact: {artifact_ref!r}")
+    return p.read_text(encoding="utf-8")
 
 
 def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
