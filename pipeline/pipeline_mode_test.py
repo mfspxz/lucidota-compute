@@ -1,8 +1,16 @@
-"""PIPE-006 -- flag matrix for run_pipeline_cycle. 0 provider calls.
+"""PIPE-006/PIPE-010 -- flag matrix for run_pipeline_cycle. 0 provider calls.
 
-off / shadow / enforced x kill -> the correct path each:
-  off, unset, shadow, or kill => legacy no-op (legacy path untouched)
-  enforced (no kill)          => the minimal pipeline loop runs
+off / unset / enforced x kill -> the correct path each:
+  off, unset, bad value, or kill => legacy no-op (legacy path untouched)
+  enforced (no kill)             => the minimal pipeline loop runs
+  shadow                        => legacy path for dispatch (enforced loop
+                                   does NOT run) AND the shadow plan builder
+                                   produces evidence plans per burn cycle
+                                   (SPEC/11-migration.md section 4 Phase 1:
+                                   shadow = observe + plan; the old
+                                   shadow=>legacy-no-op pin contradicted the
+                                   migration spec and was replaced by
+                                   PIPE-010).
 
 Flag env vars are read at call time, never cached (SPEC/11-migration.md 3).
 Test names and constants stay short: the secret-scrub pre-commit hook flags
@@ -23,6 +31,7 @@ if str(_COMPUTE) not in sys.path:
 
 import flags  # noqa: E402
 import burn  # noqa: E402
+import shadow  # noqa: E402
 
 WO_TEXT = """Objective: Exercise the pipeline flag matrix.
 
@@ -114,13 +123,31 @@ def test_mode_unset_means_legacy(tmp_path, monkeypatch):
     assert r["flags"]["mode"] == "off"
 
 
-def test_mode_shadow_means_legacy(tmp_path, monkeypatch):
+def test_shadow_plans_not_dispatch(tmp_path, monkeypatch):
+    # PIPE-010 replaces the old shadow=>legacy-no-op pin. Migration
+    # 11-migration.md section 4 Phase 1 is normative: shadow = observe +
+    # plan. The enforced loop must NOT run (dispatch untouched), and the
+    # shadow plan builder must produce evidence plans. 0 provider calls.
     _env(monkeypatch, mode="shadow")
     r = burn.run_pipeline_cycle(_wo(tmp_path),
                                 dispatch_client=FakeDispatch(),
                                 run_dir=tmp_path / "run")
     assert r["path"] == "legacy"
     assert r["flags"]["mode"] == "shadow"
+    assert not (tmp_path / "run").exists()
+    plan = shadow.build_shadow_plan(
+        queue_records=[{"task_id": "t-001", "task_class": "audit"}],
+        quota_observation={"nvidia_paused": True},
+        govern_fn=lambda p: {"allowed": True,
+                             "governor_receipt_ref": "gov-t1",
+                             "reason_code": "ALLOW"},
+        cycle=1, window_id="w-pin",
+        plans_path=tmp_path / "plans.jsonl",
+        shadow_log_dir=tmp_path / "shq")
+    assert plan["mode"] == "shadow"
+    assert len(plan["allocations"]) == 1
+    assert plan["allocations"][0]["queue_task_id"] == "t-001"
+    assert (tmp_path / "plans.jsonl").is_file()
 
 
 def test_mode_bad_value_means_legacy(tmp_path, monkeypatch):

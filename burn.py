@@ -85,6 +85,7 @@ from pipeline import (allocate as _p_alloc, checks as _p_checks,
                       partition as _p_part, prompts as _p_prompts,
                       retry as _p_retry, worker as _p_worker,
                       workorder as _p_wo)
+from pipeline import shadow as _p_shadow  # PIPE-010: shadow wiring (new)
 
 OUTDIR = CDIR / "burn-outputs"
 STOPFILE = CDIR / "burn.STOP"
@@ -962,6 +963,91 @@ def supervisor_cycle(n: int) -> None:
         "cycle": n, "cloudflare": {k: v["reachable"] for k, v in cf.items()},
         "ai_router": ai_msg, "locai": locai_msg,
         "rpm_60s": rates, "counts": snap, "nvidia_paused": paused})
+    # PIPE-010: shadow plan per cycle (evidence only; dispatch untouched).
+    _maybe_shadow_plan(n)
+
+
+# ---------------------------------------------------------------- shadow
+# PIPE-010 -- shadow wiring (SPEC/11-migration.md section 4 Phase 1).
+# In PIPELINE_MODE=shadow the allocator builds one allocation plan per
+# supervisor cycle from queue state + quota observation + governor
+# decisions. Plans are evidence only: dispatch is untouched, 0 provider
+# calls by construction (local reads + local deterministic routing;
+# the pipeline's own QuotaCoordinator holds the shadow reservations --
+# the real adapter RPM buckets are never acquired).
+
+def _shadow_window_id() -> str:
+    return os.environ.get("PIPELINE_WINDOW_ID", "").strip()
+
+
+def _shadow_quota_observation() -> dict:
+    """Read-only quota observation. Observes, never acquires."""
+    with _lock:
+        paused = _nvidia_paused["paused"]
+    try:
+        used = B.used_calls()
+    except Exception:
+        used = -1
+    try:
+        rem = B.remaining_estimate()
+    except Exception:
+        rem = -1
+    return {"nvidia_paused": paused,
+            "budget_used_calls": used,
+            "budget_remaining_est": rem,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+
+def _shadow_govern(proposal: dict) -> dict:
+    """govern_fn adapter for shadow plans: the real G.govern over the
+    queue record carried in the proposal. Fail-closed: any problem
+    denies the allocation (recorded as a refusal, never silent)."""
+    rec = proposal.get("queue_record") or {}
+    try:
+        d = G.govern(Q.to_features(rec), proposer="shadow")
+        dec = d.get("decision")
+        src = getattr(dec, "chosen_source", None)
+        if not src:
+            return {"allowed": False, "reason_code": "UNAVAILABLE",
+                    "governor_receipt_ref": "",
+                    "detail": str(getattr(dec, "reason", ""))[:120]}
+        return {"allowed": True,
+                "governor_receipt_ref": getattr(dec, "decision_id", ""),
+                "reason_code": "ALLOW", "chosen_source": src}
+    except Exception as exc:
+        return {"allowed": False, "reason_code": "UNAVAILABLE",
+                "governor_receipt_ref": "",
+                "detail": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def _maybe_shadow_plan(cycle: int) -> None:
+    """Build one shadow plan per cycle + compare the previous plan.
+    Never raises into the engine: a shadow failure is logged, the cycle
+    continues on the legacy path."""
+    if _pflags.mode() != _pflags.SHADOW or _pflags.killed():
+        return
+    try:
+        wid = _shadow_window_id()
+        plan = _p_shadow.build_shadow_plan(
+            queue_records=Q.pending(),
+            quota_observation=_shadow_quota_observation(),
+            govern_fn=_shadow_govern,
+            cycle=cycle, window_id=wid)
+        log(f"shadow: plan {plan['plan_id']} "
+            f"alloc={len(plan['allocations'])} "
+            f"refusals={len(plan['refusals'])} "
+            f"crashes={plan['allocator_crashes']}")
+        prev = _p_shadow.latest_plan(window_id=wid, before_cycle=cycle)
+        if prev is not None:
+            actuals = _p_shadow.actuals_from_queue(prev, Q._load())
+            rcpts = _p_shadow.compare_shadow(
+                plan=prev, actual_dispatches=actuals,
+                window_id=wid, cycle=prev.get("cycle"))
+            log(f"shadow: compared plan {prev['plan_id']}: "
+                f"{len(rcpts)} receipts")
+    except Exception:
+        log(f"shadow plan EXC (cycle {cycle} continues)\n"
+            f"{traceback.format_exc(limit=2)}")
 
 
 # ---------------------------------------------------------------- pacers
