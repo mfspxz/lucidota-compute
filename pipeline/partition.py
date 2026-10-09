@@ -64,6 +64,28 @@ _I64_MAX = 2 ** 63 - 1
 _CONTEXT_REF_RE = re.compile(r"^(?:goal:)?(\d+)$")
 
 
+def _goals_list(pw: dict) -> list:
+    """Fail-closed goals extraction (red-team 9B): the partition entry
+    points assume a validated work order, but a non-list goals (or
+    non-dict entries, or a non-dict pw) must raise a plain ValueError,
+    never a raw AttributeError from .get on a str."""
+    if not isinstance(pw, dict):
+        raise ValueError(
+            f"partition: work order must be a dict, "
+            f"got {type(pw).__name__}")
+    goals = pw.get("goals") or []
+    if not isinstance(goals, list):
+        raise ValueError(
+            f"partition: goals must be a list, "
+            f"got {type(goals).__name__}")
+    for g in goals:
+        if not isinstance(g, dict):
+            raise ValueError(
+                f"partition: goal entry must be a dict, "
+                f"got {type(g).__name__}")
+    return goals
+
+
 # ---
 # Small deterministic primitives
 # ---
@@ -329,7 +351,7 @@ def partition_checklist(pw: dict) -> list[dict]:
 
     Deterministic: same parsed work order -> same units, same ids.
     """
-    goals = pw.get("goals") or []
+    goals = _goals_list(pw)
     constraints = _partition_constraints(pw)
     units: list[dict] = []
     for goal in goals:
@@ -357,7 +379,11 @@ def _t2_bundle(
     if group_id:
         bid_src = f"{work_order_id}|group:{group_id}|ns:{','.join(map(str, ns))}"
     else:
-        bid_src = f"{work_order_id}|single:{ns[0]}"
+        # Red-team 9B: singleton bundles of a SUBDIVIDED goal must not
+        # share one id. Subs carry goal_ref ("N.a"); fall back to n for
+        # undivided goals (keeps their historical ids stable).
+        refs = sorted({str(s.get("goal_ref") or s.get("n")) for s in subs})
+        bid_src = f"{work_order_id}|single:{','.join(refs)}"
     result_refs: set[str] = set()
     for sub in subs:
         for dep in sub.get("depends_on") or []:
@@ -392,7 +418,7 @@ def group_related(pw: dict, t3_units: list[dict]) -> list[dict]:
     to -- used by schedule_order for inter-bundle ordering), and
     shared_context_refs. Deterministic.
     """
-    goals = pw.get("goals") or []
+    goals = _goals_list(pw)
     constraints = _partition_constraints(pw)
     t3_by_n: dict[int, list[str]] = {}
     for unit in t3_units:

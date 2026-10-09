@@ -641,9 +641,13 @@ def _classify(plan_order: list, plan_map: dict,
     """Deterministic divergence classification. Returns list of
     (task_id, class, planned, actual).
 
-    Unknowns stay unknown: PROVIDER_DIFF fires only when both sides name a
-    provider; ORDER_DIFF only over actuals that carry real timestamps
-    (queue-transition actuals have ts="" and are order-silent)."""
+    Unknowns stay unknown on the ORDER side: ORDER_DIFF only over actuals
+    that carry real timestamps (queue-transition actuals have ts="" and are
+    order-silent). On the PROVIDER side the rule is fail-loud: when the
+    actual names a provider that differs from the plan's -- including a
+    plan silent on provider -- it is a PROVIDER_DIFF. A named actual
+    against a silent plan is still a plan/reality divergence worth
+    flagging; silence is not a constraint (red-team 9C)."""
     out = []
     # Relative order, restricted to tasks whose actuals carry timestamps.
     timed = [t for t in plan_order

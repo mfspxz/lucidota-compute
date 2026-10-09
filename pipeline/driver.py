@@ -491,6 +491,10 @@ def verify_run_receipt(receipt: dict) -> list[str]:
             "receipt_digest": a.get("receipt_digest", ""),
         })
     seal = receipt.get("seal") or {}
+    if not isinstance(seal, dict):
+        # A non-dict seal is malformed, not a chain to recompute --
+        # never let .get raise a raw AttributeError (red-team 9A).
+        return violations + ["seal_malformed"]
     if seal_run_receipt(sealed_inputs) != {
             "chain_head": seal.get("chain_head", ""),
             "n_attempts": seal.get("n_attempts", -1)}:
