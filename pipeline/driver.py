@@ -1273,7 +1273,14 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
                 f"--run-dir contains a planted symlink: {child.name}; "
                 f"refusing")
     receipt = resolved / "run-receipt.json"
-    if receipt.exists():
+    # C12-001: never read_text() a non-regular file. A FIFO/socket/device
+    # planted as run-receipt.json would block the read forever (DoS);
+    # the pre-existing symlink scan above misses non-symlink specials.
+    if receipt.is_symlink() or receipt.exists():
+        if receipt.is_symlink() or not receipt.is_file():
+            raise RunDirError(
+                f"--run-dir holds a non-regular run-receipt.json; "
+                f"refusing: {resolved}")
         try:
             prior = json.loads(receipt.read_text(encoding="utf-8"))
         except (OSError, ValueError):
