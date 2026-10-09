@@ -342,20 +342,36 @@ class QuotaGuard:
     """
 
     def __init__(self, coordinator: Optional["allocate.QuotaCoordinator"] = None,
-                 log_path=None) -> None:
+                 log_path=None, provider_plan=None) -> None:
         self.coordinator = (coordinator if coordinator is not None
                             else allocate.QuotaCoordinator(log_path=log_path))
+        # Optional per-run provider plan override (--provider): maps tier ->
+        # {"provider": canonical, "pool_id": ...}. Without it the
+        # coordinator's default plan applies.
+        self._plan_override = provider_plan
 
     # -- pool resolution -------------------------------------------------
     def pool_for(self, tier: int, provider: Optional[str] = None) -> str:
-        """Resolve the pool_id for a tier from the provider plan."""
-        plan = self.coordinator.default_provider_plan
+        """Resolve the pool_id for a tier from the provider plan.
+
+        provider is normalized through allocate.canonical_provider, so
+        adapter ids ("gemini-direct") and CLI ids ("deepseek") meet the
+        plan's canonical ids ("gemini"/"deepseek"). A provider that does
+        not match the tier's planned lane fails closed (red-team 8E:
+        silently spending another provider's pool is misaccounting).
+        """
+        plan = (self._plan_override
+                if self._plan_override is not None
+                else self.coordinator.default_provider_plan)
         lane = plan.get(tier)
         if lane is None:
             raise allocate.AllocatorError(f"no provider plan for tier={tier}")
-        if provider is not None and lane["provider"] != provider:
-            raise allocate.AllocatorError(
-                f"tier {tier} planned for {lane['provider']}, not {provider}")
+        if provider is not None:
+            canon = allocate.canonical_provider(provider)
+            if lane.get("provider") != canon:
+                raise allocate.AllocatorError(
+                    f"tier {tier} planned for {lane.get('provider')}, "
+                    f"not {canon} (pool/provider mismatch refused)")
         pool_id = lane.get("pool_id")
         if not pool_id:
             raise allocate.AllocatorError(f"no pool_id for tier={tier}")

@@ -826,7 +826,21 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     if quota_guard is None:
         coord = allocate.QuotaCoordinator(
             log_path=str(run_dir / "quota.jsonl"))
-        quota_guard = driver_guards.QuotaGuard(coord)
+        # --provider overrides the provider for every tier (red-team 8E):
+        # build the effective plan so the guard reserves from the matching
+        # pool instead of silently spending the default tier pool.
+        provider_plan = None
+        if args.provider:
+            try:
+                canon = allocate.canonical_provider(args.provider)
+            except allocate.AllocatorError as exc:
+                print(f"error: --provider: {exc}", file=sys.stderr)
+                return EXIT_RUN_FAILED
+            pid = allocate.pool_id_for_provider(canon)
+            provider_plan = {
+                t: {"provider": canon, "pool_id": pid} for t in (1, 2, 3)}
+        quota_guard = driver_guards.QuotaGuard(coord,
+                                               provider_plan=provider_plan)
     if dispatch_client is None and mode == "shadow":
         dispatch_client = driver_dispatch.FakeDispatchClient()
     retry_loop = driver_guards.RetryLoop(
@@ -897,8 +911,14 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                 n = attempts_made.get(task_id, 0) + 1
                 attempt_id = f"{run_id}-a{n}"
                 try:
+                    # Red-team 8E: the guard must see the effective provider
+                    # (CLI override wins, else the adapter's own identity) so
+                    # the pool matches the actual provider -- never silently
+                    # spend another provider's quota.
+                    eff_provider = (args.provider
+                                    or getattr(adapter, "provider_id", None))
                     g = quota_guard.reserve_for_dispatch(
-                        task_id, tier, attempt_id, provider=None)
+                        task_id, tier, attempt_id, provider=eff_provider)
                 except (allocate.AllocatorError, KeyError) as exc:
                     raise _GuardAbort(
                         {"message": f"quota guard: no pool for tier {tier} "

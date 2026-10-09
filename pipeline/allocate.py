@@ -167,6 +167,35 @@ def _pool_id_for(name: str) -> str:
     return "pool-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
 
 
+# Provider-id normalization (red-team 8E): adapters identify as
+# "gemini-direct"/"deepseek"; the quota plan uses "nvidia"/"gemini"/
+# "deepseek". This table is the single translation point between the
+# adapter namespace and the quota namespace. Unknown ids fail closed.
+PROVIDER_CANON = {
+    "nvidia": "nvidia",
+    "nvidia-nim": "nvidia",
+    "gemini": "gemini",
+    "gemini-direct": "gemini",
+    "deepseek": "deepseek",
+    "deepseek-flash": "deepseek",
+}
+
+
+def canonical_provider(provider: str) -> str:
+    """Canonical quota-plan provider for an adapter/CLI provider id."""
+    try:
+        return PROVIDER_CANON[provider]
+    except (KeyError, TypeError):
+        raise AllocatorError(
+            f"unknown provider {provider!r}: expected one of "
+            f"{sorted(PROVIDER_CANON)}")
+
+
+def pool_id_for_provider(provider: str) -> str:
+    """Deterministic pool id for a (possibly aliased) provider id."""
+    return _pool_id_for(f"{canonical_provider(provider)}-rpm")
+
+
 def _check_tier(tier) -> int:
     _i64(tier, "tier")
     if tier not in TIERS:
@@ -185,11 +214,17 @@ def seed_pools() -> dict:
       the operator pacing directive; the provider's true limit is UNVERIFIED).
     - Gemini: rpm_ceiling=10, provenance="measured" (probe: 5 rapid calls @2s
       -> 4x200 then 503; brochure 15 disproven on the wire).
+    - DeepSeek: rpm_ceiling=6, provenance="adapter-policy" (the
+      DeepSeekDirectAdapter paces at <=6 RPM; provider RPM/TPM ceilings
+      are UNKNOWN, so the pool mirrors the adapter's own conservative
+      pacing -- red-team 8E: the pool must exist for quota to be
+      attributable when the DeepSeek adapter is injected).
     - TPM in/out and concurrency: UNMEASURED (UF-007) -- symbolic, never numbers.
     - ai-router lane caps: DECLARED_ONLY (UF-009) -- not seeded as capacity.
     """
     nvidia_id = _pool_id_for("nvidia-rpm")
     gemini_id = _pool_id_for("gemini-rpm")
+    deepseek_id = _pool_id_for("deepseek-rpm")
     pools = {
         nvidia_id: {
             "schema": POOL_SCHEMA,
@@ -211,6 +246,19 @@ def seed_pools() -> dict:
             "window_kind": "rate-1m",
             "limit": 10,
             "limit_provenance": "measured",
+            "held": 0,
+            "consumed": 0,
+            "tpm_in_limit": UNMEASURED,
+            "tpm_out_limit": UNMEASURED,
+            "concurrency_limit": UNMEASURED,
+        },
+        deepseek_id: {
+            "schema": POOL_SCHEMA,
+            "pool_id": deepseek_id,
+            "profile_id": "deepseek-direct",
+            "window_kind": "rate-1m",
+            "limit": 6,
+            "limit_provenance": "adapter-policy",
             "held": 0,
             "consumed": 0,
             "tpm_in_limit": UNMEASURED,

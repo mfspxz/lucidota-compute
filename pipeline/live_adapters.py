@@ -45,6 +45,11 @@ ADAPTERS_DIR = Path(__file__).resolve().parent.parent / "adapters"
 USAGE_LOG = Path(__file__).resolve().parent / "live-usage.jsonl"
 
 MAX_OUTPUT_TOKENS = 2048  # per-goal output budget cap (work-order dev rule)
+# Input-side spend guard (red-team 8D): prompt_text comes from the pinned
+# registry, but the adapter is the last code that touches provider spend --
+# an unbounded prompt is refused rather than sent. 256K chars is far above
+# any legitimate pinned prompt (single-digit KB).
+MAX_PROMPT_CHARS = 262144
 PROVIDER_ID = "gemini-direct"
 MODEL = "gemini-3.8-flash"
 
@@ -70,6 +75,10 @@ class AdapterError(Exception):
 
 class GeminiDirectAdapter:
     """Live adapter: gemini-direct, one call per envelope."""
+
+    # Quota-plane identity (red-team 8E): the driver passes this to the
+    # quota guard so the pool matches the actual provider.
+    provider_id = PROVIDER_ID
 
     def __init__(self, _generate=None, usage_log: Path | None = None):
         # _generate is the seam for tests: (prompt, max_tokens) -> Execution-like
@@ -183,7 +192,16 @@ def _build_prompt(envelope: dict) -> str:
     No semantic rewriting — concatenation only. The envelope's prompt_text
     (distributed from the pinned prompt registry, never authored here) is
     the instruction; the unit context grounds it to this assignment.
+
+    Fail-closed: a non-dict envelope or an unserializable context raises
+    AdapterError (never a raw TypeError/AttributeError), and prompts over
+    MAX_PROMPT_CHARS are refused — an unbounded prompt_text is a cost
+    bomb the adapter must not send (red-team 8D).
     """
+    if not isinstance(envelope, dict):
+        raise AdapterError(
+            "malformed envelope for prompt assembly: "
+            f"{type(envelope).__name__}")
     prompt_text = envelope.get("prompt_text") or ""
     scope = envelope.get("context_scope") or {}
     tier = envelope.get("tier")
@@ -191,21 +209,33 @@ def _build_prompt(envelope: dict) -> str:
         "tier": tier,
         "unit_ref": (envelope.get("unit_ref") or envelope.get("bundle_ref")
                      or envelope.get("kit_ref")),
-        "item": scope.get("item"),
-        "members": scope.get("members"),
-        "objective": scope.get("objective"),
+        "item": scope.get("item") if isinstance(scope, dict) else None,
+        "members": scope.get("members") if isinstance(scope, dict) else None,
+        "objective": scope.get("objective") if isinstance(scope, dict)
+        else None,
     }
     # Drop None values for a compact, deterministic context block.
     unit_ctx = {k: v for k, v in unit_ctx.items() if v is not None}
-    return (
+    try:
+        ctx_json = json.dumps(unit_ctx, indent=1, sort_keys=True)
+    except (TypeError, ValueError) as exc:
+        raise AdapterError(
+            f"malformed envelope context (not JSON-serializable): {exc}"
+        ) from exc
+    prompt = (
         f"{prompt_text}\n\n"
         f"## Assigned unit (machine context, do not reinterpret)\n"
-        f"{json.dumps(unit_ctx, indent=1, sort_keys=True)}\n\n"
+        f"{ctx_json}\n\n"
         f"## Output requirement\n"
         f"Return ONLY the artifact content for this unit: no preamble, no "
         f"explanation, no markdown fences unless the artifact itself is "
         f"markdown. Stay within the assignment above."
     )
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise AdapterError(
+            f"prompt over budget: {len(prompt)} chars "
+            f"(cap {MAX_PROMPT_CHARS}); refusing cost bomb")
+    return prompt
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +252,10 @@ class DeepSeekDirectAdapter:
     codegen by this standing defect -- do not route code-writing units
     through this adapter.
     """
+
+    # Quota-plane identity (red-team 8E): the driver passes this to the
+    # quota guard so the pool matches the actual provider.
+    provider_id = DEEPSEEK_PROVIDER_ID
 
     def __init__(self, _generate=None, usage_log: Path | None = None,
                  now_fn=None, sleep_fn=None):
@@ -296,10 +330,16 @@ class DeepSeekDirectAdapter:
         return _deepseek_request(prompt)
 
     def _pace(self) -> None:
-        """Hold <=6 RPM: RPM/TPM ceilings are UNKNOWN, so pace conservatively."""
+        """Hold <=6 RPM: RPM/TPM ceilings are UNKNOWN, so pace conservatively.
+
+        Fail-closed on a broken clock: NaN wait holds the full interval
+        rather than skipping the sleep (red-team 8D).
+        """
         now = self._now()
         if self._last_call_t is not None:
             wait = DEEPSEEK_MIN_INTERVAL_S - (now - self._last_call_t)
+            if wait != wait:  # NaN clock
+                wait = DEEPSEEK_MIN_INTERVAL_S
             if wait > 0:
                 self._sleep(wait)
         self._last_call_t = self._now()
