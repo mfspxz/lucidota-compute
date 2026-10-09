@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import sys
 import time
@@ -92,6 +93,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "adapter (adapter=None is a plain error)")
     p.add_argument("--provider", default=None,
                    help="override provider for every tier in the plan")
+    p.add_argument("--adapter", default=None, metavar="MODULE:CLASS",
+                   help="provider adapter for --live, as dotted.module:ClassName "
+                        "(class must implement execute(envelope)->dict; "
+                        "instantiated with no arguments)")
     p.add_argument("--run-dir", default=None,
                    help="run directory (default: ./runs/<run_id>)")
     p.add_argument("--timeout-secs", type=int, default=300,
@@ -1108,9 +1113,61 @@ def main(argv=None) -> int:
     mode = mode_of(args)
     if mode == "dry-run":
         return run_dry_run(args, wo_path, wo_bytes)
-    # shadow: fake adapter inside dispatch_plan; live: injected adapter
-    # (None -> plain error in run_exec).
+    if mode == "live":
+        try:
+            adapter = _load_cli_adapter(args.adapter)
+        except AdapterSpecError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_RUN_FAILED
+        return run_exec(args, mode, wo_path, wo_bytes, adapter=adapter)
+    # shadow: fake adapter inside dispatch_plan
     return run_exec(args, mode, wo_path, wo_bytes, adapter=None)
+
+
+def _load_cli_adapter(spec):
+    """Load a --live adapter from a 'dotted.module:ClassName' spec.
+
+    Deterministic import + instantiation; every failure is a plain error
+    (never a silent downgrade). The class must expose a callable
+    ``execute(envelope) -> dict`` and be instantiable with no arguments.
+    """
+    if not spec:
+        return None  # run_exec raises the plain --live adapter error
+    if not isinstance(spec, str) or spec.count(":") != 1:
+        raise AdapterSpecError(
+            f"--adapter must be 'dotted.module:ClassName', got {spec!r}")
+    mod_name, cls_name = spec.split(":", 1)
+    if not mod_name or not cls_name:
+        raise AdapterSpecError(
+            f"--adapter must be 'dotted.module:ClassName', got {spec!r}")
+    try:
+        module = importlib.import_module(mod_name)
+    except Exception as exc:
+        raise AdapterSpecError(
+            f"--adapter: cannot import module {mod_name!r}: {exc}") from exc
+    try:
+        cls = getattr(module, cls_name)
+    except AttributeError:
+        raise AdapterSpecError(
+            f"--adapter: module {mod_name!r} has no class {cls_name!r}")
+    if not callable(cls):
+        raise AdapterSpecError(
+            f"--adapter: {mod_name}:{cls_name} is not callable")
+    try:
+        adapter = cls()
+    except Exception as exc:
+        raise AdapterSpecError(
+            f"--adapter: cannot instantiate {mod_name}:{cls_name} "
+            f"with no arguments: {exc}") from exc
+    if not callable(getattr(adapter, "execute", None)):
+        raise AdapterSpecError(
+            f"--adapter: {mod_name}:{cls_name} has no callable "
+            f"execute(envelope) method")
+    return adapter
+
+
+class AdapterSpecError(Exception):
+    """Plain error for a bad --adapter spec (usage-level, exit 1)."""
 
 
 if __name__ == "__main__":

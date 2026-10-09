@@ -381,3 +381,60 @@ def test_empty_chain_verifies():
 def test_run_id_shape():
     rid = driver.make_run_id("ab" * 32)
     assert rid.startswith("run-") and rid.endswith("abababab")
+
+
+def test_adapter_bad_spec_format():
+    with pytest.raises(driver.AdapterSpecError):
+        driver._load_cli_adapter("no-colon-here")
+    with pytest.raises(driver.AdapterSpecError):
+        driver._load_cli_adapter(":")
+    with pytest.raises(driver.AdapterSpecError):
+        driver._load_cli_adapter("a:b:c")
+
+
+def test_adapter_missing_module():
+    with pytest.raises(driver.AdapterSpecError):
+        driver._load_cli_adapter("no_such_module_xyz:Cls")
+
+
+def test_adapter_missing_class():
+    with pytest.raises(driver.AdapterSpecError):
+        driver._load_cli_adapter("driver_dispatch:NoSuchClass")
+
+
+def test_adapter_no_execute():
+    with pytest.raises(driver.AdapterSpecError):
+        driver._load_cli_adapter("driver_test:NoExecute")
+
+
+class NoExecute:
+    pass
+
+
+def test_adapter_loads_fake():
+    a = driver._load_cli_adapter("driver_dispatch:FakeAdapter")
+    assert callable(a.execute)
+
+
+def test_adapter_none_means_plain_error():
+    assert driver._load_cli_adapter(None) is None
+    assert driver._load_cli_adapter("") is None
+
+
+def test_live_cli_with_fake_adapter(tmp_path):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    rc = driver.main([wo, "--live", "--run-dir", rd,
+                      "--adapter", "driver_dispatch:FakeAdapter"])
+    assert rc == 0
+    r = _receipt(rd)
+    assert r["mode"] == "live"
+    assert len(r["attempts"]) > 0
+
+
+def test_live_cli_without_adapter_is_plain_error(tmp_path, capsys):
+    wo = _write(tmp_path, SAMPLE_WO)
+    rd = str(tmp_path / "runs")
+    rc = driver.main([wo, "--live", "--run-dir", rd])
+    assert rc == 1
+    assert "adapter" in capsys.readouterr().err.lower()
