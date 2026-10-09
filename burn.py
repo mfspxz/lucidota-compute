@@ -1,0 +1,1086 @@
+#!/usr/bin/env python3
+"""
+Burn engine — sustained parallel dispatch just under measured ceilings.
+
+Lanes (hard ceilings enforced by the adapters' own RPM limiters):
+  nvidia : ~37 RPM dispatch cadence -> 39 RPM token bucket (hard max)
+  gemini : ~9 RPM dispatch cadence  -> 10 RPM token bucket (hard max)
+  verify : local subprocess (cargo tests, pytest) — no quota, slow cadence
+  locai  : local inference smoke via subprocess — seeded after probe evidence
+
+Every task flows: queue.add -> governor.govern -> router execution ->
+queue mark -> artifact in burn-outputs/ + Execution in executions.jsonl.
+The ROUTER/GOVERNOR allocates; the burn engine only paces and feeds.
+
+Campaign nvidia-production-001: production/verification/characterization
+only. meaningless_quota_burn is FORBIDDEN — every call is real thesis work
+(PL/CANON/INDY audit, test generation, contract review, doc writing) or
+capability measurement. No secret rotation, no external publishes.
+
+Standing burn directive (parent task, 2026-10-08): keep the gemini lane hot
+at ~9 RPM. The governor's latency table (gov-1.1) ranks gemini-direct last
+among free sources, so free-lane tasks are otherwise routed to the operator
+(lucidota-agent) and cannot execute unattended. Every such case is executed
+on the gemini adapter with a TRANSPARENT, auditable lane_override record in
+the artifact (governor's actual choice preserved). No silent gaming of the
+router: no fake required_capabilities, no characterizes_source smuggling.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+CDIR = Path("/home/hatch/workspace/compute")
+
+# *** MUST BE FIRST: sys.path[0] is CDIR (script dir) and CDIR contains its
+# own queue.py (the production queue). Any `import queue` — notably inside
+# concurrent.futures.thread — would otherwise bind compute's queue.py and
+# break ThreadPoolExecutor. Pin stdlib queue in sys.modules by absolute
+# path BEFORE any other import, then load compute's queue.py as
+# "compute_queue".
+import sysconfig as _sysconfig
+import importlib.util as _ilu
+_stdlib = _sysconfig.get_path("stdlib")
+_sqspec = _ilu.spec_from_file_location("queue", _stdlib + "/queue.py")
+_sqmod = _ilu.module_from_spec(_sqspec)
+sys.modules["queue"] = _sqmod
+_sqspec.loader.exec_module(_sqmod)
+del _sysconfig, _ilu, _stdlib, _sqspec, _sqmod
+
+import json
+import re
+import shlex
+import signal
+import subprocess
+import threading
+import time
+import traceback
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+import importlib.util as _ilu2
+
+sys.path.insert(0, str(CDIR))
+sys.path.insert(0, str(CDIR / "adapters"))
+
+_qspec = _ilu2.spec_from_file_location("compute_queue", CDIR / "queue.py")
+Q = _ilu2.module_from_spec(_qspec)
+sys.modules["compute_queue"] = Q
+_qspec.loader.exec_module(Q)
+del _ilu2, _qspec
+
+import governor as G
+import router as R
+import registry as reg
+import budget as B
+
+OUTDIR = CDIR / "burn-outputs"
+STOPFILE = CDIR / "burn.STOP"
+STATUSPATH = CDIR / "burn.STATUS.json"
+LEDGER_PY = Path("/home/hatch/ledger/ledger.py")
+
+# Just-under-ceiling dispatch cadences (seconds between dispatches).
+GEMINI_CADENCE = 60.0 / 8.5   # ~8.5 RPM vs 10 RPM measured ceiling
+                               # (headroom: pool jitter was tripping the bucket
+                               #  at 9.0)
+NVIDIA_CADENCE = 60.0 / 37   # ~37 RPM vs 39 RPM hard bucket
+VERIFY_CADENCE = 150.0
+SUPERVISOR_CADENCE = 300.0
+NVIDIA_BAND_GUARD = 0.55     # pause nvidia lane above this band utilization
+
+AI_ROUTER_KEY = "ai-router/ai-router-free@worker-2026-10-07"
+AI_ROUTER_HEALTH = "https://ai-router.cutecity.workers.dev/health"
+
+_lock = threading.Lock()
+_stop = threading.Event()
+_counts = {"nvidia_ok": 0, "nvidia_fail": 0, "gemini_ok": 0, "gemini_fail": 0,
+           "verify_ok": 0, "verify_fail": 0, "overrides": 0, "blocked": 0,
+           "rate_limited": 0}
+_nvidia_paused = {"paused": False, "reason": ""}
+_ai_router_live = {"live": None}
+_locai_registered = {"done": False}
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}",
+          flush=True)
+
+
+def ledger_note(action: str, detail: dict) -> None:
+    try:
+        entry = {"actor": "lucidota/burn-lane", "device": "vm",
+                 "chat": "direct", "action": action, "detail": detail}
+        subprocess.run([sys.executable, str(LEDGER_PY), json.dumps(entry)],
+                       capture_output=True, timeout=30)
+    except Exception as e:
+        log(f"LEDGER-WARN {e}")
+
+
+# ---------------------------------------------------------------- corpus
+
+PL_SRC = Path("/home/hatch/workspace/proof-ledger/rs/src")
+CANON_SRC = Path("/home/hatch/workspace/canon/src")
+INDY_SRC = Path("/home/hatch/workspace/indy-reads/src")
+WORK_ORDER = Path("/home/hatch/workspace/thesis-defense/WORK-ORDER-2026-10-08.md")
+COMPUTE_CORE = [CDIR / f for f in
+                ("router.py", "governor.py", "contracts.py", "queue.py",
+                 "ledger.py", "budget.py", "dispatch.py")]
+
+FN_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)", re.M)
+
+
+def _fns(path: Path, cap: int) -> list[str]:
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    seen, out = set(), []
+    for m in FN_RE.finditer(src):
+        name = m.group(1)
+        if name not in seen and not name.startswith("_"):
+            seen.add(name)
+            out.append(name)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _src_excerpt(path: Path, cap: int) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:cap]
+    except OSError:
+        return ""
+
+
+def _fn_src(path: Path, fn: str, cap: int = 2500) -> str:
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+" + re.escape(fn)
+                  + r"\b", src)
+    if not m:
+        return src[:cap]
+    return src[m.start():m.start() + cap]
+
+
+AUDIT_RS = """You are a senior Rust auditor working on the LUCIDOTA proof-ledger (thesis-defense scope: CANON + proof-ledger + one proven Indy_Reads slice). Audit the following Rust source file.
+
+FILE: {path}
+```rust
+{src}
+```
+
+Produce:
+1. PUBLIC API TABLE: every `pub fn` / `pub struct` with a one-line contract (inputs, outputs, invariants).
+2. EVIDENCE VIOLATIONS: any place where a claim could be recorded as PROVEN/verified without an evidence path. Cite line numbers.
+3. PANIC SURFACES: every unwrap/expect/panic!/unreachable! outside #[cfg(test)], with severity (high/med/low) and a one-line fix.
+4. TOP 3 RISKS: the three most consequential findings, each with a concrete remediation.
+
+Be concrete. Cite line numbers. No flattery, no filler."""
+
+TESTGEN_RS = """You are writing Rust unit tests for the LUCIDOTA proof-ledger crate (thesis: CANON + PL + proven Indy_Reads slice). Target: `{fn_name}` in FILE {path}.
+
+Context (surrounding source):
+```rust
+{src}
+```
+
+Write 6 focused #[test] functions in a `#[cfg(test)] mod tests_{fn_name}` module:
+- 3 happy-path / boundary tests, 2 error-path tests, 1 adversarial test (malformed input, hostile caller).
+Tests must typecheck against the crate's existing items; use only std + crate items. Output ONLY the test module code, no prose."""
+
+DOCS_RS = """Write concise Rust module-level documentation (`//!`) for FILE {path} in the LUCIDOTA proof-ledger. Source:
+```rust
+{src}
+```
+Cover: what the module owns, its invariants, and how it fits the receipt-envelope pipeline. Max 25 lines. Output only the doc comment."""
+
+CHECKLIST = """Thesis-defense work order step: "{step}". Draft a completion-evidence checklist: for this step, what observable artifacts would prove SPECIFIED -> IMPLEMENTED -> DEPLOYED -> BEHAVIORALLY PROVEN -> REPRODUCIBLE? 8-12 checkboxes, each naming a concrete artifact or test command. No prose outside the checklist."""
+
+CONTRACT_REVIEW = """You are reviewing the allocation machinery of the LUCIDOTA compute governor (file {path}, function `{fn_name}`). Source:
+```python
+{src}
+```
+Check: (1) does the implementation match its docstring contract exactly? (2) any fail-open paths (should be fail-closed)? (3) any nondeterminism (wall-clock reads, unordered iteration, randomness) in the decision path? List findings with line numbers, severity, and a one-line fix each. Be concrete."""
+
+CROSS_REVIEW = """Compare these two Rust files from the LUCIDOTA proof-ledger for contract agreement: {a} and {b}.
+
+--- {a} ---
+```rust
+{src_a}
+```
+--- {b} ---
+```rust
+{src_b}
+```
+
+Do their error types, envelope assumptions, and public-function contracts agree? List every mismatch with file + line references, severity, and which side should change. If they agree, say exactly what evidence shows agreement."""
+
+
+def _thesis_steps() -> list[str]:
+    try:
+        text = WORK_ORDER.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    steps = re.findall(r"(?m)^##\s+(.+)$", text)
+    return [s.strip()[:160] for s in steps if s.strip()][:60]
+
+
+def build_corpus() -> dict[str, list[dict]]:
+    """Deterministic base corpus. The generator cycles it with round variants."""
+    nvidia, gemini = [], []
+    pl_files = sorted(PL_SRC.glob("*.rs")) if PL_SRC.exists() else []
+    canon_files = sorted(CANON_SRC.glob("*.rs")) if CANON_SRC.exists() else []
+    indy_files = sorted(INDY_SRC.glob("*.rs"),
+                        key=lambda p: p.stat().st_size if p.exists()
+                        else 0, reverse=True)[:24] if INDY_SRC.exists() else []
+    for path in pl_files + canon_files:
+        src = _src_excerpt(path, 7000)
+        if not src:
+            continue
+        nvidia.append({
+            "kind": "audit_rs", "task_class": "debugging", "value": 0.80,
+            "priority": "P2", "classification": "PRODUCTION",
+            "objective": f"audit {path.name}: public API table, evidence "
+                         f"violations, panic surfaces, top-3 risks",
+            "required_artifact": f"burn audit report for {path}",
+            "prompt": AUDIT_RS.format(path=str(path), src=src),
+            "max_tokens": 2600,
+            "purpose": "PL/CANON contract audit (thesis defense)",
+            "campaign": "nvidia-production-001"})
+        for fn in _fns(path, 6):
+            nvidia.append({
+                "kind": "testgen_rs", "task_class": "code_generation",
+                "value": 0.75, "priority": "P2", "classification": "PRODUCTION",
+                "objective": f"generate 6 unit tests for {fn} in {path.name}",
+                "required_artifact": f"test module for {path.name}::{fn}",
+                "prompt": TESTGEN_RS.format(
+                    fn_name=fn, path=str(path),
+                    src=_fn_src(path, fn)),
+                "max_tokens": 2600,
+                "purpose": "PL/CANON test generation (thesis defense)",
+                "campaign": "nvidia-production-001"})
+    for path in indy_files:
+        src = _src_excerpt(path, 6000)
+        if not src:
+            continue
+        nvidia.append({
+            "kind": "audit_rs", "task_class": "debugging", "value": 0.72,
+            "priority": "P2", "classification": "PRODUCTION",
+            "objective": f"audit indy-reads {path.name}: API table, evidence "
+                         f"violations, panic surfaces",
+            "required_artifact": f"burn audit report for indy-reads/{path.name}",
+            "prompt": AUDIT_RS.format(path=str(path), src=src),
+            "max_tokens": 2600,
+            "purpose": "Indy_Reads organelle audit (thesis defense)",
+            "campaign": "nvidia-production-001"})
+    for path in COMPUTE_CORE:
+        for fn in _fns(path, 4):
+            nvidia.append({
+                "kind": "contract_review", "task_class": "reasoning",
+                "value": 0.70, "priority": "P2", "classification": "PRODUCTION",
+                "objective": f"contract review {path.name}::{fn}: docstring "
+                             f"fidelity, fail-closed, determinism",
+                "required_artifact": f"contract review {path.name}::{fn}",
+                "prompt": CONTRACT_REVIEW.format(
+                    path=str(path), fn_name=fn, src=_fn_src(path, fn)),
+                "max_tokens": 2200,
+                "purpose": "compute governor contract review",
+                "campaign": "nvidia-production-001"})
+    pairs = [(pl_files[i], pl_files[j])
+             for i in range(len(pl_files)) for j in range(i + 1, len(pl_files))]
+    for a, b in pairs[:6]:
+        nvidia.append({
+            "kind": "cross_review", "task_class": "reasoning", "value": 0.70,
+            "priority": "P2", "classification": "PRODUCTION",
+            "objective": f"cross-file contract agreement: {a.name} vs {b.name}",
+            "required_artifact": f"agreement report {a.name} vs {b.name}",
+            "prompt": CROSS_REVIEW.format(
+                a=a.name, b=b.name,
+                src_a=_src_excerpt(a, 3500), src_b=_src_excerpt(b, 3500)),
+            "max_tokens": 2600,
+            "purpose": "PL cross-file contract agreement",
+            "campaign": "nvidia-production-001"})
+    for path in pl_files + canon_files:
+        src = _src_excerpt(path, 4000)
+        if not src:
+            continue
+        gemini.append({
+            "kind": "module_docs", "task_class": "inference", "value": 0.25,
+            "priority": "P3", "classification": "PRODUCTION",
+            "objective": f"write module-level //! docs for {path.name}",
+            "required_artifact": f"module docs for {path.name}",
+            "prompt": DOCS_RS.format(path=str(path), src=src),
+            "max_tokens": 512, "purpose": "PL/CANON documentation"})
+    for step in _thesis_steps():
+        gemini.append({
+            "kind": "checklist", "task_class": "inference", "value": 0.22,
+            "priority": "P4", "classification": "PRODUCTION",
+            "objective": f"completion-evidence checklist: {step[:80]}",
+            "required_artifact": f"evidence checklist for work-order step",
+            "prompt": CHECKLIST.format(step=step),
+            "max_tokens": 512, "purpose": "thesis work-order evidence planning"})
+    return {"nvidia": nvidia, "gemini": gemini}
+
+
+ROUND_NOTES = {
+    0: "",
+    1: "\n\nROUND 2 — adversarial re-pass: assume the previous pass missed something. Focus on the single weakest claim and try to break it.",
+    2: "\n\nROUND 3 — hardening pass: for every finding, propose the smallest deterministic (non-LLM) check that would catch it in CI.",
+}
+
+
+EFFICIENCY_DIRECTIVE = (
+    "EFFICIENCY DIRECTIVE: keep internal reasoning under 300 tokens, then "
+    "produce the COMPLETE deliverable. Do not truncate the deliverable.\n\n"
+)
+
+
+class Corpus:
+    def __init__(self):
+        self.base = build_corpus()
+        self.idx = {"nvidia": 0, "gemini": 0}
+        self.round = {"nvidia": 0, "gemini": 0}
+        self.lock = threading.Lock()
+
+    def next(self, lane: str) -> dict:
+        with self.lock:
+            items = self.base[lane]
+            if not items:
+                raise RuntimeError(f"empty corpus lane {lane}")
+            i = self.idx[lane]
+            spec = dict(items[i])
+            self.idx[lane] = (i + 1) % len(items)
+            if self.idx[lane] == 0:
+                self.round[lane] += 1
+            rnd = self.round[lane]
+            note = ROUND_NOTES.get(rnd % 3, "")
+            prompt = spec["prompt"] + note
+            if lane == "nvidia":
+                # Reasoning models otherwise spend the whole token budget
+                # thinking and emit nothing (measured 2026-10-08).
+                prompt = EFFICIENCY_DIRECTIVE + prompt
+            spec["prompt"] = prompt
+            spec["round"] = rnd
+            spec["input_size"] = max(64, len(spec["prompt"]) // 4)
+            return spec
+
+
+CORPUS = Corpus()
+
+def _shq(s: str) -> str:
+    return shlex.quote(s)
+
+
+# ---------------------------------------------------------------- dispatch
+
+_mark_batch: list[tuple[str, str, str]] = []  # (task_id, status, decision_hash)
+
+
+def _queue_add(spec: dict) -> dict:
+    extra = {"purpose": spec["purpose"], "value": spec["value"],
+             "burn_lane": spec.get("lane", ""), "burn_kind": spec["kind"],
+             "burn_round": spec.get("round", 0)}
+    if spec.get("campaign"):
+        extra["campaign"] = spec["campaign"]
+    with _lock:
+        return Q.add(spec["objective"],
+                     required_artifact=spec.get("required_artifact", ""),
+                     priority=spec["priority"],
+                     classification=spec["classification"],
+                     task_class=spec["task_class"],
+                     input_size=spec["input_size"], extra=extra)
+
+
+def _queue_mark(task_id: str, status: str, decision_hash: str = "") -> None:
+    with _lock:
+        _mark_batch.append((task_id, status, decision_hash))
+        if len(_mark_batch) >= 25:
+            _flush_marks_locked()
+
+
+def _flush_marks_locked() -> None:
+    if not _mark_batch:
+        return
+    try:
+        recs = Q._load()
+        by_id = {r["task_id"]: r for r in recs}
+        for tid, status, dh in _mark_batch:
+            r = by_id.get(tid)
+            if r:
+                r["status"] = status
+                if dh:
+                    r["decision_hash"] = dh
+        Q._save(recs)
+    except Exception as e:
+        log(f"MARK-FLUSH-WARN {e}")
+    _mark_batch.clear()
+
+
+def _read_output(ex) -> str:
+    ref = getattr(ex, "raw_output_ref", "") or ""
+    if ref:
+        try:
+            return Path(ref).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+    return ""
+
+
+def _verify(ex, output: str, task_kind: str) -> dict:
+    if task_kind == "verify_cmd":
+        passed = ex.status == "success"
+        method = "unit_test"
+    else:
+        passed = ex.status == "success" and bool(output.strip())
+        method = "output_present"
+    return {"method": method, "passed": passed,
+            "status": ex.status,
+            "execution_id": getattr(ex, "execution_id", "")}
+
+
+def _write_artifact(spec: dict, task_id: str, gov: dict, ex,
+                    output: str, verification: dict,
+                    lane: str, override: str = "") -> Path:
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    d = OUTDIR / day
+    d.mkdir(parents=True, exist_ok=True)
+    eid = getattr(ex, "execution_id", "no-exec")
+    decision = gov.get("decision")
+    receipt = gov.get("receipt") or {}
+    excerpt = output[:3000]
+    body = (
+        f"# Burn execution {eid}\n\n"
+        f"- ts: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+        f"- lane: {lane}\n"
+        f"- task_id: {task_id}\n"
+        f"- kind: {spec['kind']} (round {spec.get('round', 0)})\n"
+        f"- objective: {spec['objective']}\n"
+        f"- task_class: {spec['task_class']} value: {spec['value']}\n"
+        f"- governor_chosen: {getattr(decision, 'chosen_source', None)}\n"
+        f"- strategy: {getattr(decision, 'strategy', '')}\n"
+        f"- decision_hash: {receipt.get('decision_hash', '')}\n"
+        f"- decision_reason: {getattr(decision, 'reason', '')[:300]}\n"
+        f"- preference_outcome: {(gov.get('governance') or {}).get('preference_outcome', '')}\n"
+        + (f"- LANE_OVERRIDE: {override}\n" if override else "")
+        + f"- executed_on: {getattr(ex, 'source_id', '')}\n"
+        f"- status: {getattr(ex, 'status', '')} latency_ms: {getattr(ex, 'latency_ms', '')}\n"
+        f"- verification: {json.dumps(verification)}\n"
+        f"- raw_output_ref: {getattr(ex, 'raw_output_ref', '')}\n\n"
+        f"## Output excerpt\n\n{excerpt}\n")
+    p = d / f"exec-{eid}.md"
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+def _bump(key: str) -> None:
+    with _lock:
+        _counts[key] = _counts.get(key, 0) + 1
+
+
+def _requeue_front(lane: str, spec: dict) -> None:
+    # rate_limited: put the task back; the bucket gate is the authority.
+    with CORPUS.lock:
+        CORPUS.base[lane].insert(CORPUS.idx[lane], spec)
+    _bump("rate_limited")
+
+
+def dispatch_nvidia(spec: dict) -> None:
+    """NVIDIA lane: governor allocates (evidence favors nvidia here);
+    budget lock held across govern->execute (RT-C9)."""
+    spec = dict(spec)
+    spec["lane"] = "nvidia"
+    rec = _queue_add(spec)
+    tid = rec["task_id"]
+    try:
+        # Budget lock held across govern (+final re-check), NOT across the
+        # slow network execute: serializing 48 workers on an fcntl would
+        # collapse the lane. The supervisor's 55% band guard (below the
+        # 60% hard band) covers the residual check->execute race.
+        with B.budget_lock():
+            gov = G.govern(Q.to_features(rec), proposer="burn-engine")
+            decision = gov["decision"]
+            if not decision.chosen_source:
+                _queue_mark(tid, "blocked")
+                _bump("blocked")
+                log(f"nvidia-lane {tid}: NO_FEASIBLE_SOURCE")
+                return
+            ok, why = B.check(decision.chosen_source,
+                              Q.to_features(rec))
+            if not ok:
+                _queue_mark(tid, "blocked")
+                _bump("blocked")
+                log(f"nvidia-lane {tid}: budget re-check refused: {why}")
+                return
+        payload = {"prompt": spec["prompt"],
+                   "max_tokens": spec["max_tokens"],
+                   "purpose": spec["purpose"],
+                   "task_class": spec["task_class"]}
+        try:
+            res = R.execute_strategy(decision, payload)
+        except R.OperatorDispatch:
+            _queue_mark(tid, "blocked")
+            _bump("blocked")
+            log(f"nvidia-lane {tid}: operator dispatch (unexpected)")
+            return
+        ex = res["execution"]
+        if ex.status == "rate_limited":
+            _requeue_front("nvidia", spec)
+            ra = (ex.error or {}).get("retry_after_s", 5)
+            time.sleep(min(30, float(ra or 5)))
+            return
+        output = _read_output(ex)
+        verification = _verify(ex, output, spec["kind"])
+        _write_artifact(spec, tid, gov, ex, output, verification, "nvidia")
+        _queue_mark(tid, "completed" if verification["passed"] else "failed",
+                    (gov.get("receipt") or {}).get("decision_hash", ""))
+        _bump("nvidia_ok" if verification["passed"] else "nvidia_fail")
+    except Exception:
+        _queue_mark(tid, "failed")
+        _bump("nvidia_fail")
+        log(f"nvidia-lane {tid} EXC\n{traceback.format_exc(limit=3)}")
+
+
+def dispatch_gemini(spec: dict) -> None:
+    """Gemini lane: every task passes queue+governor (decision recorded).
+    Execution honors the governor's choice when executable; the operator
+    choice (lucidota-agent) cannot run unattended, so the standing burn
+    directive executes the gemini adapter with a transparent override."""
+    spec = dict(spec)
+    spec["lane"] = "gemini"
+    rec = _queue_add(spec)
+    tid = rec["task_id"]
+    try:
+        gov = G.govern(Q.to_features(rec), proposer="burn-engine",
+                       preference="gemini-direct")
+        decision = gov["decision"]
+        if not decision.chosen_source:
+            _queue_mark(tid, "blocked")
+            _bump("blocked")
+            return
+        payload = {"prompt": spec["prompt"],
+                   "max_tokens": spec["max_tokens"],
+                   "model": "gemini-3.8-flash",
+                   "purpose": spec["purpose"],
+                   "task_class": spec["task_class"]}
+        override = ""
+        try:
+            res = R.execute_strategy(decision, payload)
+        except R.OperatorDispatch:
+            import gemini as gad
+            ex = gad.execute(model="gemini-3.8-flash", prompt=spec["prompt"],
+                             max_tokens=spec["max_tokens"],
+                             purpose=spec["purpose"],
+                             task_class=spec["task_class"])
+            override = (f"governor_chose={decision.chosen_source} "
+                        f"(operator, unexecutable unattended); executed on "
+                        f"gemini-direct per standing burn directive")
+            _bump("overrides")
+            res = {"execution": ex, "strategy": "single",
+                   "verdict": "LANE_OVERRIDE"}
+        ex = res["execution"]
+        if ex.status == "rate_limited":
+            _requeue_front("gemini", spec)
+            ra = (ex.error or {}).get("retry_after_s", 7)
+            time.sleep(min(30, float(ra or 7)))
+            return
+        output = _read_output(ex)
+        verification = _verify(ex, output, spec["kind"])
+        _write_artifact(spec, tid, gov, ex, output, verification, "gemini",
+                        override)
+        _queue_mark(tid, "completed" if verification["passed"] else "failed",
+                    (gov.get("receipt") or {}).get("decision_hash", ""))
+        _bump("gemini_ok" if verification["passed"] else "gemini_fail")
+        if override:
+            log(f"gemini-lane {tid}: override ({getattr(ex,'status','')})")
+    except Exception:
+        _queue_mark(tid, "failed")
+        _bump("gemini_fail")
+        log(f"gemini-lane {tid} EXC\n{traceback.format_exc(limit=3)}")
+
+
+VERIFY_CMDS = [
+    {"cmd": ["cargo", "test", "-q"], "cwd": "/home/hatch/workspace/proof-ledger/rs",
+     "timeout": 900, "label": "pl-cargo-test"},
+    {"cmd": ["cargo", "test", "-q"], "cwd": "/home/hatch/workspace/canon",
+     "timeout": 900, "label": "canon-cargo-test"},
+    {"cmd": ["python3", "-m", "pytest", "governor_tests.py", "-q"],
+     "cwd": str(CDIR), "timeout": 600, "label": "governor-tests"},
+]
+_verify_idx = {"i": 0}
+
+
+def dispatch_verify() -> None:
+    """Local verification lane: real test suites, zero quota."""
+    with _lock:
+        i = _verify_idx["i"] % len(VERIFY_CMDS)
+        _verify_idx["i"] += 1
+    vc = VERIFY_CMDS[i]
+    spec = {"kind": "verify_cmd", "task_class": "code_execution",
+            "value": 0.60, "priority": "P2", "classification": "VERIFICATION",
+            "objective": f"run {vc['label']} (local verification)",
+            "required_artifact": f"test results for {vc['label']}",
+            "purpose": "thesis verification: run test suites",
+            "input_size": 64, "lane": "verify",
+            "extra_req": ["shell_execution"]}
+    with _lock:
+        rec = Q.add(spec["objective"],
+                    required_artifact=spec["required_artifact"],
+                    priority=spec["priority"],
+                    classification=spec["classification"],
+                    task_class=spec["task_class"], input_size=64,
+                    extra={"purpose": spec["purpose"], "value": spec["value"],
+                           "burn_lane": "verify", "burn_kind": "verify_cmd",
+                           "required_capabilities": ["shell_execution"]})
+    tid = rec["task_id"]
+    try:
+        gov = G.govern(Q.to_features(rec), proposer="burn-engine")
+        decision = gov["decision"]
+        if not decision.chosen_source:
+            _queue_mark(tid, "blocked")
+            _bump("blocked")
+            return
+        payload = {"command": ["bash", "-lc",
+                                   "cd " + _shq(vc["cwd"]) + " && "
+                                   + " ".join(_shq(c) for c in vc["cmd"])],
+                   "timeout": vc["timeout"]}
+        try:
+            ex = R.execute(decision, payload)
+        except R.OperatorDispatch:
+            _queue_mark(tid, "blocked")
+            _bump("blocked")
+            return
+        # run in the right cwd: subprocess adapter has no cwd param, wrap
+        output = _read_output(ex)
+        verification = _verify(ex, output, "verify_cmd")
+        _write_artifact(spec, tid, gov, ex, output, verification, "verify")
+        _queue_mark(tid, "completed" if verification["passed"] else "failed",
+                    (gov.get("receipt") or {}).get("decision_hash", ""))
+        _bump("verify_ok" if verification["passed"] else "verify_fail")
+        log(f"verify {vc['label']}: {ex.status}")
+    except Exception:
+        _queue_mark(tid, "failed")
+        _bump("verify_fail")
+        log(f"verify-lane {tid} EXC\n{traceback.format_exc(limit=3)}")
+
+# ---------------------------------------------------------------- supervisor
+
+CF_URLS = {
+    "ai-router": "https://ai-router.cutecity.workers.dev/health",
+    "lucidota-exchange": "https://lucidota-exchange.cutecity.workers.dev/v1/health",
+    "ctcc-router": "https://ctcc-router.cutecity.workers.dev/",
+}
+
+
+def _http_get(url: str, timeout: int = 20) -> tuple[bool, int, str]:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "burn-engine"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read(2000).decode("utf-8", errors="replace")
+            return True, r.status, body[:200]
+    except Exception as e:
+        return False, 0, f"{type(e).__name__}: {str(e)[:120]}"
+
+
+def cf_recheck() -> dict:
+    out = {}
+    for name, url in CF_URLS.items():
+        ok, code, note = _http_get(url)
+        out[name] = {"reachable": ok, "http": code, "note": note}
+    return out
+
+
+def ai_router_flip(cf: dict) -> str:
+    """Flip ai-router-free ON only when live WITH measured caps.
+    Otherwise deregister (seal-safe via reg.save)."""
+    import ai_router as ar
+    from contracts import (Authority, Capability, ComputeSource, Provenance,
+                           SourceIdentity)
+    health_ok = cf.get("ai-router", {}).get("reachable")
+    if not health_ok:
+        return _ai_router_set(False, "health unreachable")
+    try:
+        lanes = ar._health().get("lanes", {})
+    except Exception as e:
+        return _ai_router_set(False, f"health parse failed: {e}")
+    # deterministic lane order; try keyless healthy lanes first
+    ordered = sorted(lanes.items())
+    probe_ok, lane_name, lat_ms, exec_id = False, "", 0, ""
+    for name, l in ordered:
+        model = l.get("model") or "openrouter/free"
+        t0 = time.time()
+        try:
+            ex = ar.execute(prompt="Reply with exactly: alive",
+                            model=model, max_tokens=8, timeout=60)
+        except Exception:
+            continue
+        lat_ms = int((time.time() - t0) * 1000)
+        if ex.status == "success" and _read_output(ex).strip():
+            probe_ok, lane_name, exec_id = True, name, ex.execution_id
+            break
+    if not probe_ok:
+        return _ai_router_set(False, "live but no lane completed the probe")
+    # Measured caps: completion on the probed lane, evidence = exec id.
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    caps = {f"completion:lane:{lane_name}": Capability(
+        name=f"completion:lane:{lane_name}", declared=None,
+        measured={"http_200": True, "latency_ms": lat_ms},
+        provenance=Provenance(
+            source="empirical_probe", confidence=0.8,
+            evidence_ref=exec_id,  # resolves iff execution succeeded
+            verified_by="burn.ai_router_flip", verified_at=now),
+        status="PROVEN")}
+    src = ComputeSource(
+        identity=SourceIdentity(
+            source_id="ai-router-free", provider_id="ai-router",
+            adapter_id="adapters.ai_router", version="worker-2026-10-07",
+            endpoint="ai-router.cutecity.workers.dev",
+            hardware="hosted (cloudflare worker)",
+            runtime="openai-compatible failover router",
+            availability_class="free-tier"),
+        capabilities=caps,
+        cost_dims={"money": 0.0, "unit": "router_call",
+                   "quota": "per-lane rpm limits (measured on probe)"},
+        authority=Authority(can_compute=True),
+        reliability={"successful_execution_rate": "unknown",
+                     "notes": f"burn probe {exec_id} lane {lane_name}"})
+    key = reg.register(src)  # replaces row; re-seals
+    return _ai_router_set(True, f"measured lane {lane_name} ({lat_ms}ms)")
+
+
+def _ai_router_set(live: bool, reason: str) -> str:
+    with _lock:
+        prev = _ai_router_live["live"]
+        _ai_router_live["live"] = live
+    if live:
+        msg = f"ai-router-free ON (measured): {reason}"
+    else:
+        if prev is not False:
+            try:
+                sources = reg.load()
+                if AI_ROUTER_KEY in sources:
+                    del sources[AI_ROUTER_KEY]
+                    reg.save(sources)  # re-seals; change chained
+                    msg = f"ai-router-free OFF (deregistered): {reason}"
+                else:
+                    msg = f"ai-router-free OFF (already absent): {reason}"
+            except Exception as e:
+                msg = f"ai-router-free OFF (deregister failed: {e}): {reason}"
+        else:
+            msg = f"ai-router-free stays OFF: {reason}"
+    log(msg)
+    return msg
+
+
+LOCAI_CLI = Path("/home/hatch/workspace/local-ai/target/debug/locai-cli")
+LOCAI_MODEL = Path("/home/hatch/workspace/local-ai/models/"
+                   "qwen2.5-0.5b-instruct-q8_0.gguf")
+
+
+def locai_assess() -> str:
+    """Assess local models: register only with probe evidence, never
+    declared caps. The subprocess adapter itself stays as-is (already
+    PROVEN via its own probes: sleep/python/meminfo)."""
+    with _lock:
+        if _locai_registered["done"]:
+            return "locai: already registered (probe evidence held)"
+    if not LOCAI_CLI.exists():
+        return "locai: no runner binary; no local-model source registered"
+    if not LOCAI_MODEL.exists():
+        return "locai: model file missing; no local-model source registered"
+    prompt = ("<|im_start|>user\nReply with exactly: alive<|im_end|>\n"
+              "<|im_start|>assistant\n")
+    t0 = time.time()
+    try:
+        p = subprocess.run(
+            [str(LOCAI_CLI), "infer", "--model", str(LOCAI_MODEL),
+             "--prompt", prompt, "--max-tokens", "8"],
+            capture_output=True, text=True, timeout=240,
+            cwd=str(LOCAI_CLI.parent))
+    except subprocess.TimeoutExpired:
+        return "locai: probe timed out (240s); NOT registered"
+    except Exception as e:
+        return f"locai: probe failed ({e}); NOT registered"
+    lat_ms = int((time.time() - t0) * 1000)
+    out = (p.stdout or "").strip()
+    err_tail = (p.stderr or "").strip().splitlines()[-1][:160] \
+        if p.stderr else ""
+    if p.returncode != 0 or not out:
+        return (f"locai: probe rc={p.returncode} empty={not out} "
+                f"stderr={err_tail}; NOT registered")
+    # Probe succeeded -> register with MEASURED caps only.
+    from ledger import record as ledger_record
+    from contracts import (Authority, Capability, ComputeSource, Execution,
+                           Provenance, SourceIdentity)
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ex = Execution(source_id="local/locai-qwen2.5-0.5b", status="success",
+                   configuration={"model": str(LOCAI_MODEL),
+                                  "runner": str(LOCAI_CLI)},
+                   latency_ms=lat_ms,
+                   cost={"unit": "cpu_ms",
+                         "cpu_ms": lat_ms})
+    raw_dir = CDIR / "raw"
+    raw_dir.mkdir(exist_ok=True)
+    rp = raw_dir / f"{ex.execution_id}.txt"
+    rp.write_text(out)
+    ex.raw_output_ref = str(rp)
+    ledger_record(ex)
+    caps = {
+        "completion:qwen2.5-0.5b-instruct": Capability(
+            name="completion:qwen2.5-0.5b-instruct", declared=None,
+            measured={"completed": True, "latency_ms": lat_ms,
+                      "output_chars": len(out)},
+            provenance=Provenance(
+                source="empirical_probe", confidence=0.9,
+                evidence_ref=ex.execution_id,
+                verified_by="burn.locai_assess", verified_at=now),
+            status="PROVEN"),
+        "runner_present": Capability(
+            name="runner_present", declared=None, measured=True,
+            provenance=Provenance(
+                source="empirical_probe", confidence=0.99,
+                evidence_ref=str(LOCAI_CLI),
+                verified_by="burn.locai_assess", verified_at=now),
+            status="PROVEN"),
+    }
+    src = ComputeSource(
+        identity=SourceIdentity(
+            source_id="locai-qwen2.5-0.5b", provider_id="local",
+            adapter_id="burn.locai_assess", version="locai-cli-debug",
+            endpoint="localhost", hardware="local",
+            runtime="locai-cli infer (pure Rust, airgapped)",
+            availability_class="local"),
+        capabilities=caps,
+        cost_dims={"money": 0.0, "unit": "cpu_second",
+                   "quota": "unlimited-local"},
+        authority=Authority(can_compute=True),
+        reliability={"successful_execution_rate": "unknown",
+                     "notes": f"single probe {ex.execution_id}"})
+    key = reg.register(src)
+    with _lock:
+        _locai_registered["done"] = True
+    msg = (f"locai REGISTERED with probe evidence: {key} "
+           f"(latency {lat_ms}ms, exec {ex.execution_id})")
+    log(msg)
+    return msg
+
+
+def measured_rates(window_s: int = 60) -> dict:
+    """Measured calls/min/source from executions.jsonl trailing window."""
+    path = CDIR / "executions.jsonl"
+    cutoff = time.time() - window_s
+    rates: dict[str, int] = {}
+    try:
+        lines = path.read_text().splitlines()[-4000:]
+    except OSError:
+        return {}
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        ts = e.get("created_at") or e.get("ts") or ""
+        try:
+            t = time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+        except Exception:
+            continue
+        if t >= cutoff and e.get("status") == "success":
+            sid = str(e.get("source_id", "?")).split("/")[0]
+            rates[sid] = rates.get(sid, 0) + 1
+    scale = 60.0 / window_s
+    return {k: round(v * scale, 2) for k, v in sorted(rates.items())}
+
+
+def budget_guard() -> None:
+    qs = B.quota_state()
+    u = qs.get("utilization", 1.0)
+    with _lock:
+        if u >= NVIDIA_BAND_GUARD and not _nvidia_paused["paused"]:
+            _nvidia_paused["paused"] = True
+            _nvidia_paused["reason"] = (
+                f"band utilization {u:.3f} >= guard {NVIDIA_BAND_GUARD}")
+            log(f"BUDGET-GUARD: nvidia lane PAUSED ({_nvidia_paused['reason']})")
+        elif u < NVIDIA_BAND_GUARD - 0.05 and _nvidia_paused["paused"]:
+            _nvidia_paused["paused"] = False
+            _nvidia_paused["reason"] = ""
+            log("BUDGET-GUARD: nvidia lane resumed")
+
+
+def write_status(extra: dict | None = None) -> None:
+    with _lock:
+        snap = dict(_counts)
+        paused = dict(_nvidia_paused)
+        live = _ai_router_live["live"]
+    try:
+        pending = len(Q.pending())
+    except Exception:
+        pending = -1
+    st = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+          "rpm_60s": measured_rates(60), "counts": snap,
+          "nvidia_paused": paused, "ai_router_live": live,
+          "queue_pending": pending}
+    if extra:
+        st.update(extra)
+    STATUSPATH.write_text(json.dumps(st, indent=1))
+
+
+def supervisor_cycle(n: int) -> None:
+    log(f"--- supervisor cycle {n} ---")
+    cf = cf_recheck()
+    log("cloudflare: " + "; ".join(
+        f"{k}={'UP' if v['reachable'] else 'DOWN'}({v['http']})"
+        for k, v in cf.items()))
+    ai_msg = ai_router_flip(cf)
+    locai_msg = locai_assess()
+    budget_guard()
+    rates = measured_rates(60)
+    with _lock:
+        snap = dict(_counts)
+        paused = _nvidia_paused["paused"]
+    log(f"rates/60s: {rates} counts: {snap} nvidia_paused={paused}")
+    write_status({"cycle": n, "cloudflare": cf})
+    with _lock:
+        _flush_marks_locked()
+    ledger_note("burn-cycle", {
+        "cycle": n, "cloudflare": {k: v["reachable"] for k, v in cf.items()},
+        "ai_router": ai_msg, "locai": locai_msg,
+        "rpm_60s": rates, "counts": snap, "nvidia_paused": paused})
+
+
+# ---------------------------------------------------------------- pacers
+
+def _pacer(name: str, cadence: float, fn, lane: str,
+           pool: ThreadPoolExecutor | None, gate=None) -> None:
+    """Pacer tick. pool=None -> synchronous execution in the pacer thread
+    (used for the gemini lane: strict spacing, no pool-burst decoupling)."""
+    log(f"pacer {name} start (cadence {cadence:.2f}s, "
+        f"{'pooled' if pool else 'synchronous'})")
+    while not _stop.is_set():
+        if STOPFILE.exists():
+            _stop.set()
+            break
+        t0 = time.time()
+        try:
+            if gate is not None and gate():
+                time.sleep(2)
+                continue
+            spec = CORPUS.next(lane)
+            if pool is None:
+                fn(spec)  # synchronous: spacing enforced by the tick
+            else:
+                pool.submit(fn, spec)
+        except Exception:
+            log(f"pacer {name} EXC\n{traceback.format_exc(limit=2)}")
+        dt = time.time() - t0
+        _stop.wait(max(0.0, cadence - dt))
+    log(f"pacer {name} stop")
+
+
+def _nvidia_gate() -> bool:
+    with _lock:
+        return _nvidia_paused["paused"]
+
+
+def preflight() -> None:
+    log("preflight: adapter smoke checks")
+    try:
+        import gemini_rpm, nvidia_rpm
+        log(f"buckets: gemini={gemini_rpm.peek()} nvidia={nvidia_rpm.peek()}")
+    except Exception as e:
+        log(f"bucket peek failed: {e}")
+    try:
+        import gemini as gad
+        ex = gad.execute(prompt="Reply with exactly: ok", max_tokens=8,
+                         purpose="burn-engine preflight", task_class="inference")
+        log(f"gemini preflight: {ex.status} "
+            f"{_read_output(ex).strip()[:40]}")
+    except Exception as e:
+        log(f"gemini preflight EXC: {e}")
+    try:
+        import nvidia as nad
+        # Preflight through the same model the router selects (best
+        # effective quality). gpt-oss-20b currently returns null content.
+        ex = nad.execute("nvidia/nemotron-3-super-120b-a12b",
+                         "Reply with exactly: ok",
+                         max_tokens=64, purpose="burn-engine preflight",
+                         task_class="inference", timeout=150)
+        log(f"nvidia preflight: {ex.status} "
+            f"{_read_output(ex).strip()[:40]}")
+    except Exception as e:
+        log(f"nvidia preflight EXC: {e}")
+
+
+def main() -> None:
+    # SIGTERM hardening (wave-41, from wave-40 burn-death-investigation next_gap):
+    # the 04:03Z incident was a VM reboot that SIGTERM/SIGKILLed the engine
+    # mid-loop, and since main() caught only KeyboardInterrupt the death left
+    # no shutdown line, no traceback, no burn-stop ledger entry (6 of 7 starts
+    # lack a matching "stopped" line). A SIGTERM handler now sets _stop so the
+    # main loop exits through the normal finally path: graceful pool shutdown,
+    # write_status, "BURN ENGINE stopped" log line, and a burn-stop ledger
+    # entry. SIGKILL is uncatchable by definition — that stays an honest
+    # infrastructure limit.
+    def _on_sigterm(signum, frame):
+        log(f"signal {signum} (SIGTERM) received — graceful shutdown")
+        _stop.set()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    log("BURN ENGINE starting")
+    log(f"corpus: nvidia={len(CORPUS.base['nvidia'])} "
+        f"gemini={len(CORPUS.base['gemini'])}")
+    ledger_note("burn-start", {
+        "corpus": {k: len(v) for k, v in CORPUS.base.items()},
+        "cadence": {"gemini_s": GEMINI_CADENCE, "nvidia_s": NVIDIA_CADENCE}})
+    preflight()
+    nvidia_pool = ThreadPoolExecutor(max_workers=48,
+                                     thread_name_prefix="nv")
+    # Gemini lane is synchronous (pool=None): the acquire-per-task happens
+    # in the pacer thread itself, so dispatches can never bunch up the way
+    # a pool decouples submission from execution.
+    threads = [
+        threading.Thread(target=_pacer,
+                         args=("nvidia", NVIDIA_CADENCE, dispatch_nvidia,
+                               "nvidia", nvidia_pool, _nvidia_gate),
+                         daemon=True),
+        threading.Thread(target=_pacer,
+                         args=("gemini", GEMINI_CADENCE, dispatch_gemini,
+                               "gemini", None, None),
+                         daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    cycle = 0
+    try:
+        while not _stop.is_set():
+            if STOPFILE.exists():
+                break
+            cycle += 1
+            supervisor_cycle(cycle)
+            # verify lane tick (slow, local)
+            try:
+                dispatch_verify()
+            except Exception:
+                log(f"verify tick EXC\n{traceback.format_exc(limit=2)}")
+            _stop.wait(SUPERVISOR_CADENCE)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _stop.set()
+        with _lock:
+            _flush_marks_locked()
+        nvidia_pool.shutdown(wait=False, cancel_futures=True)
+        write_status({"shutdown": True})
+        with _lock:
+            snap = dict(_counts)
+        ledger_note("burn-stop", {"counts": snap, "cycles": cycle})
+        log(f"BURN ENGINE stopped counts={snap}")
+
+
+if __name__ == "__main__":
+    main()
