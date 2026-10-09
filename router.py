@@ -35,6 +35,7 @@ from contracts import (Execution, Receipt, RoutingDecision, RoutingObservation,
                        TaskFeatures, Verification)
 
 import registry as reg
+import integrity
 
 POLICY_VERSION = "gov-1.1"
 
@@ -430,10 +431,18 @@ def _quota_state(snapshot: dict | None = None) -> dict:
 
 def _canonical_hash(obj) -> str:
     """RT-A6: hash semantic content, not raw bytes. Formatting-only
-    rewrites must not break replay equality."""
+    rewrites must not break replay equality.
+
+    The canonical form is owned by integrity._canonical (ensure_ascii=False,
+    UTF-8 raw — XIMPL-1/Rust parity, PL-C-04). This delegates to it so
+    receipt hashes written here are byte-identical to what
+    integrity.verify_receipt's content_hash computes at verification time.
+    A local copy drifted once already (TM-6, 2026-10-09: ensure_ascii=True
+    here vs False there broke honest-receipt replay on any non-ASCII
+    trust-file content). Single source of truth — never re-inline.
+    """
     return hashlib.sha256(
-        json.dumps(obj, sort_keys=True,
-                   separators=(",", ":")).encode()).hexdigest()[:16]
+        integrity._canonical(obj).encode()).hexdigest()[:16]
 
 
 def _registry_hash() -> str:
