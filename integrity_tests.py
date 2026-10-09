@@ -182,6 +182,36 @@ c = _canonical({"name": "café", "text": "日本語🎃"})
 check("canonical raw UTF-8 (XIMPL-1)", "\\u" not in c and "café" in c, c[:60])
 check("canonical ASCII-stable", _canonical({"a": 1}) == '{"a":1}')
 
+# 16 — XIMPL-1 migration: a non-ASCII record chained under the OLD
+# (ensure_ascii=True) canonicalization verifies under the migration-aware
+# verifier. Regression for wave-28 (c206bfd broke 17 falsification records).
+p_mig = fresh_tmp()
+_orig_canonical = integrity._canonical
+integrity._canonical = integrity._canonical_legacy
+try:
+    append_chained(p_mig, {"note": "em-dash — legacy"})
+finally:
+    integrity._canonical = _orig_canonical
+ok, bad = verify_chain(p_mig)
+check("legacy-canonical non-ASCII record verifies", ok and bad == -1,
+      f"ok={ok} bad={bad}")
+# Non-vacuity: the stored hash must genuinely differ from the NEW
+# canonicalization, proving the fallback path (not the new one) accepted it.
+rec = json.loads(p_mig.read_text().splitlines()[-1])
+new_hash = integrity._record_hash(rec["_prev_hash"], rec["_seq"], rec)
+check("legacy record hash differs from new canonical",
+      new_hash != rec["_record_hash"])
+# And a tampered legacy record still fails: the fallback is a second
+# deterministic computation, not a bypass.
+lines = p_mig.read_text().splitlines()
+tampered = json.loads(lines[-1])
+tampered["note"] = "forged — tampered"
+lines[-1] = json.dumps(tampered, ensure_ascii=False)
+p_mig.write_text("\n".join(lines) + "\n")
+ok, bad = verify_chain(p_mig)
+check("tampered legacy record rejected", not ok and bad == 1,
+      f"ok={ok} bad={bad}")
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} integrity tests pass")

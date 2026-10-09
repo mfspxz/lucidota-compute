@@ -65,10 +65,21 @@ def _canonical(obj) -> str:
     # ensure_ascii=False is REQUIRED for cross-implementation parity:
     # the Rust reference (pl::canon, serde_json::to_string) emits raw UTF-8.
     # ensure_ascii=True would \uXXXX-escape non-ASCII and break hash identity
-    # (XIMPL-1). Measured 2026-10-08: all existing chained logs are
-    # ASCII-only, so this is byte-identical on all existing data.
+    # (XIMPL-1). All records chained BEFORE commit c206bfd (2026-10-08) were
+    # hashed with ensure_ascii=True; see _canonical_legacy() and the migration
+    # fallback in verify_chain().
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False)
+
+
+def _canonical_legacy(obj) -> str:
+    # Pre-XIMPL-1 canonicalization (ensure_ascii=True). Kept ONLY so
+    # verify_chain() can validate records chained under the old scheme.
+    # Never used for new writes — history is append-only, new records use
+    # _canonical(). Deterministic, so accepting both cannot open a forgery
+    # vector: a forged record still fails both computations.
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
 
 
 def _strip_meta(record: dict) -> dict:
@@ -77,6 +88,13 @@ def _strip_meta(record: dict) -> dict:
 
 def _record_hash(prev_hash: str, seq: int, record: dict) -> str:
     payload = f"{prev_hash}:{seq}:{_canonical(_strip_meta(record))}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _record_hash_legacy(prev_hash: str, seq: int, record: dict) -> str:
+    # Hash under the pre-XIMPL-1 (ensure_ascii=True) canonicalization.
+    # Verification fallback only — see verify_chain().
+    payload = f"{prev_hash}:{seq}:{_canonical_legacy(_strip_meta(record))}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -205,7 +223,14 @@ def verify_chain(path: str | Path) -> tuple[bool, int]:
             return False, lineno
         if rec.get("_prev_hash") != expected_prev:
             return False, lineno
-        if _record_hash(rec["_prev_hash"], rec["_seq"], rec) != rhash:
+        # Migration-aware hash check (XIMPL-1 ensure_ascii change, c206bfd):
+        # records chained before 2026-10-08 hashed ensure_ascii=True.
+        # A record is valid iff its stored hash matches EITHER deterministic
+        # computation. Both computations are fixed functions of the record,
+        # so accepting both cannot open a forgery vector.
+        if (_record_hash(rec["_prev_hash"], rec["_seq"], rec) != rhash
+                and _record_hash_legacy(rec["_prev_hash"], rec["_seq"], rec)
+                != rhash):
             return False, lineno
         prev = rhash
     return True, -1
