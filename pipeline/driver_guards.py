@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any, Dict, List, Optional
 
 try:  # pytest run from inside pipeline/ (bare-module convention)
@@ -82,15 +83,78 @@ NVIDIA_BAND_PAUSE = 0.55
 BAND_PAUSE_MSG = "nvidia band guard: dispatch paused"
 
 
+def _pool_numbers(pool: dict):
+    """Extract (held, consumed, limit) or None when the pool's accounting
+    is adversarial/degraded.
+
+    C10-001: band_pause_report and utilization() divided straight through
+    pool["held"]/["consumed"]/["limit"]. A crafted pool (limit=0 ->
+    ZeroDivisionError; NaN held -> NaN utilization, which json.dumps emits
+    as the invalid-JSON literal `NaN`; strings -> TypeError; negatives)
+    leaked raw exceptions or poisoned downstream JSONL. Quota state this
+    broken cannot support a dispatch decision, so degraded states are
+    detected here and callers fail closed. Huge finite ints are fine
+    (Python ints are unbounded; utilization just saturates).
+    """
+    try:
+        held = pool["held"]
+        consumed = pool["consumed"]
+        limit = pool["limit"]
+    except (KeyError, TypeError):
+        return None
+    for v in (held, consumed, limit):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            return None
+    if limit <= 0 or held < 0 or consumed < 0:
+        return None
+    return held, consumed, limit
+
+
+def _json_safe_num(v):
+    """A pool number safe for JSON serialization: ints pass through,
+    finite floats pass through, anything else (NaN/inf/strings) -> None.
+    NaN must never reach json.dumps (it emits the invalid literal NaN)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and math.isfinite(v):
+        return v
+    return None
+
+
 def band_pause_report(coordinator: "allocate.QuotaCoordinator",
                       pool_id: str) -> Optional[Dict[str, Any]]:
     """NVIDIA burn guard: utilization >= 0.55 -> pause record with a plain
     message. Non-NVIDIA pools are never band-guarded. Utilization =
-    (held + consumed) / limit."""
+    (held + consumed) / limit.
+
+    Fail-closed on degraded quota state (C10-001): a pool whose accounting
+    is non-numeric, NaN/inf, negative, or has a non-positive limit pauses
+    dispatch with utilization=None and an explicit reason instead of
+    leaking ZeroDivisionError/TypeError or emitting NaN into JSON.
+    """
     pool = coordinator.pools[pool_id]
     if not str(pool.get("profile_id", "")).startswith("nvidia"):
         return None
-    util = (pool["held"] + pool["consumed"]) / pool["limit"]
+    nums = _pool_numbers(pool)
+    if nums is None:
+        return {
+            "paused": True,
+            "pool_id": pool_id,
+            "profile_id": pool.get("profile_id"),
+            "utilization": None,
+            "threshold": NVIDIA_BAND_PAUSE,
+            "held": _json_safe_num(pool.get("held")),
+            "consumed": _json_safe_num(pool.get("consumed")),
+            "limit": _json_safe_num(pool.get("limit")),
+            "message": ("nvidia band guard: degraded quota state — "
+                        "dispatch paused fail-closed"),
+        }
+    held, consumed, limit = nums
+    util = (held + consumed) / limit
     if util < NVIDIA_BAND_PAUSE:
         return None
     return {
@@ -378,9 +442,20 @@ class QuotaGuard:
         return pool_id
 
     def utilization(self, pool_id: str) -> float:
-        """Fraction of the pool consumed-or-held: (held + consumed) / limit."""
+        """Fraction of the pool consumed-or-held: (held + consumed) / limit.
+
+        C10-001: raises allocate.AllocatorError (plain) on degraded quota
+        state instead of leaking ZeroDivisionError/TypeError or returning
+        NaN. No callers in-tree; the contract is fail-closed regardless.
+        """
         pool = self.coordinator.pools[pool_id]
-        return (pool["held"] + pool["consumed"]) / pool["limit"]
+        nums = _pool_numbers(pool)
+        if nums is None:
+            raise allocate.AllocatorError(
+                f"degraded quota state for pool_id={pool_id!r}: refusing "
+                f"to compute utilization (fail-closed)")
+        held, consumed, limit = nums
+        return (held + consumed) / limit
 
     # -- NVIDIA band guard -----------------------------------------------
     def band_pause_report(self, pool_id: str) -> Optional[Dict[str, Any]]:

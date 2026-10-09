@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -214,11 +215,111 @@ def _record_hash_legacy(prev_hash: str, seq: int, record: dict) -> str:
 
 
 def _locked(path: Path):
-    """Inter-process exclusive lock, held across read-modify-append."""
+    """Inter-process exclusive lock, held across read-modify-append.
+
+    The held lock path is registered process-locally (see
+    _exclusive_sidecars) so readers that take the shared sidecar lock
+    (_locked_shared) can skip re-locking when the calling THREAD already
+    holds the exclusive lock. flock does not nest: a second LOCK_EX/LOCK_SH
+    on the same sidecar path from this process via a separate open()
+    would block forever (self-deadlock). Callers: append_chained,
+    ledger._emit_envelope, dispatch record appends, recovery.reanchor_suffix
+    (which also calls verify_chain while holding this lock).
+    """
     lock_path = path.with_name(path.name + ".lock")
     fh = open(lock_path, "w")
     fcntl.flock(fh, fcntl.LOCK_EX)
-    return fh
+    key = (threading.get_ident(), str(lock_path))
+    with _sidecar_guard:
+        _exclusive_sidecars.add(key)
+    return _SidecarLock(fh, key, shared=False)
+
+
+def _locked_shared(path: Path):
+    """Inter-process SHARED lock on the sidecar lock, for readers.
+
+    C7C-001 fix: verify_chain used to read the file with no inter-process
+    lock while append_chained writes under the sidecar <name>.lock LOCK_EX.
+    A verifier racing an appender could observe a torn tail line and report
+    spurious corruption on a file that verifies clean once appends stop.
+    Taking LOCK_SH on the same sidecar makes the read wait for any
+    in-flight read-modify-append to finish first, so the reader always
+    sees complete lines (a prefix of the log at worst), never a torn line.
+
+    Self-deadlock guard: if the calling THREAD already holds the exclusive
+    sidecar lock for `path` (registered by _locked), no lock is taken —
+    the caller is already serialized against other processes. The
+    registry is keyed by thread ident: another thread racing an appender
+    in this process must still take LOCK_SH (that is the whole fix).
+    flock treats separate open()s independently, so re-locking from the
+    same thread would hang.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    key = (threading.get_ident(), str(lock_path))
+    with _sidecar_guard:
+        if key in _exclusive_sidecars:
+            return _NoopLock()
+    fh = open(lock_path, "w")
+    fcntl.flock(fh, fcntl.LOCK_SH)
+    return _SidecarLock(fh, key, shared=True)
+
+
+# Process-local registry of (thread ident, sidecar path) on which THIS
+# thread currently holds an exclusive lock (populated by _locked, cleared
+# on close). Guards the _locked -> _locked_shared nesting
+# (recovery.reanchor_suffix calls verify_chain while holding the
+# exclusive lock on the same thread). Keyed per-thread: a verifier on a
+# DIFFERENT thread than the appender must still block on LOCK_SH.
+_sidecar_guard = threading.Lock()
+_exclusive_sidecars: set[tuple[int, str]] = set()
+
+
+class _SidecarLock:
+    """Handle for a held sidecar inter-process lock.
+
+    Returned by _locked / _locked_shared instead of the raw file object
+    so close() can deregister the held-exclusive bookkeeping. All current
+    callers only use .close(); __enter__/__exit__ are provided for
+    future-proofing.
+    """
+
+    __slots__ = ("_fh", "_key", "_shared")
+
+    def __init__(self, fh, key: str, shared: bool):
+        self._fh = fh
+        self._key = key
+        self._shared = shared
+
+    def close(self):
+        try:
+            self._fh.close()
+        finally:
+            if not self._shared:
+                with _sidecar_guard:
+                    _exclusive_sidecars.discard(self._key)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+class _NoopLock:
+    """Returned by _locked_shared when this process already holds the
+    exclusive sidecar lock: nothing to acquire, nothing to release."""
+
+    __slots__ = ()
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 def atomic_append_jsonl(path: str | Path, record: dict) -> dict:
@@ -331,8 +432,19 @@ def verify_chain(path: str | Path) -> tuple[bool, int]:
     (False, <1-based line number of the first bad record>).
     A file with no chained records verifies as (True, -1) — see
     chain_info() for whether a chain is actually present.
+
+    C7C-001: the read runs under the sidecar LOCK_SH so a racing
+    append_chained (LOCK_EX) cannot hand us a torn tail line.
     """
     path = Path(path)
+    lock = _locked_shared(path)
+    try:
+        return _verify_chain_core(path)
+    finally:
+        lock.close()
+
+
+def _verify_chain_core(path: Path) -> tuple[bool, int]:
     chunks = _read_chunks(path)
     prev = None
     chain_started = False
@@ -371,8 +483,19 @@ def verify_chain(path: str | Path) -> tuple[bool, int]:
 
 
 def chain_info(path: str | Path) -> dict:
-    """Detail about a log's chain state (beyond the ok/bad verdict)."""
+    """Detail about a log's chain state (beyond the ok/bad verdict).
+
+    Reads under the sidecar LOCK_SH (same C7C-001 rationale as
+    verify_chain)."""
     path = Path(path)
+    lock = _locked_shared(path)
+    try:
+        return _chain_info_core(path)
+    finally:
+        lock.close()
+
+
+def _chain_info_core(path: Path) -> dict:
     chunks = _read_chunks(path)
     chained = unchained = 0
     head = None

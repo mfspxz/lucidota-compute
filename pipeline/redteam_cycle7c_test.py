@@ -39,7 +39,16 @@ def _chain(p, n, tag="r"):
 
 def test_7c_verify_under_concurrent_append(tmp_path):
     """verify_chain racing an appender must never report a spurious
-    corruption: it may see a prefix, but never a torn line as failure."""
+    corruption: it may see a prefix, but never a torn line as failure.
+
+    REGRESSION (C7C-001, fixed): verify_chain used to read without the
+    sidecar inter-process lock while append_chained wrote under LOCK_EX;
+    a verifier racing an appender could observe a torn tail and report
+    spurious corruption on a file that verifies clean once appends stop.
+    verify_chain now takes LOCK_SH on the sidecar (skipped when this
+    process already holds the exclusive lock, e.g. recovery paths), so
+    the spurious branch below must never fire.
+    """
     p = tmp_path / "c.jsonl"
     _chain(p, 5)
     stop = threading.Event()
@@ -76,12 +85,10 @@ def test_7c_verify_under_concurrent_append(tmp_path):
     ok, _ = integ.verify_chain(p)
     assert ok, "final file must be fully valid after appends stop"
     if spurious:
-        pytest.xfail(
-            f"C7C-001 CONFIRMED (unpatched, integrity.py out of lane "
-            f"write scope): verify_chain reported spurious corruption "
+        pytest.fail(
+            f"C7C-001 REGRESSION: verify_chain reported spurious corruption "
             f"at lines {spurious[:5]} on a file that verifies clean "
-            f"once appends stop. Fix: take LOCK_SH on the sidecar "
-            f"<name>.lock inside verify_chain/_read_chunks.")
+            f"once appends stop.")
 
 
 def test_7c_truncation_silent(tmp_path):
