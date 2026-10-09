@@ -618,7 +618,9 @@ def _verify_governor_receipt(ref: str, task_id: str) -> Dict[str, Any]:
     raw = _read_receipt_bytes(ref)
     try:
         receipt = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        # RecursionError: hostile 100k-deep nesting (C17-001) -- a codec
+        # accident like any other unparseable receipt, named not raw.
         raise _ReceiptError(f"receipt_unparseable:{type(exc).__name__}")
     if not isinstance(receipt, dict):
         raise _ReceiptError("receipt_not_object")

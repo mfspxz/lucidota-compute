@@ -1360,7 +1360,9 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
                 f"refusing: {resolved}")
         try:
             prior = json.loads(receipt.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # RecursionError: hostile 100k-deep nesting in a planted
+            # run-receipt.json (C17-001) -- unparseable, therefore foreign.
             prior = None
         if (not isinstance(prior, dict)
                 or prior.get("work_order_sha256") != wo_sha):

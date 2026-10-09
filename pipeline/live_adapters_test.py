@@ -14,6 +14,30 @@ import pytest
 
 sys.path.insert(0, ".")
 from live_adapters import GeminiDirectAdapter, AdapterError, _build_prompt
+from live_adapters import _write_raw_output  # noqa: E402  (C17-002 seam)
+
+
+_RAW_FIXTURES = []
+
+
+@pytest.fixture(autouse=True)
+def _clean_raw_fixtures():
+    """The C17-002 containment requires seam fixtures to live in the real
+    adapter raw dir; sweep them after each test."""
+    yield
+    for p in _RAW_FIXTURES:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+    _RAW_FIXTURES.clear()
+
+
+def _raw_fixture(stem, text):
+    """Write a seam fixture the way the real provider path does."""
+    p = _write_raw_output(f"c17t-{stem}", text)
+    _RAW_FIXTURES.append(p)
+    return p
 
 
 def _env(**kw):
@@ -40,8 +64,10 @@ class _FileGen:
 
     def __call__(self, prompt, max_tokens):
         self.prompts.append((prompt, max_tokens))
-        p = self.tmp_path / "out.txt"
-        p.write_text(self.text)
+        # C17-002: the seam must be faithful -- the real provider path
+        # writes into the adapter raw dir, so the fixture does too.
+        p = _raw_fixture(f"gem-{id(self):x}-{len(self.prompts)}",
+                         self.text)
         return {
             "status": "success",
             "execution_id": "exec-9",
@@ -135,8 +161,8 @@ class _DsFileGen:
 
     def __call__(self, prompt, max_tokens):
         self.calls.append((prompt, max_tokens))
-        p = self.tmp_path / "ds-out.txt"
-        p.write_text(self.text)
+        # C17-002: faithful seam -- raw output lives in the adapter raw dir.
+        p = _raw_fixture(f"dsk-{id(self):x}-{len(self.calls)}", self.text)
         return {
             "status": "success",
             "execution_id": "ds-abc123",

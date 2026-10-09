@@ -40,9 +40,26 @@ from live_adapters import (
     AdapterError,
     GeminiDirectAdapter,
     MAX_OUTPUT_TOKENS,
+    _write_raw_output,
 )
 from worker import run_unit
 from driver_dispatch import FakeDispatchClient
+
+
+_RAW_FIXTURES = []
+
+
+@pytest.fixture(autouse=True)
+def _clean_raw_fixtures():
+    """The C17-002 containment requires seam fixtures to live in the real
+    adapter raw dir; sweep them after each test."""
+    yield
+    for p in _RAW_FIXTURES:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+    _RAW_FIXTURES.clear()
 
 
 WO_1GOAL = """Objective: Probe the adapter surface.
@@ -384,8 +401,10 @@ def _seam_adapter(payload=None, exc=None, tmp_path=None):
 
 
 def _ref(tmp_path, name, text):
-    p = tmp_path / name
-    p.write_text(text)
+    # C17-002: faithful seam -- the real provider path writes raw output
+    # into the adapter raw dir, so the fixture does too.
+    p = _write_raw_output(f"c17t-4a-{name.replace('.', '-')}", text)
+    _RAW_FIXTURES.append(p)
     return str(p)
 
 

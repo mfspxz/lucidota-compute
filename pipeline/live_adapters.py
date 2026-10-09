@@ -178,12 +178,48 @@ class GeminiDirectAdapter:
             fh.write(json.dumps(line) + "\n")
 
 
+def _raw_dir() -> Path:
+    """The only directory raw provider output may be read from."""
+    return ADAPTERS_DIR / "raw"
+
+
 def _read_text(ex: dict) -> str:
+    # C17-002: raw_output_ref arrives inside the provider payload dict --
+    # the _generate seam (and any hostile/malformed provider path) lets a
+    # caller set it to ANY path. Reading it blindly is an arbitrary file
+    # read: the bytes become artifact_text, land in the artifact file, and
+    # get sealed into receipts. Contain it: the ref must resolve inside
+    # the adapter raw dir, name a regular non-symlink file. Anything else
+    # is a named AdapterError (fail-closed), never a silent "" that would
+    # launder the failure into an "empty output" retry.
     ref = ex.get("raw_output_ref") or ""
-    try:
-        return Path(ref).read_text() if ref else ""
-    except OSError:
+    if not ref:
         return ""
+    if not isinstance(ref, str):
+        raise AdapterError(
+            "provider returned non-string raw_output_ref: "
+            f"{type(ref).__name__}")
+    try:
+        resolved = Path(ref).resolve()
+    except (OSError, ValueError) as exc:
+        raise AdapterError(
+            f"provider raw_output_ref unresolvable: {exc}") from exc
+    try:
+        raw_root = _raw_dir().resolve()
+    except (OSError, ValueError) as exc:
+        raise AdapterError(
+            f"adapter raw dir unresolvable: {exc}") from exc
+    if resolved.parent != raw_root:
+        raise AdapterError(
+            "provider raw_output_ref outside the adapter raw dir: refusing")
+    if resolved.is_symlink() or not resolved.is_file():
+        raise AdapterError(
+            "provider raw_output_ref is not a regular file: refusing")
+    try:
+        return resolved.read_text()
+    except (OSError, ValueError) as exc:
+        raise AdapterError(
+            f"provider raw output unreadable: {exc}") from exc
 
 
 def _build_prompt(envelope: dict) -> str:
@@ -381,7 +417,7 @@ def _ds_fail(execution_id: str, latency_ms: int, status: str,
 
 
 def _write_raw_output(execution_id: str, text: str) -> Path:
-    raw_dir = ADAPTERS_DIR / "raw"
+    raw_dir = _raw_dir()
     raw_dir.mkdir(exist_ok=True)
     raw_path = raw_dir / f"{execution_id}.txt"
     raw_path.write_text(text)

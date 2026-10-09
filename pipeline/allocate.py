@@ -530,9 +530,10 @@ class QuotaCoordinator:
                     continue
                 try:
                     rec = json.loads(stripped)
-                except json.JSONDecodeError:
-                    # Torn tail (kill mid-append) or corrupt line: drop the
-                    # entry, never half-apply it. Fail direction is
+                except (json.JSONDecodeError, RecursionError):
+                    # Torn tail (kill mid-append), corrupt line, or hostile
+                    # 100k-deep nesting (C17-001): drop the entry, never
+                    # half-apply it. Fail direction is
                     # fail-closed for a torn "released" (hold stays) and
                     # capacity-undercounting for a torn "reserved" (the
                     # reservation was never durably confirmed); both are
