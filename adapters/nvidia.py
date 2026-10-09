@@ -100,13 +100,19 @@ def execute(model: str, prompt: str, max_tokens: int = 512,
     Normalized adapter execution. Runs the tracked CLI, records a universal
     Execution in the compute ledger (in addition to the legacy provider log).
     """
-    from ledger import record as ledger_record
+    from ledger import record as ledger_record, request_hash_for
+    # IDENTITY (RT-2026-10-08-IDENT-1): every Execution chained here carries
+    # the canonical hash of its request material. Never empty.
+    # request_hash_for takes (source_id, prompt) — model is folded into the
+    # prompt material so a different model is a different request.
+    rh = request_hash_for(SOURCE_ID, f"{model}\x00{prompt}")
     # 39 RPM hard ceiling: the scheduler physically cannot issue call #40
     # in a rolling minute. This is execution gating, not a routing input.
     import nvidia_rpm as _rpm
     ok, bucket = _rpm.acquire()
     if not ok:
         ex = Execution(source_id=SOURCE_ID, status="rate_limited",
+                       request_hash=rh,
                        configuration={"model": model},
                        latency_ms=0,
                        error={"message": "nvidia rpm bucket empty",
@@ -127,6 +133,7 @@ def execute(model: str, prompt: str, max_tokens: int = 512,
             capture_output=True, text=True, timeout=timeout + 20)
     except subprocess.TimeoutExpired:
         ex = Execution(source_id=SOURCE_ID, status="timeout",
+                       request_hash=rh,
                        configuration={"model": model},
                        latency_ms=int((time.time() - t0) * 1000),
                        error={"message": "adapter timeout"})
@@ -137,6 +144,7 @@ def execute(model: str, prompt: str, max_tokens: int = 512,
     lat = int((time.time() - t0) * 1000)
     if p.returncode != 0:
         ex = Execution(source_id=SOURCE_ID, status="error",
+                       request_hash=rh,
                        configuration={"model": model}, latency_ms=lat,
                        error={"message": p.stderr[-300:]})
         ledger_record(ex)
@@ -168,6 +176,7 @@ def execute(model: str, prompt: str, max_tokens: int = 512,
             pass
     ex = Execution(
         source_id=SOURCE_ID, status="success" if text else "invalid",
+        request_hash=rh, input_ref=f"prompt-sha256:{rh}",
         configuration={"model": model, "max_tokens": max_tokens},
         output_tokens=usage.get("completion_tokens"),
         latency_ms=lat,
