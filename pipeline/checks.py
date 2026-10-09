@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -330,6 +331,30 @@ def check_t3_completion(unit: Dict[str, Any],
 # check_t2_consistency — bounded in-group inconsistency check
 # ---------------------------------------------------------------------------
 
+def _t2_hash_content(item_id: Any, content: Any) -> str:
+    """content_hash with a named rejection instead of a raw codec error."""
+    try:
+        return content_hash(content)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "check_t2_consistency: artifact "
+            f"{item_id!r} content not JSON-serializable "
+            f"({type(exc).__name__})"
+        ) from exc
+
+
+def _t2_canon(item_id: Any, key: str, value: Any) -> bytes:
+    """canonical_bytes with a named rejection instead of a codec accident."""
+    try:
+        return canonical_bytes(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "check_t2_consistency: artifact "
+            f"{item_id!r} measured[{key!r}] not JSON-serializable "
+            f"({type(exc).__name__})"
+        ) from exc
+
+
 def check_t2_consistency(bundle: Dict[str, Any],
                          artifacts: List[Dict[str, Any]]) -> CheckResult:
     """Tier-2 gate: deterministic cross-item comparisons declared in the bundle.
@@ -343,6 +368,14 @@ def check_t2_consistency(bundle: Dict[str, Any],
     item_ids = bundle.get("item_ids", [])
     if not isinstance(item_ids, list):
         raise ValueError("bundle.item_ids: list required")
+    if not item_ids:
+        # Zero-member bundle: no members declared, nothing to consume — a
+        # pass here would verify nothing (inert-gate class). Fail-closed,
+        # agreeing with driver_guards.t2_check_ready (empty refs -> not
+        # ready: nothing verified).
+        return CheckResult(task_id=task_id, tier=2, op="t2-consistency",
+                           passed=False, evidence_refs=[],
+                           measured={"reason": "no member items declared"})
 
     evidence: List[str] = []
     measured: Dict[str, Any] = {}
@@ -356,7 +389,7 @@ def check_t2_consistency(bundle: Dict[str, Any],
     measured["missing_items"] = missing
     for a in artifacts:
         if isinstance(a, dict) and a.get("content") is not None:
-            evidence.append(content_hash(a["content"]))
+            evidence.append(_t2_hash_content(a.get("item_id"), a["content"]))
 
     for comp in bundle.get("comparisons", []):
         if not isinstance(comp, dict):
@@ -364,18 +397,27 @@ def check_t2_consistency(bundle: Dict[str, Any],
         key, kind = comp.get("key"), comp.get("kind", "agree")
         if not key:
             raise ValueError("bundle.comparisons entry missing 'key'")
-        values = [a.get("measured", {}).get(key) for a in artifacts
-                  if isinstance(a, dict)]
-        present = [v for v in values if v is not None]
-        if len(present) < len(artifacts):
+        # (item_id, value) pairs; non-dict artifacts contribute no value.
+        vals = []
+        for a in artifacts:
+            if not isinstance(a, dict):
+                continue
+            m = a.get("measured", {})
+            if not isinstance(m, dict):
+                raise ValueError(
+                    "check_t2_consistency: artifact "
+                    f"{a.get('item_id')!r} measured: dict required")
+            vals.append((a.get("item_id"), m.get(key)))
+        present = [(i, v) for i, v in vals if v is not None]
+        if len(present) < len(artifacts) or not present:
             outcomes.append(None)  # unmeasurable somewhere -> unknown
             measured[f"comparison:{key}"] = "unmeasurable"
             continue
         if kind == "agree":
-            outcomes.append(
-                all(canonical_bytes(v) == canonical_bytes(present[0])
-                    for v in present))
-            measured[f"comparison:{key}"] = "agree" if outcomes[-1] else "disagree"
+            first = _t2_canon(present[0][0], key, present[0][1])
+            ok = all(_t2_canon(i, key, v) == first for i, v in present)
+            outcomes.append(ok)
+            measured[f"comparison:{key}"] = "agree" if ok else "disagree"
         elif kind == "within":
             bound = comp.get("bound")
             if bound is None:
@@ -383,11 +425,12 @@ def check_t2_consistency(bundle: Dict[str, Any],
                 measured[f"comparison:{key}"] = "bound unmeasurable"
                 continue
             assert_i64("comparison.bound", bound)
-            if any(isinstance(v, bool) or not isinstance(v, int) for v in present):
+            nums = [v for _, v in present]
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in nums):
                 outcomes.append(None)  # non-numeric -> unmeasurable
                 measured[f"comparison:{key}"] = "non-numeric"
                 continue
-            spread = max(present) - min(present)
+            spread = max(nums) - min(nums)
             outcomes.append(spread <= bound)
             measured[f"comparison:{key}:spread"] = spread
         else:
@@ -455,6 +498,141 @@ def check_t1_coherence(kit: Dict[str, Any],
 
 PolicyOracle = Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]
 
+# Closed oracle-result contract. Unknown top-level keys fail closed: an
+# oracle speaking a dialect the check does not understand must never
+# authorize. `governor_receipt_ref`, when cited, names a sealed governor
+# receipt file that MUST verify before a True verdict is honored (C5B-001):
+# the verdict alone never authorizes a cited receipt.
+_ORACLE_RESULT_KEYS = ("verdict", "evidence_refs", "measured",
+                       "governor_receipt_ref")
+
+# Governor receipt schema, grounded in compute/router.py decide() output.
+_GOV_RECEIPT_KEYS = ("decision_id", "policy_version", "task_id",
+                     "decision_hash")
+
+# Pinned to compute/router.py POLICY_VERSION. The single source of truth
+# lives there (TM-6: never re-inline); redteam_cycle5b_test.py pins it and
+# fails on drift.
+GOVERNOR_POLICY_VERSION = "gov-1.1"
+
+# Bounded receipt read: genuine router receipts are ~2KB. 1MiB caps hostile
+# refs (sparse multi-GB files, zero devices) with zero OOM risk (C5B-004).
+_MAX_RECEIPT_BYTES = 1 << 20
+_READ_BLOCK = 65536
+
+
+class _ReceiptError(Exception):
+    """Internal: receipt verification failed with a short named reason."""
+
+
+def _oracle_fail(task_id: str, reason: str, oracle: str,
+                 receipt_ref: Any = None) -> CheckResult:
+    """Deterministic fail-closed verdict for malformed/hostile oracle output.
+
+    Malformed untrusted input becomes a verification failure (C1-002/C4-001
+    precedent), never a codec/validation accident escaping the check.
+    """
+    measured: Dict[str, Any] = {"reason": reason, "oracle": oracle}
+    if receipt_ref is not None:
+        measured["receipt_ref"] = (receipt_ref if isinstance(receipt_ref, str)
+                                   else type(receipt_ref).__name__)
+    return CheckResult(task_id=task_id, tier=1, op="compare-policy",
+                       passed=False, evidence_refs=[], measured=measured)
+
+
+def _measured_ok(measured: Dict[str, Any]) -> bool:
+    """Mirror CheckResult's measured-value rules: i64 ints, finite floats."""
+    for value in measured.values():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            if not (I64_MIN <= value <= I64_MAX):
+                return False
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return False
+    return True
+
+
+def _read_receipt_bytes(ref: str) -> bytes:
+    """Bounded, hang-free read of a receipt file (C5B-004).
+
+    Directories, FIFOs, devices and missing paths fail fast via the
+    regular-file gate — open() is never called on a FIFO (which would
+    block). Oversized files are cut off at _MAX_RECEIPT_BYTES (no OOM on
+    sparse or infinite sources).
+    """
+    if not isinstance(ref, str) or not ref:
+        raise _ReceiptError("receipt_ref_malformed")
+    if not os.path.lexists(ref):
+        raise _ReceiptError("receipt_missing")
+    if not os.path.isfile(ref):
+        raise _ReceiptError("receipt_not_regular_file")
+    try:
+        chunks: List[bytes] = []
+        total = 0
+        with open(ref, "rb") as f:
+            while True:
+                block = f.read(_READ_BLOCK)
+                if not block:
+                    break
+                total += len(block)
+                if total > _MAX_RECEIPT_BYTES:
+                    raise _ReceiptError("receipt_too_large")
+                chunks.append(block)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise _ReceiptError(f"receipt_unreadable:{type(exc).__name__}")
+
+
+def _verify_seal(path: str) -> None:
+    """integrity.verify_seal on the receipt file; failure -> _ReceiptError.
+
+    Lazy import: compute/ may not be on sys.path until a receipt is cited
+    (pipeline tests run with cwd=pipeline). Import failure fails closed —
+    an unverifiable seal authorizes nothing.
+    """
+    try:
+        import sys
+        from pathlib import Path
+        cdir = str(Path(__file__).resolve().parent.parent)
+        if cdir not in sys.path:
+            sys.path.insert(0, cdir)
+        import integrity
+        ok, detail = integrity.verify_seal(path)
+    except Exception:
+        raise _ReceiptError("receipt_seal_unverifiable")
+    if not ok:
+        why = str(detail.get("reason", ""))[:48]
+        raise _ReceiptError(f"receipt_seal_invalid:{why}")
+
+
+def _verify_governor_receipt(ref: str, task_id: str) -> Dict[str, Any]:
+    """Verify a cited governor receipt. Returns the receipt dict.
+
+    Raises _ReceiptError (named reason) on any failure: unreadable,
+    unparseable, schema-violating, unsealed, task-mismatched (C5B-001), or
+    policy-stale (attack 3). A corrupt receipt is a verification failure
+    (C1-002/C4-001 precedent), never a codec accident.
+    """
+    raw = _read_receipt_bytes(ref)
+    try:
+        receipt = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _ReceiptError(f"receipt_unparseable:{type(exc).__name__}")
+    if not isinstance(receipt, dict):
+        raise _ReceiptError("receipt_not_object")
+    for key in _GOV_RECEIPT_KEYS:
+        val = receipt.get(key)
+        if not isinstance(val, str) or not val:
+            raise _ReceiptError(f"receipt_schema:{key}")
+    _verify_seal(ref)
+    if receipt["task_id"] != task_id:
+        raise _ReceiptError("receipt_task_mismatch")
+    if receipt["policy_version"] != GOVERNOR_POLICY_VERSION:
+        raise _ReceiptError("receipt_policy_stale")
+    return receipt
+
 
 def _default_policy_stub(task: Dict[str, Any],
                          decision: Dict[str, Any]) -> Dict[str, Any]:
@@ -502,27 +680,81 @@ def compare_against_policy(task: Dict[str, Any], decision: Dict[str, Any],
 
     Lane time: `oracle=None` -> fail-closed stub (never passes).
     Integration time: inject governor.govern / court.derive_status adapters.
+
+    The oracle is UNTRUSTED input (red-team cycle 5B):
+    - Malformed results (non-dict, non-bool verdict, bad evidence_refs /
+      measured, unknown keys) -> deterministic failed CheckResult, never an
+      exception, never an accidental pass (C5B-003).
+    - BaseException from the oracle: SystemExit -> named failed CheckResult
+      (converted, never a raw interpreter exit); KeyboardInterrupt ->
+      failure recorded on the exception, then re-raised — an operator
+      interrupt still aborts (C5B-002, C4A-002 precedent: record first).
+    - A cited `governor_receipt_ref` MUST verify (bounded read, JSON,
+      schema, integrity seal, task_id binding, current policy version)
+      before a True verdict is honored (C5B-001). An unverifiable citation
+      fails closed: never pass on the verdict alone. Empty/missing ref is
+      not a citation; the verdict then stands on the oracle's authority.
+    Trust boundary (design, R9/R10): the seal proves integrity-since-
+    sealing, not the sealer's identity — authority-key custody is
+    outstanding, so the receipt directory must be governor-writable-only.
+    Receipts carry no run_id, so same-task cross-run replay is
+    undetectable at this layer.
     """
     if not isinstance(task, dict) or not isinstance(decision, dict):
         raise ValueError("task and decision must be dicts")
     task_id = task.get("task_id", "")
+    oname = "injected" if oracle else "lane-stub"
     fn = oracle or _default_policy_stub
-    result = fn(task, decision)
+    try:
+        result = fn(task, decision)
+    except KeyboardInterrupt as exc:
+        rec = _oracle_fail(task_id, "oracle_keyboard_interrupt", oname)
+        exc.add_note(f"compare_against_policy recorded: {rec.to_dict()}")
+        raise
+    except SystemExit:
+        return _oracle_fail(task_id, "oracle_system_exit", oname)
     if not isinstance(result, dict):
-        raise ValueError("policy oracle must return a dict")
+        return _oracle_fail(task_id, "oracle_result_not_dict", oname)
+    if any(k not in _ORACLE_RESULT_KEYS for k in result):
+        return _oracle_fail(task_id, "oracle_unknown_keys", oname)
     verdict = result.get("verdict")
-    if verdict not in (True, False, None):
-        raise ValueError("policy oracle verdict must be True/False/None")
+    # Strict identity: `1 == True` in Python, so `in (True, False, None)`
+    # would admit truthy non-bools (C5B-003).
+    if verdict is True:
+        passed: Optional[bool] = True
+    elif verdict is False:
+        passed = False
+    elif verdict is None:
+        passed = None
+    else:
+        return _oracle_fail(task_id, "oracle_verdict_malformed", oname)
     refs = result.get("evidence_refs", [])
-    if not isinstance(refs, list):
-        raise ValueError("policy oracle evidence_refs must be a list")
-    measured = result.get("measured", {})
-    if not isinstance(measured, dict):
-        raise ValueError("policy oracle measured must be a dict")
-    measured = dict(measured)
-    measured["oracle"] = "injected" if oracle else "lane-stub"
+    if (not isinstance(refs, list) or any(
+            isinstance(r, bool) or not isinstance(r, str) or not r
+            for r in refs)):
+        return _oracle_fail(task_id, "oracle_evidence_malformed", oname)
+    measured_in = result.get("measured", {})
+    if not isinstance(measured_in, dict) or not _measured_ok(measured_in):
+        return _oracle_fail(task_id, "oracle_measured_malformed", oname)
+    measured = dict(measured_in)
+    measured["oracle"] = oname
+    ref = result.get("governor_receipt_ref")
+    if passed is True and ref:
+        # A cited receipt is a claim that must verify (C5B-001).
+        try:
+            receipt = _verify_governor_receipt(ref, task_id)
+        except _ReceiptError as exc:
+            return _oracle_fail(task_id, str(exc), oname, receipt_ref=ref)
+        measured["receipt_verified"] = True
+        measured["receipt_decision_id"] = receipt["decision_id"]
+        evidence = list(refs) + [receipt["decision_hash"]]
+    else:
+        if passed is True and not refs:
+            return _oracle_fail(task_id, "oracle_pass_without_evidence",
+                                oname)
+        evidence = list(refs)
     return CheckResult(task_id=task_id, tier=1, op="compare-policy",
-                       passed=verdict, evidence_refs=refs, measured=measured)
+                       passed=passed, evidence_refs=evidence, measured=measured)
 
 
 # ---------------------------------------------------------------------------

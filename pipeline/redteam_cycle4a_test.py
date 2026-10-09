@@ -14,10 +14,15 @@ rt4a_ = attack. A test documenting a KNOWN UNFIXED defect says so in its
 docstring with the finding id; the suite stays green and the defect is
 pinned until the owning lane fixes it.
 
-driver.py / live_adapters.py are OFF-LIMITS this lane (concurrent lane
-has uncommitted work there): defects in them are recorded, not fixed.
-worker.py C4A-002 (BaseException escape from adapter.execute) IS fixed
-same-cycle; its tests lock the fixed behavior.
+driver.py / live_adapters.py were OFF-LIMITS in cycle 4 (concurrent lane
+had uncommitted work there): defects in them were recorded, not fixed.
+Cycle 5 (this lane) fixed them: C4A-001 (BaseException from adapter
+instantiation -> AdapterSpecError), C4A-003 (provider exception ->
+AdapterError + "error" usage line), C4A-004 (non-dict payload ->
+AdapterError + "error" usage line). The pinning tests below now assert
+the FIXED behavior.
+worker.py C4A-002 (BaseException escape from adapter.execute) was fixed
+in cycle 4; its tests lock the fixed behavior.
 """
 
 import json
@@ -206,23 +211,34 @@ def test_rt4a_noexec_rejected(evil_path):
     assert "no callable" in str(e.value)
 
 
-def test_rt4a_loader_systemexit_escapes():
-    """KNOWN DEFECT C4A-001 (driver.py, off-limits this lane): a spec
-    whose instantiation raises SystemExit (e.g. ``sys:exit``) escapes
-    _load_cli_adapter as a RAW SystemExit -- main() only catches
-    AdapterSpecError, so the process exits 0: a SILENT success on the
-    --live path. This test pins the current escape; the driver-lane fix
-    converts it to AdapterSpecError."""
-    with pytest.raises(SystemExit):
+def test_rt4a_loader_systemexit_fixed(tmp_path, capsys, monkeypatch):
+    """C4A-001 (FIXED): a spec whose instantiation raises SystemExit
+    (e.g. ``sys:exit``) is converted to AdapterSpecError -- the CLI
+    boundary is fail-closed. Via main(): plain exit-1 error, no
+    traceback, no run dir, and the process does NOT exit 0."""
+    with pytest.raises(AdapterSpecError) as e:
         _load_cli_adapter("sys:exit")
+    assert "cannot instantiate sys:exit" in str(e.value)
+    assert "SystemExit" in str(e.value)
+    monkeypatch.chdir(tmp_path)
+    wo = tmp_path / "wo.txt"
+    wo.write_text(WO_1GOAL)
+    rc = main([str(wo), "--live", "--adapter", "sys:exit",
+               "--run-dir", str(tmp_path / "runs")])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert err.startswith("error: --adapter")
+    assert "Traceback" not in err
+    assert not (tmp_path / "runs").exists()
 
 
-def test_rt4a_loader_exitinit_escapes(evil_path):
-    """KNOWN DEFECT C4A-001, hostile-module variant: __init__ raising
-    SystemExit(7) escapes the loader unwrapped."""
-    with pytest.raises(SystemExit) as e:
+def test_rt4a_loader_exitinit_fixed(evil_path):
+    """C4A-001 (FIXED), hostile-module variant: __init__ raising
+    SystemExit(7) is converted to AdapterSpecError naming the class."""
+    with pytest.raises(AdapterSpecError) as e:
         _load_cli_adapter(f"{MOD_NAME}:ExitInit")
-    assert e.value.code == 7
+    assert "ExitInit" in str(e.value)
+    assert "SystemExit" in str(e.value)
 
 
 def test_rt4a_cli_bad_spec_plain_error(tmp_path, capsys, monkeypatch):
@@ -428,26 +444,43 @@ def test_rt4a_seam_huge_passthrough(tmp_path):
     assert len(log.read_text().splitlines()) == 1
 
 
-def test_rt4a_seam_midcall_raise_escapes(tmp_path):
-    """KNOWN DEFECT C4A-003 (live_adapters.py, off-limits): an exception
-    mid-provider-call escapes execute() as the RAW exception type (not
-    AdapterError) and NO usage-log line is written -- the module
-    docstring promises one JSON line per call. Pinned until fixed."""
+def test_rt4a_seam_midcall_raise_fixed(tmp_path):
+    """C4A-003 (FIXED): an exception mid-provider-call is logged with
+    status "error" and raised as AdapterError -- never the raw type,
+    and the one-JSON-line-per-call contract holds."""
     a, log = _seam_adapter(exc=RuntimeError("provider exploded"),
                            tmp_path=tmp_path)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(AdapterError) as e:
         a.execute(_env())
-    assert not log.exists()
+    assert "RuntimeError" in str(e.value)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1
+    line = json.loads(lines[0])
+    assert line["status"] == "error"
+    assert "provider exploded" in line["error"]
 
 
-def test_rt4a_seam_none_payload_escapes(tmp_path):
-    """KNOWN DEFECT C4A-004 (live_adapters.py, off-limits): a non-dict
-    provider payload escapes as raw AttributeError, no usage log.
-    The proposed fix validates isinstance(ex, dict) -> AdapterError."""
+def test_rt4a_seam_none_payload_fixed(tmp_path):
+    """C4A-004 (FIXED): a non-dict provider payload is logged with
+    status "error" and raised as AdapterError -- never a raw
+    AttributeError."""
     a, log = _seam_adapter(None, tmp_path=tmp_path)
-    with pytest.raises(AttributeError):
+    with pytest.raises(AdapterError) as e:
         a.execute(_env())
-    assert not log.exists()
+    assert "non-dict" in str(e.value)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["status"] == "error"
+
+
+def test_rt4a_seam_systemexit_propagates(tmp_path):
+    """t_: SystemExit from the provider is NOT swallowed by the new
+    except-Exception wrapper -- it propagates to worker.run_unit,
+    which owns the BaseException contract (C4A-002)."""
+    a, log = _seam_adapter(exc=SystemExit(9), tmp_path=tmp_path)
+    with pytest.raises(SystemExit) as e:
+        a.execute(_env())
+    assert e.value.code == 9
 
 
 def test_rt4a_usage_log_no_secrets(tmp_path):

@@ -120,7 +120,8 @@ def test_mode_of():
 # Dry-run (Goal 2 + Goal 6 receipt/report)
 # ---------------------------------------------------------------------------
 
-def test_dry_run_ok_prints_plan(tmp_path, capsys):
+def test_dry_run_ok_prints_plan(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     rc = driver.main([wo, "--dry-run", "--run-dir", rd])
@@ -130,7 +131,8 @@ def test_dry_run_ok_prints_plan(tmp_path, capsys):
     assert "dispatchable at t=0" in out
 
 
-def test_dry_run_writes_sealed_receipt(tmp_path):
+def test_dry_run_writes_sealed_receipt(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--dry-run", "--run-dir", rd]) == 0
@@ -140,7 +142,8 @@ def test_dry_run_writes_sealed_receipt(tmp_path):
     assert driver.verify_run_receipt(r) == []
 
 
-def test_dry_run_report_json(tmp_path):
+def test_dry_run_report_json(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--dry-run", "--run-dir", rd]) == 0
@@ -151,7 +154,8 @@ def test_dry_run_report_json(tmp_path):
     assert rep["aborted"] is False
 
 
-def test_dry_run_no_dispatch_sidefx(tmp_path):
+def test_dry_run_no_dispatch_sidefx(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = Path(tmp_path / "runs")
     assert driver.main([wo, "--dry-run", "--run-dir", str(rd)]) == 0
@@ -179,7 +183,8 @@ def test_non_utf8_wo_exits_1(tmp_path, capsys):
 # Shadow mode (Goal 3 + Goal 6)
 # ---------------------------------------------------------------------------
 
-def test_shadow_ok(tmp_path, capsys):
+def test_shadow_ok(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     rc = driver.main([wo, "--shadow", "--run-dir", rd])
@@ -187,7 +192,8 @@ def test_shadow_ok(tmp_path, capsys):
     assert "per-tier:" in capsys.readouterr().out
 
 
-def test_shadow_would_dispatch_log(tmp_path):
+def test_shadow_would_dispatch_log(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = Path(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", str(rd)]) == 0
@@ -198,7 +204,8 @@ def test_shadow_would_dispatch_log(tmp_path):
     assert rec["would_dispatch"] is True and rec["mode"] == "shadow"
 
 
-def test_shadow_tier_order(tmp_path):
+def test_shadow_tier_order(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -207,7 +214,8 @@ def test_shadow_tier_order(tmp_path):
     assert [order[t] for t in tiers] == sorted(order[t] for t in tiers)
 
 
-def test_shadow_receipt_sealed(tmp_path):
+def test_shadow_receipt_sealed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -217,7 +225,8 @@ def test_shadow_receipt_sealed(tmp_path):
     assert driver.verify_run_receipt(r) == []
 
 
-def test_shadow_checks_recorded(tmp_path):
+def test_shadow_checks_recorded(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -225,7 +234,8 @@ def test_shadow_checks_recorded(tmp_path):
     assert ops == {"t3-completion", "t2-consistency", "t1-coherence"}
 
 
-def test_shadow_quota_used(tmp_path):
+def test_shadow_quota_used(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -235,7 +245,8 @@ def test_shadow_quota_used(tmp_path):
     assert (Path(rd) / "quota.jsonl").exists()
 
 
-def test_shadow_all_checks_pass(tmp_path):
+def test_shadow_all_checks_pass(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -257,7 +268,8 @@ def test_live_none_adapter_plain_error(tmp_path, capsys):
     assert "adapter" in capsys.readouterr().err
 
 
-def test_live_fake_adapter_ok(tmp_path):
+def test_live_fake_adapter_ok(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     args = driver.parse_args([wo, "--live", "--run-dir", rd])
@@ -274,7 +286,8 @@ def test_live_fake_adapter_ok(tmp_path):
 # Retry loop: exhaustion -> dead letter, permanent -> fast fail (Goal 4)
 # ---------------------------------------------------------------------------
 
-def test_retry_exhaustion_dead_letter(tmp_path):
+def test_retry_exhaustion_dead_letter(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     # Shadow mode pins its own FakeAdapter; behavior injection goes
     # through live mode with an injected adapter (0 provider calls).
     wo = _write(tmp_path, SAMPLE_WO)
@@ -295,7 +308,8 @@ def test_retry_exhaustion_dead_letter(tmp_path):
     assert driver.verify_run_receipt(r) == []
 
 
-def test_reject_is_permanent_fast_fail(tmp_path):
+def test_reject_is_permanent_fast_fail(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     args = driver.parse_args([wo, "--live", "--run-dir", rd,
@@ -318,7 +332,8 @@ def test_reject_is_permanent_fast_fail(tmp_path):
 # Quota guards (Goal 5)
 # ---------------------------------------------------------------------------
 
-def test_band_pause_aborts_run(tmp_path):
+def test_band_pause_aborts_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     coord = allocate.QuotaCoordinator(log_path=str(tmp_path / "q.jsonl"))
@@ -351,7 +366,8 @@ def test_refuse_unmeasured_kind(tmp_path):
 # Receipt seal (Goal 6)
 # ---------------------------------------------------------------------------
 
-def test_seal_tamper_detected(tmp_path):
+def test_seal_tamper_detected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -360,7 +376,8 @@ def test_seal_tamper_detected(tmp_path):
     assert driver.verify_run_receipt(r) != []
 
 
-def test_seal_order_sensitive(tmp_path):
+def test_seal_order_sensitive(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     assert driver.main([wo, "--shadow", "--run-dir", rd]) == 0
@@ -421,7 +438,8 @@ def test_adapter_none_means_plain_error():
     assert driver._load_cli_adapter("") is None
 
 
-def test_live_cli_with_fake_adapter(tmp_path):
+def test_live_cli_with_fake_adapter(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     rc = driver.main([wo, "--live", "--run-dir", rd,

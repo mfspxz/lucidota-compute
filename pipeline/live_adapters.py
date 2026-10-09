@@ -53,8 +53,27 @@ class GeminiDirectAdapter:
     def execute(self, envelope: dict) -> dict:
         t0 = time.time()
         prompt = _build_prompt(envelope)
-        ex = self._call_provider(prompt)
+        try:
+            ex = self._call_provider(prompt)
+        except Exception as exc:
+            # Deliberately Exception, not BaseException: an operator
+            # interrupt (KeyboardInterrupt) or SystemExit from the
+            # provider must reach worker.run_unit, which owns the
+            # BaseException contract (C4A-002). Provider failures are
+            # logged (status "error") and raised as AdapterError --
+            # the docstring promises one JSON line per call.
+            self._log_usage(envelope, "error", {}, time.time() - t0,
+                            error=f"{type(exc).__name__}: {exc}"[:200])
+            raise AdapterError(
+                f"gemini provider call raised {type(exc).__name__}: {exc}"
+            ) from exc
         elapsed = time.time() - t0
+        if not isinstance(ex, dict):
+            self._log_usage(envelope, "error", {}, elapsed,
+                            error=f"non-dict payload: {type(ex).__name__}")
+            raise AdapterError(
+                "gemini provider returned non-dict payload: "
+                f"{type(ex).__name__}")
         status = ex.get("status", "unknown")
         if status != "success":
             self._log_usage(envelope, status, ex, elapsed)
@@ -102,7 +121,7 @@ class GeminiDirectAdapter:
         return ex.to_dict()
 
     def _log_usage(self, envelope: dict, status: str, ex: dict,
-                   elapsed: float) -> None:
+                   elapsed: float, error: str | None = None) -> None:
         line = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "envelope_id": envelope.get("envelope_id"),
@@ -116,6 +135,8 @@ class GeminiDirectAdapter:
             "elapsed_s": round(elapsed, 3),
             "execution_id": ex.get("execution_id"),
         }
+        if error is not None:
+            line["error"] = error
         with open(self._usage_log, "a") as fh:
             fh.write(json.dumps(line) + "\n")
 

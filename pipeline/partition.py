@@ -446,6 +446,32 @@ def group_related(pw: dict, t3_units: list[dict]) -> list[dict]:
                 if bid is not None and bid != b["bundle_id"]:
                     dep_bids.add(bid)
         b["depends_on_bundles"] = sorted(dep_bids)
+
+    # Dangling-dependency guard: every member depends_on target must resolve
+    # to a T3 unit or to another bundle. A target that resolves to neither is
+    # a deleted/unknown goal (or a stale t3_units list): silently dropping the
+    # edge is the inert-gate class — the T2 check would run and could pass
+    # without the dependency's evidence. Fail-closed, deterministically, at
+    # the partition layer. Parser-valid input never trips this: the parser
+    # rejects depends-on-unknown-goal, and every goal's sub-goals are
+    # uniformly standalone (T3) or uniformly bundled, so each target lands in
+    # t3_by_n or bundle_by_n.
+    for sub in members:
+        for dep in sub.get("depends_on") or []:
+            if isinstance(dep, bool) or not isinstance(dep, int):
+                raise ValueError(
+                    "group_related: depends_on entries must be i64 ints, "
+                    f"got {dep!r}")
+    dangling: dict[str, list[int]] = {}
+    for b in bundles:
+        bad = sorted({dep for n in b["goal_ns"] for dep in deps_by_n.get(n, ())
+                      if dep not in t3_by_n and dep not in bundle_by_n})
+        if bad:
+            dangling[b["bundle_id"]] = bad
+    if dangling:
+        raise ValueError(
+            "group_related: depends_on targets resolve to no T3 unit or "
+            f"bundle (dangling): {dangling}")
     return bundles
 
 

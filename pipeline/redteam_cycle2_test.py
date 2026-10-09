@@ -194,9 +194,13 @@ def test_t_t3_check_wrong_tier_raises():
 
 
 def test_t_t2_check_empty_artifacts_fails():
+    # Cycle-5 lane 5C (C5C-001) hardened this: a zero-member bundle used to
+    # raise an accidental ValueError from the CheckResult constructor; it
+    # now returns a deliberate fail-closed verdict. Intent unchanged: it
+    # fails, never passes.
     from pipeline.checks import check_t2_consistency
-    with pytest.raises(ValueError, match="requires >= 1 evidence ref"):
-        check_t2_consistency({"task_id": "t", "tier": 2}, [])
+    r = check_t2_consistency({"task_id": "t", "tier": 2}, [])
+    assert r.passed is False
 
 
 # ---------------------------------------------------------------------------

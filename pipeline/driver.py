@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -598,12 +599,17 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
 
 def _write_run_files(run_dir: Path, receipt: dict, report: dict) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run-receipt.json").write_text(
-        json.dumps(receipt, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
-    (run_dir / "report.json").write_text(
-        json.dumps(report, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
+    for name, obj in (("run-receipt.json", receipt),
+                      ("report.json", report)):
+        target = run_dir / name
+        # Defense in depth: never write through a symlink or a
+        # non-regular file planted after _open_run_dir validated.
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise RunDirError(
+                f"refusing to write through non-regular file: {target}")
+        target.write_text(
+            json.dumps(obj, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
 
 
 def format_report(report: dict) -> str:
@@ -793,9 +799,11 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
 
     wo_sha = hashlib.sha256(wo_bytes).hexdigest()
     run_id = make_run_id(wo_sha)
-    run_dir = (Path(args.run_dir) if args.run_dir
-               else Path("runs") / run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        run_dir = _open_run_dir(args.run_dir, run_id, wo_sha)
+    except RunDirError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_RUN_FAILED
     started_at = _utc_iso()
     t0 = time.monotonic()
 
@@ -1046,7 +1054,11 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         started_at=started_at, finished_at=finished_at,
         wall_seconds=wall, aborted=aborted)
     report = _build_report(receipt, run_dir)
-    _write_run_files(run_dir, receipt, report)
+    try:
+        _write_run_files(run_dir, receipt, report)
+    except RunDirError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_RUN_FAILED
     print(format_report(report))
     return EXIT_RUN_FAILED if aborted else EXIT_OK
 
@@ -1078,8 +1090,11 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
         return EXIT_RUN_FAILED
     print(format_plan(plan))
 
-    run_dir = (Path(args.run_dir) if args.run_dir
-               else Path("runs") / run_id)
+    try:
+        run_dir = _open_run_dir(args.run_dir, run_id, wo_sha)
+    except RunDirError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_RUN_FAILED
     started_at = _utc_iso()
     receipt = _build_run_receipt(
         run_id=run_id, work_order_id=plan["work_order_id"],
@@ -1088,7 +1103,11 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
         guard_trips=[], quota_used={}, started_at=started_at,
         finished_at=_utc_iso(), wall_seconds=0.0, aborted=False)
     report = _build_report(receipt, run_dir)
-    _write_run_files(run_dir, receipt, report)
+    try:
+        _write_run_files(run_dir, receipt, report)
+    except RunDirError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_RUN_FAILED
     print(f"run receipt: {run_dir}/run-receipt.json (sealed)")
     print(f"report: {run_dir}/report.json")
     return EXIT_OK
@@ -1130,6 +1149,9 @@ def _load_cli_adapter(spec):
     Deterministic import + instantiation; every failure is a plain error
     (never a silent downgrade). The class must expose a callable
     ``execute(envelope) -> dict`` and be instantiable with no arguments.
+    BaseException from instantiation (e.g. SystemExit from ``sys:exit``)
+    is converted to AdapterSpecError: the CLI boundary is fail-closed,
+    never a raw process exit.
     """
     if not spec:
         return None  # run_exec raises the plain --live adapter error
@@ -1155,10 +1177,10 @@ def _load_cli_adapter(spec):
             f"--adapter: {mod_name}:{cls_name} is not callable")
     try:
         adapter = cls()
-    except Exception as exc:
+    except BaseException as exc:
         raise AdapterSpecError(
             f"--adapter: cannot instantiate {mod_name}:{cls_name} "
-            f"with no arguments: {exc}") from exc
+            f"with no arguments: {type(exc).__name__}: {exc}") from exc
     if not callable(getattr(adapter, "execute", None)):
         raise AdapterSpecError(
             f"--adapter: {mod_name}:{cls_name} has no callable "
@@ -1168,6 +1190,70 @@ def _load_cli_adapter(spec):
 
 class AdapterSpecError(Exception):
     """Plain error for a bad --adapter spec (usage-level, exit 1)."""
+
+
+class RunDirError(Exception):
+    """Plain error for an unusable --run-dir (usage-level, exit 1)."""
+
+
+def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
+    """Resolve + validate the run directory, fail-closed.
+
+    Containment rule: the run dir is honored EXACTLY AS SPELLED
+    (lexically normalized; relative or absolute). A relative path
+    whose ``..`` segments escape the current directory is refused --
+    pass an absolute path for locations elsewhere. Any symlink in the
+    resolution chain of an existing component is refused outright --
+    a symlink is a hidden redirection, and the driver never follows
+    one out (or in).
+
+    Also fail-closed: an existing non-directory at the path, an
+    OSError at creation, a non-writable dir, symlinks planted inside
+    an existing run dir, and a foreign run-receipt.json. Only a
+    receipt from the SAME work order (matching work_order_sha256)
+    may be overwritten -- i.e. a re-run -- never a silent clobber
+    of another run's artifacts.
+    """
+    raw = Path(run_dir_arg) if run_dir_arg else Path("runs") / run_id
+    root = Path(os.path.abspath(os.getcwd()))
+    lexical = Path(os.path.abspath(str(raw)))
+    if lexical != root and root not in lexical.parents:
+        raise RunDirError(
+            f"--run-dir must resolve inside the current working "
+            f"directory, got {raw}")
+    resolved = raw.resolve()
+    if resolved != lexical:
+        raise RunDirError(
+            f"--run-dir resolves through a symlink: {raw} -> {resolved}; "
+            f"refusing (pass the real path)")
+    if resolved.exists() and not resolved.is_dir():
+        raise RunDirError(f"--run-dir exists and is not a directory: "
+                          f"{resolved}")
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RunDirError(
+            f"--run-dir cannot be created: {resolved} "
+            f"({type(exc).__name__}: {exc})") from exc
+    if not os.access(resolved, os.W_OK | os.X_OK):
+        raise RunDirError(f"--run-dir is not writable: {resolved}")
+    for child in resolved.iterdir():
+        if child.is_symlink():
+            raise RunDirError(
+                f"--run-dir contains a planted symlink: {child.name}; "
+                f"refusing")
+    receipt = resolved / "run-receipt.json"
+    if receipt.exists():
+        try:
+            prior = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prior = None
+        if (not isinstance(prior, dict)
+                or prior.get("work_order_sha256") != wo_sha):
+            raise RunDirError(
+                f"--run-dir holds a foreign run-receipt.json; refusing "
+                f"to clobber: {resolved}")
+    return resolved
 
 
 if __name__ == "__main__":

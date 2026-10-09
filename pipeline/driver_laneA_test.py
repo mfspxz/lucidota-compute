@@ -174,9 +174,10 @@ def test_dryrun_real_workorder_exits_0(capsys):
 
 # -- not-implemented modes (lane B extends these) ----------------------
 
-def test_shadow_stub_exits_1(tmp_path, capsys):
+def test_shadow_stub_exits_1(tmp_path, capsys, monkeypatch):
     # Goal 6 (integration lane) superseded the lane-A stub: --shadow now
     # runs the full fake-adapter dispatch loop and exits 0.
+    monkeypatch.chdir(tmp_path)
     rc = driver.main(["--shadow", REAL_WO, "--run-dir",
                       str(tmp_path / "runs")])
     assert rc == 0
