@@ -17,6 +17,16 @@ one JSON line per call with model, status, token counts, latency, and the
 envelope id. No secret material ever appears in prompts or logs — the key
 is read from ~/workspace/keys/GEMINI_KEY at call time inside gemini.py.
 
+DeepSeekDirectAdapter
+---------------------
+One ``chat/completions`` call per envelope through api.deepseek.com
+(deepseek-flash, RPM/TPM ceilings UNKNOWN — adapter paces at <=6 RPM).
+Chain-of-thought eats the token budget, so max_tokens is generous (8192)
+and reasoning vs visible tokens are accounted separately. PROSE ONLY:
+DeepSeek is disqualified for codegen by the standing CoT-leak defect.
+429/402 is a hard stop (no internal retry). Credential via the
+``custom.deepseek`` surrogate, attached to the request only.
+
 0 provider calls in this module's own test path: tests inject a fake
 ``_generate`` callable.
 """
@@ -26,6 +36,9 @@ from __future__ import annotations
 import json
 import sys
 import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
 
 ADAPTERS_DIR = Path(__file__).resolve().parent.parent / "adapters"
@@ -34,6 +47,21 @@ USAGE_LOG = Path(__file__).resolve().parent / "live-usage.jsonl"
 MAX_OUTPUT_TOKENS = 2048  # per-goal output budget cap (work-order dev rule)
 PROVIDER_ID = "gemini-direct"
 MODEL = "gemini-3.8-flash"
+
+# DeepSeek lane (dogfood benchmark 2b). Chain-of-thought leaks into the
+# response and EATS the token budget (measured 2026-10-09: a 64-token budget
+# fully consumed by reasoning, empty visible content) -- so the budget is
+# generous (8192) and reasoning vs visible tokens are accounted separately.
+# RPM/TPM ceilings are UNKNOWN (2 calls at ~2 RPM showed no throttling);
+# the adapter paces at <=6 RPM. 429/402 is a hard stop: no internal retry,
+# no waiting it out -- the driver's fixed retry vocabulary owns retries.
+DEEPSEEK_PROVIDER_ID = "deepseek"
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_MAX_OUTPUT_TOKENS = 8192
+DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
+DEEPSEEK_ALLOWED_HOSTS = ["api.deepseek.com"]
+DEEPSEEK_CRED = "custom.deepseek"
+DEEPSEEK_MIN_INTERVAL_S = 10.0
 
 
 class AdapterError(Exception):
@@ -178,3 +206,220 @@ def _build_prompt(envelope: dict) -> str:
         f"explanation, no markdown fences unless the artifact itself is "
         f"markdown. Stay within the assignment above."
     )
+
+
+# ---------------------------------------------------------------------------
+# DeepSeekDirectAdapter
+# ---------------------------------------------------------------------------
+
+
+class DeepSeekDirectAdapter:
+    """Live adapter: deepseek-flash, one call per envelope. PROSE ONLY.
+
+    Chain-of-thought leaks into the response and EATS the token budget, so
+    max_tokens is budgeted generously (8192) and the usage log records
+    reasoning vs visible tokens separately. DeepSeek is disqualified for
+    codegen by this standing defect -- do not route code-writing units
+    through this adapter.
+    """
+
+    def __init__(self, _generate=None, usage_log: Path | None = None,
+                 now_fn=None, sleep_fn=None):
+        # _generate is the seam for tests: (prompt, max_tokens) -> dict.
+        # now_fn/sleep_fn make the pacing interval testable (0 provider calls).
+        self._generate = _generate
+        self._usage_log = Path(usage_log) if usage_log else USAGE_LOG
+        self._now = now_fn or time.monotonic
+        self._sleep = sleep_fn or time.sleep
+        self._last_call_t = None
+        self.calls = 0
+
+    # -- public contract -------------------------------------------------
+    def execute(self, envelope: dict) -> dict:
+        t0 = time.time()
+        prompt = _build_prompt(envelope)
+        try:
+            ex = self._call_provider(prompt)
+        except Exception as exc:
+            # Same contract as GeminiDirectAdapter: provider failures are
+            # logged (status "error") and raised as AdapterError. No
+            # internal retry -- 429/402 is a hard stop; the driver's fixed
+            # retry vocabulary owns retries.
+            self._log_usage(envelope, "error", {}, time.time() - t0,
+                            error=f"{type(exc).__name__}: {exc}"[:200])
+            raise AdapterError(
+                f"deepseek provider call raised {type(exc).__name__}: {exc}"
+            ) from exc
+        elapsed = time.time() - t0
+        if not isinstance(ex, dict):
+            self._log_usage(envelope, "error", {}, elapsed,
+                            error=f"non-dict payload: {type(ex).__name__}")
+            raise AdapterError(
+                "deepseek provider returned non-dict payload: "
+                f"{type(ex).__name__}")
+        status = ex.get("status", "unknown")
+        if status != "success":
+            self._log_usage(envelope, status, ex, elapsed)
+            raise AdapterError(
+                f"deepseek {status}: "
+                f"{(ex.get('error') or {}).get('message', '')[:200]}"
+            )
+        text = _read_text(ex)
+        if not text.strip():
+            self._log_usage(envelope, "empty", ex, elapsed)
+            raise AdapterError("deepseek success with empty artifact text")
+        self._log_usage(envelope, status, ex, elapsed)
+        self.calls += 1
+        usage = {
+            "prompt_tokens": (ex.get("cost") or {}).get("prompt_tokens"),
+            "output_tokens": ex.get("output_tokens"),
+            "reasoning_tokens": ex.get("reasoning_tokens"),
+            "total_tokens": (ex.get("cost") or {}).get("total_tokens"),
+        }
+        return {
+            "artifact_text": text,
+            "response": {
+                "summary": f"deepseek {DEEPSEEK_MODEL} live generation",
+                "model": DEEPSEEK_MODEL,
+                "provider": DEEPSEEK_PROVIDER_ID,
+                "usage": usage,
+                "execution_id": ex.get("execution_id"),
+            },
+            "elapsed_seconds": round(elapsed, 3),
+        }
+
+    # -- internals --------------------------------------------------------
+    def _call_provider(self, prompt: str) -> dict:
+        if self._generate is not None:
+            return self._generate(prompt, DEEPSEEK_MAX_OUTPUT_TOKENS)
+        self._pace()
+        return _deepseek_request(prompt)
+
+    def _pace(self) -> None:
+        """Hold <=6 RPM: RPM/TPM ceilings are UNKNOWN, so pace conservatively."""
+        now = self._now()
+        if self._last_call_t is not None:
+            wait = DEEPSEEK_MIN_INTERVAL_S - (now - self._last_call_t)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_call_t = self._now()
+
+    def _log_usage(self, envelope: dict, status: str, ex: dict,
+                   elapsed: float, error: str | None = None) -> None:
+        line = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "envelope_id": envelope.get("envelope_id"),
+            "tier": envelope.get("tier"),
+            "provider": DEEPSEEK_PROVIDER_ID,
+            "model": DEEPSEEK_MODEL,
+            "status": status,
+            "prompt_tokens": (ex.get("cost") or {}).get("prompt_tokens"),
+            "output_tokens": ex.get("output_tokens"),
+            "reasoning_tokens": ex.get("reasoning_tokens"),
+            "latency_ms": ex.get("latency_ms"),
+            "elapsed_s": round(elapsed, 3),
+            "execution_id": ex.get("execution_id"),
+        }
+        if error is not None:
+            line["error"] = error
+        with open(self._usage_log, "a") as fh:
+            fh.write(json.dumps(line) + "\n")
+
+
+def _ds_fail(execution_id: str, latency_ms: int, status: str,
+             message: str) -> dict:
+    return {
+        "status": status,
+        "execution_id": execution_id,
+        "raw_output_ref": "",
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "cost": {},
+        "latency_ms": latency_ms,
+        "error": {"message": message},
+    }
+
+
+def _write_raw_output(execution_id: str, text: str) -> Path:
+    raw_dir = ADAPTERS_DIR / "raw"
+    raw_dir.mkdir(exist_ok=True)
+    raw_path = raw_dir / f"{execution_id}.txt"
+    raw_path.write_text(text)
+    return raw_path
+
+
+def _deepseek_request(prompt: str) -> dict:
+    """One chat-completions call against api.deepseek.com.
+
+    Returns the adapter payload dict. Never retries: a 429/402 is a hard
+    stop surfaced to the driver. No credential material is logged or
+    persisted -- the surrogate credential is attached to the request only.
+    """
+    sys.path.insert(0, "/opt/hatch/skills/skill-creator/bin")
+    from dynamic_credentials import (  # noqa: E402
+        add_surrogate_to_request, read_json_response, DynamicCredentialError,
+    )
+    t0 = time.time()
+    execution_id = "ds-" + uuid.uuid4().hex[:12]
+    payload = json.dumps({
+        "model": DEEPSEEK_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": DEEPSEEK_MAX_OUTPUT_TOKENS,
+        "temperature": 0.7,
+    }).encode()
+    req = urllib.request.Request(
+        DEEPSEEK_API_URL, data=payload,
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        add_surrogate_to_request(req, DEEPSEEK_CRED,
+                                 entry_name="access_token",
+                                 allowed_hosts=DEEPSEEK_ALLOWED_HOSTS)
+    except DynamicCredentialError:
+        # entry name may carry the triple-c typo seen on other connectors
+        add_surrogate_to_request(req, DEEPSEEK_CRED,
+                                 entry_name="acccess_token",
+                                 allowed_hosts=DEEPSEEK_ALLOWED_HOSTS)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = read_json_response(resp)
+    except urllib.error.HTTPError as exc:
+        lat = int((time.time() - t0) * 1000)
+        if exc.code == 429:
+            return _ds_fail(execution_id, lat, "rate_limited",
+                             f"HTTP 429 from {DEEPSEEK_API_URL}")
+        if exc.code == 402:
+            return _ds_fail(execution_id, lat, "payment_required",
+                             f"HTTP 402 from {DEEPSEEK_API_URL}")
+        return _ds_fail(execution_id, lat, "error",
+                         f"HTTP {exc.code} from {DEEPSEEK_API_URL}")
+    except Exception as exc:
+        lat = int((time.time() - t0) * 1000)
+        return _ds_fail(execution_id, lat, "error",
+                         f"{type(exc).__name__}: {exc}"[:200])
+    lat = int((time.time() - t0) * 1000)
+    try:
+        msg = data["choices"][0]["message"]
+        text = msg.get("content") or ""
+        usage = data.get("usage") or {}
+    except (KeyError, IndexError, TypeError) as exc:
+        return _ds_fail(execution_id, lat, "error",
+                         f"unparseable response: {exc}"[:200])
+    details = usage.get("completion_tokens_details") or {}
+    reasoning_tokens = details.get("reasoning_tokens")
+    if not text.strip():
+        # Budget eaten by chain-of-thought: no visible artifact. Fail
+        # closed rather than shipping an empty file.
+        return _ds_fail(execution_id, lat, "empty",
+                         "empty visible content from model")
+    raw_path = _write_raw_output(execution_id, text)
+    return {
+        "status": "success",
+        "execution_id": execution_id,
+        "raw_output_ref": str(raw_path),
+        "output_tokens": usage.get("completion_tokens"),
+        "reasoning_tokens": reasoning_tokens,
+        "cost": {"prompt_tokens": usage.get("prompt_tokens"),
+                 "total_tokens": usage.get("total_tokens")},
+        "latency_ms": lat,
+        "error": None,
+    }

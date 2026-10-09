@@ -1,0 +1,57 @@
+{
+  "aborted": false,
+  "blocked": [
+    "task-52c49cbbc6d0"
+  ],
+  "dead_letters": [],
+  "guard_trips": [],
+  "mode": "live",
+  "per_tier": {
+    "1": {
+      "blocked": 1,
+      "dead_letter": 0,
+      "dispatched": 0,
+      "fail": 0,
+      "failed": 0,
+      "pass": 0,
+      "unknown": 0
+    },
+    "2": {
+      "blocked": 0,
+      "dead_letter": 0,
+      "dispatched": 0,
+      "fail": 0,
+      "failed": 0,
+      "pass": 0,
+      "unknown": 0
+    },
+    "3": {
+      "blocked": 0,
+      "dead_letter": 0,
+      "dispatched": 3,
+      "fail": 0,
+      "failed": 0,
+      "pass": 3,
+      "unknown": 0
+    }
+  },
+  "quota_used": {
+    "deepseek": 3
+  },
+  "receipt_path": "/home/hatch/workspace/compute/runs/run-20261009T204843Z-d897efed/run-receipt.json",
+  "run_id": "run-20261009T204843Z-d897efed",
+  "schema": "lucidota-sched/1#run-report",
+  "totals": {
+    "attempts": 3,
+    "blocked": 1,
+    "checks_fail": 0,
+    "checks_pass": 3,
+    "completed": 3,
+    "dead_letter": 0,
+    "failed": 0,
+    "planned": 4,
+    "units_dispatched": 3
+  },
+  "wall_seconds": 70.338,
+  "work_order_sha256": "d897efedc8d6993d3c921eb7e9a15cf91134141fb4a208ea807d1df9050e67eb"
+}

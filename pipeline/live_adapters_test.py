@@ -111,3 +111,134 @@ def test_prompt_has_no_secret_material():
     low = p.lower()
     assert "api_key" not in low and "apikey" not in low
     assert "bearer" not in low
+
+
+# ---------------------------------------------------------------------------
+# DeepSeekDirectAdapter tests (fake _generate; 0 provider calls)
+# ---------------------------------------------------------------------------
+
+from live_adapters import (  # noqa: E402
+    DeepSeekDirectAdapter,
+    DEEPSEEK_MAX_OUTPUT_TOKENS,
+    DEEPSEEK_MIN_INTERVAL_S,
+)
+
+
+class _DsFileGen:
+    """Fake DeepSeek generator with reasoning/visible split."""
+
+    def __init__(self, tmp_path, text="prose artifact", reasoning=120):
+        self.tmp_path = tmp_path
+        self.text = text
+        self.reasoning = reasoning
+        self.calls = []  # (prompt, max_tokens)
+
+    def __call__(self, prompt, max_tokens):
+        self.calls.append((prompt, max_tokens))
+        p = self.tmp_path / "ds-out.txt"
+        p.write_text(self.text)
+        return {
+            "status": "success",
+            "execution_id": "ds-abc123",
+            "raw_output_ref": str(p),
+            "output_tokens": 200,
+            "reasoning_tokens": self.reasoning,
+            "cost": {"prompt_tokens": 60, "total_tokens": 260},
+            "latency_ms": 2100,
+            "error": None,
+        }
+
+
+def test_ds_ok_contract(tmp_path):
+    gen = _DsFileGen(tmp_path)
+    a = DeepSeekDirectAdapter(_generate=gen, usage_log=tmp_path / "u.jsonl")
+    out = a.execute(_env())
+    assert out["artifact_text"] == "prose artifact"
+    assert out["response"]["provider"] == "deepseek"
+    assert out["response"]["model"] == "deepseek-flash"
+    assert out["response"]["usage"]["reasoning_tokens"] == 120
+    assert out["response"]["usage"]["output_tokens"] == 200
+    assert isinstance(out["elapsed_seconds"], float)
+    # generous budget: CoT eats tokens, so request well above visible need
+    assert gen.calls[0][1] == DEEPSEEK_MAX_OUTPUT_TOKENS >= 8192
+    assert a.calls == 1
+
+
+def test_ds_429_raises_no_retry(tmp_path):
+    def gen(prompt, max_tokens):
+        return {"status": "rate_limited", "error": {"message": "HTTP 429"},
+                "cost": {}, "execution_id": "e", "raw_output_ref": "",
+                "output_tokens": None, "reasoning_tokens": None,
+                "latency_ms": 50}
+    a = DeepSeekDirectAdapter(_generate=gen, usage_log=tmp_path / "u.jsonl")
+    with pytest.raises(AdapterError, match="rate_limited"):
+        a.execute(_env())
+    assert a.calls == 0  # failed calls never count as generation
+
+
+def test_ds_402_raises(tmp_path):
+    def gen(prompt, max_tokens):
+        return {"status": "payment_required",
+                "error": {"message": "HTTP 402"},
+                "cost": {}, "execution_id": "e", "raw_output_ref": "",
+                "output_tokens": None, "reasoning_tokens": None,
+                "latency_ms": 50}
+    a = DeepSeekDirectAdapter(_generate=gen, usage_log=tmp_path / "u.jsonl")
+    with pytest.raises(AdapterError, match="payment_required"):
+        a.execute(_env())
+
+
+def test_ds_empty_visible_raises(tmp_path):
+    gen = _DsFileGen(tmp_path, text="   \n  ")
+    a = DeepSeekDirectAdapter(_generate=gen, usage_log=tmp_path / "u.jsonl")
+    with pytest.raises(AdapterError, match="empty"):
+        a.execute(_env())
+
+
+def test_ds_usage_log_fields(tmp_path):
+    log = tmp_path / "u.jsonl"
+    a = DeepSeekDirectAdapter(_generate=_DsFileGen(tmp_path), usage_log=log)
+    a.execute(_env(envelope_id="env-ds1", tier=3))
+    rec = json.loads(log.read_text().strip())
+    assert rec["provider"] == "deepseek"
+    assert rec["model"] == "deepseek-flash"
+    assert rec["status"] == "success"
+    assert rec["reasoning_tokens"] == 120
+    assert rec["output_tokens"] == 200
+    assert rec["prompt_tokens"] == 60
+    blob = json.dumps(rec)
+    assert "sk-" not in blob and "bearer" not in blob.lower()
+
+
+def test_ds_pacing_holds_interval():
+    now = [1000.0]
+    slept = []
+
+    def fake_sleep(s):
+        slept.append(s)
+        now[0] += s
+
+    a = DeepSeekDirectAdapter(_generate=lambda p, m: (_ for _ in ()).throw(
+        AssertionError("must not call provider in pacing test")),
+        usage_log="/tmp/ds-pacing-test.jsonl",
+        now_fn=lambda: now[0], sleep_fn=fake_sleep)
+    a._pace()          # first call: no wait
+    assert slept == []
+    now[0] += 3.0      # 3s later
+    a._pace()          # second call: waits the remainder
+    assert len(slept) == 1
+    assert abs(slept[0] - (DEEPSEEK_MIN_INTERVAL_S - 3.0)) < 1e-9
+
+
+def test_ds_pacing_skips_when_due():
+    now = [1000.0]
+    slept = []
+    a = DeepSeekDirectAdapter(
+        _generate=lambda p, m: (_ for _ in ()).throw(
+            AssertionError("must not call provider")),
+        usage_log="/tmp/ds-pacing-test2.jsonl",
+        now_fn=lambda: now[0], sleep_fn=slept.append)
+    a._pace()
+    now[0] += DEEPSEEK_MIN_INTERVAL_S + 1.0
+    a._pace()
+    assert slept == []

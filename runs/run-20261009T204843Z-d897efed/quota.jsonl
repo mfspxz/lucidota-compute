@@ -1,0 +1,6 @@
+{"attempt_id":"run-20261009T204843Z-d897efed-a1","event":"reserved","expires_ts":"2026-10-09T20:50:43.357133Z","idempotency_key":"idem-09ee070c96aeb3cb","pool_id":"pool-e2a53e200410","reservation_id":"rsv-e3c7822dac62","schema":"lucidota-sched/1#quota-reservation","state":"reserved","task_id":"task-00b37dbbff36","units":1}
+{"actual_units":1,"event":"consumed","reservation_id":"rsv-e3c7822dac62"}
+{"attempt_id":"run-20261009T204843Z-d897efed-a1","event":"reserved","expires_ts":"2026-10-09T20:50:50.821244Z","idempotency_key":"idem-88d29e23a1f57630","pool_id":"pool-e2a53e200410","reservation_id":"rsv-28495531af73","schema":"lucidota-sched/1#quota-reservation","state":"reserved","task_id":"task-6d02326a41d0","units":1}
+{"actual_units":1,"event":"consumed","reservation_id":"rsv-28495531af73"}
+{"attempt_id":"run-20261009T204843Z-d897efed-a1","event":"reserved","expires_ts":"2026-10-09T20:51:24.392488Z","idempotency_key":"idem-39efa8330a8d5e83","pool_id":"pool-e2a53e200410","reservation_id":"rsv-2e4966a1b569","schema":"lucidota-sched/1#quota-reservation","state":"reserved","task_id":"task-dcaa4a888d0e","units":1}
+{"actual_units":1,"event":"consumed","reservation_id":"rsv-2e4966a1b569"}
