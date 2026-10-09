@@ -281,11 +281,13 @@ class QuotaCoordinator:
                 return self._refuse(pool_id, req, "HARD_CONSTRAINT",
                                     f"units={units} must be >= 1", now)
             minter = req.get("minter", "allocator")
-            if isinstance(minter, str) and minter.startswith("worker"):
+            if not isinstance(minter, str) or minter.lower().startswith("worker"):
                 # sec 5: reservations are minted only by the governor/quota
-                # coordinator -- a worker-named minter is rejected.
+                # coordinator. The check is case-insensitive and rejects
+                # non-string minters: "Worker"/"WORKER"/None/123 are not the
+                # quota coordinator either.
                 return self._refuse(pool_id, req, "AUTHORITY_VIOLATION",
-                                    f"minter={minter} is not the quota coordinator", now)
+                                    f"minter={minter!r} is not the quota coordinator", now)
             if pool["held"] + units > pool["limit"]:
                 return self._refuse(
                     pool_id, req, "BUDGET_EXCEEDED",

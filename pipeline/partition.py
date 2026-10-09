@@ -257,7 +257,14 @@ def _context_ref_resolves(ref: str, goal_numbers: set[int]) -> bool:
     if ref in ("objective", "development_rules"):
         return True
     m = _CONTEXT_REF_RE.match(ref)
-    return bool(m) and int(m.group(1)) in goal_numbers
+    if not m:
+        return False
+    digits = m.group(1)
+    if len(digits) > 19:
+        # i64 digit guard: int() on a >4300-digit string raises ValueError;
+        # an unresolvable ref fails closed (never escapes can_standalone).
+        return False
+    return int(digits) in goal_numbers
 
 
 def can_standalone(goal: dict, pw: dict) -> bool:

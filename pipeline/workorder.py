@@ -280,6 +280,13 @@ def _parse_depends_on(raw: str, n: int, errors: List[str]) -> List[int]:
         if not re.fullmatch(r"\d+", part):
             errors.append(f"goal {n}: malformed depends-on value {part!r}")
             continue
+        if len(part) > 19:
+            # Same i64 digit guard as goal numbers: int() on a >4300-digit
+            # string raises ValueError, which must never escape the parser.
+            errors.append(
+                f"goal {n}: numeric contract violation in depends-on "
+                f"(exceeds i64)")
+            continue
         v = int(part)
         if not _is_i64(v) or v < 1:
             errors.append(f"goal {n}: numeric contract violation in depends-on ({part})")
@@ -414,6 +421,15 @@ def parse_workorder(
         if gm:
             close_current()
             raw_n = gm.group(1)
+            if len(raw_n) > 19:
+                # >4300-digit strings make int() raise (3.11+ digit limit);
+                # any 20+-digit value is outside i64 anyway. Plain error,
+                # never an escaped exception.
+                errors.append(
+                    "workorder: numeric contract violation in goal number "
+                    "(exceeds i64)")
+                current = _GoalDraft(0, DEFAULT_GOAL_TYPE, "")
+                continue
             n = int(raw_n)
             if not _is_i64(n) or n < 1:
                 errors.append(

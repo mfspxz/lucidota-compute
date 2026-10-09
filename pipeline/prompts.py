@@ -252,7 +252,10 @@ class PromptRegistry:
                     continue
                 target = (base / rel).resolve()
                 try:
-                    if not str(target).startswith(str(base)):
+                    # Path-prefix string comparison is bypassable
+                    # ("prompts-evil" startswith "prompts"); is_relative_to
+                    # is the correct containment check.
+                    if not target.is_relative_to(base):
                         errors.append(
                             f"index entry {prompt_id!r}@{version!r}: "
                             f"path escapes index dir")

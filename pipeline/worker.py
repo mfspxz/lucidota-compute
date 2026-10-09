@@ -201,6 +201,44 @@ def _new_id(prefix: str, *parts: str) -> str:
         "|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
+def verify_receipt(receipt: dict, envelope: dict,
+                   artifact_bytes: bytes) -> list[str]:
+    """Verify a worker-attempt receipt against its envelope + artifact bytes.
+
+    Returns the list of violations (empty = valid). A transplanted or
+    tampered receipt is reported, never silently accepted. Checks:
+      - schema is the worker-attempt-receipt id
+      - receipt.envelope_sha256 == sha256(canonical JSON of the envelope)
+      - receipt.envelope_id == envelope.envelope_id
+      - receipt.tier == envelope.tier
+      - receipt.prompt_ref == the envelope's pinned (prompt_id, version, sha256)
+      - receipt.artifact_sha256 == sha256(artifact_bytes)
+    """
+    if not isinstance(receipt, dict) or not isinstance(envelope, dict):
+        return ["malformed_receipt_or_envelope"]
+    if not isinstance(artifact_bytes, (bytes, bytearray)):
+        return ["artifact_bytes_must_be_bytes"]
+    violations: list[str] = []
+    if receipt.get("schema") != RECEIPT_SCHEMA:
+        violations.append("schema_mismatch")
+    if receipt.get("envelope_sha256") != envelope_sha256(envelope):
+        violations.append("envelope_sha256_mismatch")
+    if receipt.get("envelope_id") != envelope.get("envelope_id"):
+        violations.append("envelope_id_mismatch")
+    if receipt.get("tier") != envelope.get("tier"):
+        violations.append("tier_mismatch")
+    pref = envelope.get("prompt_ref") or {}
+    want_pin = {"prompt_id": str(pref.get("prompt_id") or ""),
+                "version": str(pref.get("version") or ""),
+                "sha256": str(pref.get("sha256") or "")}
+    if receipt.get("prompt_ref") != want_pin:
+        violations.append("prompt_ref_mismatch")
+    if receipt.get("artifact_sha256") != hashlib.sha256(
+            bytes(artifact_bytes)).hexdigest():
+        violations.append("artifact_sha256_mismatch")
+    return violations
+
+
 def ref_count(envelope: dict) -> int:
     """Count of context references carried by an envelope.
 
@@ -518,9 +556,11 @@ def run_unit(envelope: dict, allocation: dict, adapter,
 
     # ---- supervised dispatch ----
     decision = _decision_for(allocation)
-    expected_artifact = str((artifact_dir or
-                             Path(__file__).parent / "worker-artifacts")
-                            / f"{attempt_id}.artifact.md")
+    _artifact_base = (Path(artifact_dir) if isinstance(artifact_dir, str)
+                      else (artifact_dir
+                            or Path(__file__).parent / "worker-artifacts"))
+    expected_artifact = str(
+        _artifact_base / f"{attempt_id}.artifact.md")
     record = disp.create_dispatch(
         decision, task_id=task_id, expected_artifact=expected_artifact,
         deadline_seconds=timeout,
@@ -532,7 +572,13 @@ def run_unit(envelope: dict, allocation: dict, adapter,
         pass  # fake clients may not implement the full lifecycle
 
     # ---- execute (fake adapters in tests; 0 provider calls) ----
-    result = adapter.execute(envelope)
+    # A raising adapter is a failed attempt, never an escaped exception:
+    # the supervised dispatch always closes via fail_dispatch + sealed
+    # receipt, so a crashing worker cannot leave a zombie "executing".
+    try:
+        result = adapter.execute(envelope)
+    except Exception as exc:
+        return fail(f"adapter_exception: {type(exc).__name__}: {exc}")
     if not isinstance(result, dict):
         return fail(f"adapter_malformed: execute() returned "
                     f"{type(result).__name__}, not a mapping")

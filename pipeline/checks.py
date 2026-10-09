@@ -115,7 +115,10 @@ class CheckResult:
             raise ValueError(f"tier: {self.tier} not in {TIERS} (no fourth tier)")
         if self.op not in OPS:
             raise ValueError(f"op: {self.op!r} not in closed vocabulary {OPS}")
-        if self.passed not in (True, False, None):
+        # Strict tri-state: `1 == True` in Python, so `in (True, False, None)`
+        # would admit ints. Identity checks keep the contract exact.
+        if not (self.passed is True or self.passed is False
+                or self.passed is None):
             raise ValueError("passed: must be True, False, or None (unknown)")
         if not isinstance(self.evidence_refs, list):
             raise ValueError("evidence_refs: list required")
@@ -615,7 +618,12 @@ def route_track_stop(task: Dict[str, Any], action: Dict[str, Any],
     current = task.get("state")
 
     table = _TRANSITIONS[domain]
-    if current not in table:
+    if current not in table and not (
+            op == "stop" and to_state in _TERMINAL[domain]):
+        # The kill-switch fires even from an unknown current state: halting
+        # is the safe direction, and the docstring promises stop is "always
+        # permitted into the domain's terminal states". All other ops fail
+        # closed on unknown state.
         return CheckResult(task_id=task_id, tier=1, op=op, passed=False,
                            evidence_refs=[],
                            measured={"reason": f"unknown current state {current!r}"})
