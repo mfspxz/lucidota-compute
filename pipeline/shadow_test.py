@@ -404,10 +404,45 @@ def test_new_tasks_ignore_old_history(tmp_path):
 
 def test_known_ids_fallback_old_plan(tmp_path):
     plan = _plan(tmp_path, n=2)
-    old = {"queued_ids": plan["queued_ids"]}  # no queued_ids_all
+    old = {"queued_ids": plan["queued_ids"]}  # no new fields
     assert shadow._plan_known_ids(old) == {"t-000", "t-001"}
+    assert shadow._plan_known_ids(old, kind="pending") == {"t-000", "t-001"}
     assert shadow._plan_known_ids(plan) == {"t-000", "t-001"}
+    assert shadow._plan_known_ids(plan, kind="pending") == {"t-000",
+                                                             "t-001"}
     assert shadow._plan_known_ids({}) == set()
+
+
+def test_snapshot_full_load_vs_pending(tmp_path):
+    # Trial-4 measurement defect: the engine plans from Q.pending()
+    # (status-filtered subset) but compares against Q._load() (all
+    # records). A pending-only known set misclassifies pre-trial
+    # terminal tasks as new dispatches (~2590 phantom
+    # UNPLANNED_DISPATCH/window). The plan must carry the full
+    # _load() snapshot for new-task detection and the pending set
+    # for transition detection.
+    pending = [{"task_id": f"p-{i:03d}", "status": "queued"}
+               for i in range(10)]
+    history = [{"task_id": f"h-{i:03d}", "status": "completed",
+                "created_at": "2026-10-08"} for i in range(290)]
+    plan = _plan(tmp_path, queue_records=pending,
+                 snapshot_records=pending + history)
+    assert len(plan["queued_ids_all"]) == 300
+    assert plan["queued_pending_ids"] == sorted(f"p-{i:03d}"
+                                               for i in range(10))
+    # a pre-trial terminal task (in _load, not in pending) is NOT new
+    cur = (pending + history
+           + [{"task_id": "p-999", "status": "completed"}])
+    by_id = {a["task_id"]: a
+             for a in shadow.actuals_new_tasks(plan, cur)}
+    assert set(by_id) == {"p-999"}
+    # transition detection uses the pending set: a history task that
+    # somehow changed status is not a "queued -> dispatched" event
+    trans = shadow.actuals_from_queue(
+        plan, [{"task_id": "p-001", "status": "completed"},
+               {"task_id": "h-001", "status": "failed"}])
+    assert [(a["task_id"], a["status"]) for a in trans] == [
+        ("p-001", "completed")]
 
 
 def test_coverage_vacuous_is_not_pass(tmp_path):

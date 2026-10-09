@@ -1156,6 +1156,11 @@ def _maybe_shadow_plan(cycle: int) -> None:
         wid = _shadow_window_id()
         plan = _p_shadow.build_shadow_plan(
             queue_records=Q.pending(),
+            # Full _load() snapshot as the "created after plan time"
+            # known set: pending() is a status-filtered subset and a
+            # pending-only known set misclassifies pre-trial terminal
+            # tasks as new dispatches (trial-4 measurement defect).
+            snapshot_records=Q._load(),
             pacer_candidates=_shadow_pacer_candidates(),
             quota_observation=_shadow_quota_observation(),
             govern_fn=_shadow_govern,

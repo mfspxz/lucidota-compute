@@ -417,12 +417,19 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
                       now_fn=None, plans_path: Path = PLANS_PATH,
                       shadow_log_dir: Path | None = None,
                       max_units: int = MAX_PLAN_UNITS,
-                      pacer_candidates: list | None = None) -> dict:
+                      pacer_candidates: list | None = None,
+                      snapshot_records: list | None = None) -> dict:
     """Build one per-cycle allocation plan. Evidence only; no dispatch.
 
     queue_records: list of queue records (opaque dicts; only task_id read
       here -- the full record is injected into each proposal as
       proposal["queue_record"], keyed by unit_ref).
+    snapshot_records: the FULL queue snapshot at plan time (all records,
+      any status), used as the known set for "created after plan time".
+      Defaults to queue_records. The engine passes Q._load() here while
+      queue_records is Q.pending(): pending() is a status-filtered
+      SUBSET, and a pending-only known set misclassifies pre-trial
+      terminal tasks as new dispatches (trial-4 measurement defect).
     pacer_candidates: peeked pacer-stream specs the engine is about to
       dispatch -- each {lane, corpus_index, round, spec, slot_id,
       queue_record}. Planned as tier-3 stream allocations alongside the
@@ -531,11 +538,21 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
         "queued_ids_capped": len(all_recs) > 256,
         # Full snapshot task-id set (uncapped): the known set for the
         # actual-dispatch readers. "New" = absent from this snapshot at
-        # plan time, which IS the "created after plan time" contract --
-        # the capped top-256 queued_ids alone misclassifies pre-trial
-        # terminal tasks as new dispatches (comparator defect, trial 3).
-        # Sorted unique for a stable, compact plan record.
+        # plan time, which IS the "created after plan time" contract.
+        # MUST be the full _load() snapshot (all statuses), not the
+        # pending-only list: Q.pending() is a status-filtered subset and
+        # a pending-only known set misclassifies pre-trial terminal
+        # tasks as new dispatches (trial-4: ~2590 phantom
+        # UNPLANNED_DISPATCH/window). Sorted unique for a stable record.
         "queued_ids_all": sorted(
+            {str(r.get("task_id", "")) for r in
+             (snapshot_records if snapshot_records is not None
+              else all_recs)
+             if isinstance(r, dict) and str(r.get("task_id", ""))}),
+        # Uncapped pending set: the exact known set for
+        # actuals_from_queue ("the plan saw as queued"). The capped
+        # top-256 queued_ids misses transitions beyond rank 256.
+        "queued_pending_ids": sorted(
             {str(r.get("task_id", "")) for r in all_recs
              if isinstance(r, dict) and str(r.get("task_id", ""))}),
         "stream_scope": {"per_lane": SHADOW_STREAM_PEEK,
@@ -623,15 +640,19 @@ def _read_actuals(path: Path, since_ts: str, row_fn):
     return actuals, skipped
 
 
-def _plan_known_ids(plan: dict) -> set:
-    """Full snapshot task-id known set for the actual-dispatch readers.
+def _plan_known_ids(plan: dict, *, kind: str = "all") -> set:
+    """Known task-id set for the actual-dispatch readers.
 
-    Prefers the uncapped ``queued_ids_all`` recorded by build_shadow_plan;
-    falls back to the capped ``queued_ids`` for plans written before the
-    trial-3 known-set fix. A task present in the snapshot existed at plan
-    time, so absence from the snapshot is exactly the "created after plan
-    time" contract."""
-    ids = plan.get("queued_ids_all")
+    kind="all": the full plan-time snapshot (queued_ids_all) -- for
+      actuals_new_tasks ("created after plan time" = absent here).
+    kind="pending": the plan-time queued set (queued_pending_ids) --
+      for actuals_from_queue ("the plan saw as queued").
+    Both fall back to the capped queued_ids for plans written before
+    the known-set fixes. A task present in the snapshot existed at plan
+    time, so absence from the snapshot is exactly the "created after
+    plan time" contract."""
+    key = "queued_ids_all" if kind == "all" else "queued_pending_ids"
+    ids = plan.get(key)
     if ids is None:
         ids = plan.get("queued_ids", []) or []
     return {str(i) for i in ids if str(i)}
@@ -643,7 +664,7 @@ def actuals_from_queue(prev_plan: dict, current_records: list) -> list:
     engine. Provider/model/ts are unknown here (the queue fold doesn't
     record them) -- the receipt payload carries evidence="queue-transition"
     so the basis is explicit, and ORDER_DIFF stays silent on these."""
-    before = _plan_known_ids(prev_plan)
+    before = _plan_known_ids(prev_plan, kind="pending")
     cur = {str(r.get("task_id", "")): r.get("status")
            for r in current_records or []}
     out = []
