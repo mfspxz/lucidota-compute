@@ -195,6 +195,16 @@ CANON_BIN = os.environ.get(
     "/home/hatch/workspace/canon/target/release/canon")
 
 
+# SPREE-A1: `canon snapshot` verifies four hash chains via subprocess —
+# expensive per derive_status call. Cache verified snapshots for 60s.
+# The verdict records context_hash AND cache age, so staleness is
+# auditable. Fail-closed is preserved: any verification failure bypasses
+# the cache and returns UNKNOWN. A 60s-old verified normative state is
+# still a verified state.
+_CANON_TTL_SECONDS = 60
+_canon_cache: dict = {}
+
+
 def _canon_basis() -> tuple:
     """Load the verified canon normative snapshot.
 
@@ -204,6 +214,17 @@ def _canon_basis() -> tuple:
     caller must fail closed (UNKNOWN), never derive a verdict without a
     verified canon.
     """
+    import time as _t
+    import os as _os
+    now = _t.time()
+    # Cache key includes the canon binary path and CANON_DIR: a redirected
+    # (sandboxed) canon is a different normative authority.
+    cache_key = (CANON_BIN, _os.environ.get("CANON_DIR", ""))
+    cached = _canon_cache.get(cache_key)
+    if cached and now - cached["at"] < _CANON_TTL_SECONDS:
+        info = dict(cached["info"])
+        info["cache_age_seconds"] = round(now - cached["at"], 1)
+        return info, None
     try:
         p = subprocess.run([CANON_BIN, "snapshot"], capture_output=True,
                            text=True, timeout=30)
@@ -219,9 +240,12 @@ def _canon_basis() -> tuple:
     heads = snap.get("canon_heads")
     if not isinstance(heads, dict) or not heads:
         return None, "canon snapshot missing canon_heads"
-    return {"context_hash": snap.get("context_hash"),
+    info = {"context_hash": snap.get("context_hash"),
             "heads": heads,
-            "normative_basis": snap.get("normative_basis_evidence", [])}, None
+            "normative_basis": snap.get("normative_basis_evidence", []),
+            "cache_age_seconds": 0.0}
+    _canon_cache[cache_key] = {"at": now, "info": info}
+    return info, None
 
 
 def _unknown(claim_id: str, classification, note: str) -> dict:
@@ -267,12 +291,32 @@ def _load_filed_claim(claim_id: str) -> dict | None:
     return found
 
 
+# SPREE-A1: the proof-ledger receipt index was rebuilt from disk on every
+# derive_status call (full file read + JSON parse per verdict). Cache by
+# mtime; a changed file rebuilds. None (unreadable/broken chain) is also
+# cached — fail-closed is preserved, just not re-proven per call.
+_pl_receipt_cache: dict = {}
+
+
 def _pl_receipt_index() -> dict | None:
     """Index of (claim_id, evidence_hash) pairs present in the proof ledger.
 
     Returns None when the proof ledger is unreadable or its hash chain is
     broken — fail closed: no receipts resolve, every gate stays UNKNOWN.
     """
+    try:
+        mtime = PL_LEDGER_PATH.stat().st_mtime
+    except OSError:
+        return None
+    cached = _pl_receipt_cache.get("index")
+    if cached and cached["mtime"] == mtime:
+        return cached["idx"]
+    idx = _build_pl_receipt_index()
+    _pl_receipt_cache["index"] = {"mtime": mtime, "idx": idx}
+    return idx
+
+
+def _build_pl_receipt_index() -> dict | None:
     try:
         lines = Path(PL_LEDGER_PATH).read_text().splitlines()
     except OSError:

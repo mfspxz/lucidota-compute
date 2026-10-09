@@ -112,14 +112,38 @@ def _quality(model_id: str, task_class: str) -> dict | None:
     return None
 
 
-def _quality_cells() -> dict:
-    """RT-A7: quality cells are validated on load. NaN/inf scores are
-    rejected (logged as corrupt) instead of silently breaking the total order."""
+# P2 cache: capability.json parsed once per mtime (spree-A1: _quality_cells
+# and _reliability re-parsed the file per model per task — ~10ms/call).
+_capability_cache: dict = {}
+
+
+def _capability_doc() -> dict:
+    """Single cached parse of capability.json, keyed by mtime. Corrupt or
+    missing file -> {} (callers treat as no evidence, never fabricate)."""
     if not CAPABILITY_JSON.exists():
         return {}
     try:
-        q = json.loads(CAPABILITY_JSON.read_text()).get("quality", {})
+        mtime = CAPABILITY_JSON.stat().st_mtime
+    except OSError:
+        return {}
+    cached = _capability_cache.get("capability")
+    if cached and cached["mtime"] == mtime:
+        return cached["doc"]
+    try:
+        doc = json.loads(CAPABILITY_JSON.read_text())
+        if not isinstance(doc, dict):
+            doc = {}
     except Exception:
+        doc = {}
+    _capability_cache["capability"] = {"mtime": mtime, "doc": doc}
+    return doc
+
+
+def _quality_cells() -> dict:
+    """RT-A7: quality cells are validated on load. NaN/inf scores are
+    rejected (logged as corrupt) instead of silently breaking the total order."""
+    q = _capability_doc().get("quality", {})
+    if not isinstance(q, dict):
         return {}
     clean = {}
     for model, tasks in q.items():
@@ -231,11 +255,8 @@ def _reliability(model_id: str) -> tuple[bool, float | None]:
     reason well and still flake 41% of the time (Ultra, pilot 2026-10-07).
     RT-C13: unknown reliability returns (False, None) — UNKNOWN, never
     scored as perfect."""
-    if not CAPABILITY_JSON.exists():
-        return False, None
-    try:
-        r = json.loads(CAPABILITY_JSON.read_text()).get("reliability", {})
-    except Exception:
+    r = _capability_doc().get("reliability", {})
+    if not isinstance(r, dict):
         return False, None
     cell = r.get(model_id)
     if cell and isinstance(cell.get("successful_execution_rate"), (int, float)):
@@ -834,7 +855,19 @@ def execute_war_room(decision: RoutingDecision, task: TaskFeatures,
             plan.append(("ai-router", ai_feas[0]))
 
     panels, executions = [], []
-    for kind, ident in plan:
+    # SPREE-A1 (parallelization > correctness > speed): panels are
+    # independent by construction (the whole point of a war room is two
+    # independent attempts). Dispatch concurrently; results are collected
+    # in plan order so `panels`, `executions`, and the verdict logic are
+    # identical to the sequential version. Raw threads, not
+    # ThreadPoolExecutor: CDIR's queue.py shadows stdlib `queue`, which
+    # breaks concurrent.futures (see burn.py for the same trap).
+    # Network I/O releases the GIL, so threads are the right primitive.
+    import threading
+    results: list = [None] * len(plan)
+
+    def _run_panel(idx: int, item: tuple[str, str]) -> None:
+        kind, ident = item
         try:
             if kind == "nvidia":
                 q = _model_effective_quality(ident, task)
@@ -855,7 +888,17 @@ def execute_war_room(decision: RoutingDecision, task: TaskFeatures,
                            error=f"panel dispatch raised {type(e).__name__}: {e}")
             ex.task_features = task
             q = -1.0
-        panels.append(_panel_record(kind, ident, ex, q))
+        results[idx] = (_panel_record(kind, ident, ex, q), ex)
+
+    threads = [threading.Thread(target=_run_panel, args=(i, item),
+                                name=f"warroom-{i}", daemon=True)
+               for i, item in enumerate(plan)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for panel_rec, ex in results:
+        panels.append(panel_rec)
         executions.append(ex)
 
     ok = [p for p in panels if p["status"] == "success"]
@@ -918,69 +961,88 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
                 "execution": primary_ex}
     src = sources[decision.chosen_source]
     models = _nvidia_models_for(task, src)
-    primary_ex = _dispatch_nvidia_model(
-        models[0] if models else "openai/gpt-oss-20b", prompt, payload, task)
+
+    # SPREE-A1 (parallelization): the secondary candidate selection does
+    # not depend on the primary outcome — only the verdict gating does.
+    # Hoist selection, dispatch both concurrently, gate afterwards.
+    # RT5-2026-10-08-XCHECK-MALFORMED: feasible_sources may be None or
+    # carry non-string entries. Fail closed: coerce, keep strings only.
+    feasible = decision.feasible_sources or []
+    cands = [k for k in feasible
+             if isinstance(k, str)
+             and not k.startswith("nvidia/")
+             and not k.startswith("local/lucidota-agent")]
+    unregistered_candidates = [k for k in cands if k not in sources]
+    known = [k for k in cands if k in sources]
+    second_key = (sorted(
+        known,
+        key=lambda k: _rank_key(task, k, sources[k], quota,
+                               "single", policy))[0]
+                  if known else None)
+
+    from threading import Thread as _Thread
+
+    def _run_primary() -> None:
+        ex = _dispatch_nvidia_model(
+            models[0] if models else "openai/gpt-oss-20b",
+            prompt, payload, task)
+        ex.task_features = task
+        box["primary"] = ex
+
+    def _run_secondary() -> None:
+        # IV-2026-10-08-UNREG-SRC-1: fail closed on dispatch errors.
+        try:
+            d2 = RoutingDecision(
+                task_features=task, feasible_sources=[second_key],
+                infeasible={}, chosen_source=second_key,
+                strategy="single",
+                reason=f"cross-check independent attempt: {second_key}")
+            ex = _dispatch(d2, task, prompt, payload)
+            ex.task_features = task
+        except Exception as e:
+            from ledger import request_hash_for as _rhf
+            ex = Execution(
+                source_id=second_key, status="error",
+                request_hash=_rhf(f"router-fallback:{second_key}", prompt),
+                error=f"cross-check dispatch raised {type(e).__name__}: {e}")
+            ex.task_features = task
+        box["secondary"] = ex
+
+    # Raw threads (not ThreadPoolExecutor): CDIR's queue.py shadows
+    # stdlib `queue`. Results via shared box; join before use.
+    box: dict = {}
+    threads = [_Thread(target=_run_primary, name="xcheck-primary",
+                       daemon=True)]
+    if second_key:
+        threads.append(_Thread(target=_run_secondary,
+                               name="xcheck-secondary", daemon=True))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    primary_ex = box["primary"]
+    secondary_ex = box.get("secondary")
+
     executions = [primary_ex]
     secondary_rec = None
 
-    # IV-2026-10-08-UNREG-SRC-1: a strategy may propose a panel for a
-    # source the registry no longer knows (stale decision, concurrent
-    # registry rewrite). Indexing sources[k] raised a bare KeyError.
-    # Fail closed instead: unknown candidates are recorded honestly
-    # and skipped; if none remain, the secondary is UNAVAILABLE, not
-    # attempted.
-    unregistered_candidates = []
     if primary_ex.status == "success":
-        # RT5-2026-10-08-XCHECK-MALFORMED: feasible_sources may be None
-        # or carry non-string entries (stale/deserialized decisions).
-        # Fail closed: coerce to a list, keep strings only — never
-        # AttributeError/TypeError on the iteration below.
-        feasible = decision.feasible_sources or []
-        cands = [k for k in feasible
-                 if isinstance(k, str)
-                 and not k.startswith("nvidia/")
-                 and not k.startswith("local/lucidota-agent")]
-        if cands:
-            sources = reg.load()
-            unregistered_candidates = [k for k in cands if k not in sources]
-            known = [k for k in cands if k in sources]
-            if not known:
-                verdict, diff = "SECONDARY_UNAVAILABLE", ""
-            else:
-                second_key = sorted(
-                    known,
-                    key=lambda k: _rank_key(task, k, sources[k], quota,
-                                           "single", policy))[0]
-                try:
-                    d2 = RoutingDecision(
-                        task_features=task, feasible_sources=[second_key],
-                        infeasible={}, chosen_source=second_key,
-                        strategy="single",
-                        reason=f"cross-check independent attempt: {second_key}")
-                    secondary_ex = _dispatch(d2, task, prompt, payload)
-                    secondary_ex.task_features = task
-                except Exception as e:
-                    from ledger import request_hash_for as _rhf
-                    secondary_ex = Execution(
-                        source_id=second_key, status="error",
-                        request_hash=_rhf(f"router-fallback:{second_key}",
-                                          prompt),
-                        error=f"cross-check dispatch raised "
-                              f"{type(e).__name__}: {e}")
-                    secondary_ex.task_features = task
-                executions.append(secondary_ex)
-                secondary_rec = {"source": second_key,
-                                 "execution_id": secondary_ex.execution_id,
-                                 "status": secondary_ex.status}
-                if secondary_ex.status == "success":
-                    cmp = compare_outputs(_read_output_text(primary_ex),
-                                          _read_output_text(secondary_ex))
-                    verdict = cmp["verdict"]
-                    diff = cmp["diff_summary"]
-                else:
-                    verdict, diff = "SECONDARY_FAILED", ""
-        else:
+        if not cands:
             verdict, diff = "NO_SECONDARY", ""
+        elif not known:
+            verdict, diff = "SECONDARY_UNAVAILABLE", ""
+        else:
+            executions.append(secondary_ex)
+            secondary_rec = {"source": second_key,
+                             "execution_id": secondary_ex.execution_id,
+                             "status": secondary_ex.status}
+            if secondary_ex.status == "success":
+                cmp = compare_outputs(_read_output_text(primary_ex),
+                                      _read_output_text(secondary_ex))
+                verdict = cmp["verdict"]
+                diff = cmp["diff_summary"]
+            else:
+                verdict, diff = "SECONDARY_FAILED", ""
     else:
         verdict, diff = "PRIMARY_FAILED", ""
 
