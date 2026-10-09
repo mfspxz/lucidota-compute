@@ -47,9 +47,13 @@ import re
 try:  # package import (pipeline.partition)
     from .goaltypes import GoalType
     from .goaltypes import get as _default_get_type
+    from .prompts import DEFAULT_PROMPT_ID
+    from .prompts import pin as _pin_prompt
 except ImportError:  # top-level import (tests run inside pipeline/)
     from goaltypes import GoalType
     from goaltypes import get as _default_get_type
+    from prompts import DEFAULT_PROMPT_ID
+    from prompts import pin as _pin_prompt
 
 
 SCHEMA_ASSIGNMENT = "lucidota-sched/1#worker-assignment-envelope"
@@ -189,6 +193,24 @@ def _partition_constraints(pw: dict) -> dict:
 
 
 # ---
+# Prompt pin (PIPE-001 wiring)
+# ---
+
+def _pinned_default_prompt_ref() -> dict:
+    """The registry-pinned default prompt as a (prompt_id, version, sha256) pin.
+
+    Distributed to every T3 assignment; the worker resolves the text from
+    the prompts registry (prompts.py), which never authors prompt content.
+    """
+    version, sha256 = _pin_prompt(DEFAULT_PROMPT_ID)
+    return {
+        "prompt_id": DEFAULT_PROMPT_ID,
+        "version": version,
+        "sha256": sha256,
+    }
+
+
+# ---
 # maybe_subdivide — the subdivision-permission rule
 # ---
 
@@ -279,8 +301,9 @@ def _t3_assignment(pw: dict, goal: dict, goal_ref: str, constraints: dict) -> di
         },
         "output": {"completion_command": done_when},
         "completion": done_when,
-        # Pinned by PIPE-001 (prompts registry); None until then.
-        "prompt_ref": None,
+        # Pinned by PIPE-001 (prompts registry): the default tier-rules
+        # prompt, distributed to the worker as (prompt_id, version, sha256).
+        "prompt_ref": _pinned_default_prompt_ref(),
     }
     size, unit, limit = _goal_size(goal, constraints)
     if limit is not None and size > limit:

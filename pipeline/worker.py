@@ -1,0 +1,585 @@
+"""PIPE-005 -- Worker runtime: tier-scoped envelopes (lucidota-sched/1).
+
+Builds the progressively broader tier envelopes (T3 < T2 < T1 context
+breadth) and executes single units through a supervised dispatch lifecycle:
+envelope -> ``dispatch.create_dispatch`` -> adapter ``execute()`` ->
+artifact + envelope-sealed receipt -> ``complete_dispatch`` / ``fail_dispatch``.
+
+Canonical contracts (03-schemas.md):
+  - lucidota-sched/1#worker-assignment-envelope (sec 21), tier in {1,2,3}
+  - lucidota-sched/1#attempt-record (sec 6): {task_id, tier, attempt,
+    allocation_ref, artifact_ref, check_result_ref, terminal_state}
+
+Rules coded here (not documented-aside):
+- Context breadth is monotonic T3 < T2 < T1 (asserted in worker_test.py).
+- A worker response can never self-accept, raise its own budget, authorize
+  a tool, or change policy. ``validate_response`` rejects any response
+  carrying a forbidden field with a NAMED violation, mirroring
+  ``indy-reads/src/governor.rs`` ``AiProposal::sanitize`` (whose four
+  authority-bearing fields -- authority, verified, execute, claim_status --
+  are the base vocabulary here, extended with pipeline-scoped names).
+- Timeout is deterministic: it comes from the envelope
+  (``timeout_seconds``, additive) or the allocation, falling back to
+  ``WORKER_TIMEOUT_SECONDS``. The adapter reports its own elapsed time;
+  wall-clock timing is never taken inside this module, so identical inputs
+  always take the identical path.
+- Prompts are distributed from the prompts registry (PIPE-001), never
+  authored here. T3 envelopes carry the assignment's pinned prompt_ref;
+  T2/T1 envelopes pin the registry default unless the caller supplies a
+  registry-issued pin.
+- Every attempt emits an envelope-sealed receipt (completed, failed, or
+  timed out): the receipt binds envelope_sha256 + prompt pin + artifact
+  hash, so a receipt can never be transplanted to another envelope.
+
+ADAPTER_CONTRACT:
+  adapter.execute(envelope) -> dict with:
+    "artifact_text": str   -- the unit's output; written to the artifact file
+    "response": dict|None  -- the worker's structured response (sanitized;
+                              language-only by contract)
+    "elapsed_seconds": int|float >= 0 -- adapter-measured execution time
+  A malformed adapter result is a failed attempt ("adapter_malformed"),
+  never a guess.
+
+DISPATCH_CLIENT: the compute-level dispatch module (../dispatch.py) is the
+default; tests inject a fake. Like allocate.py's govern_fn, it is an
+injectable dependency, not a hard import at call time.
+
+Spec: ~/workspace/batch-compile/SPEC/12-implementation-backlog.md PIPE-005.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import types
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_COMPUTE_DIR = Path(__file__).resolve().parent.parent
+if str(_COMPUTE_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMPUTE_DIR))
+import dispatch as _dispatch_module  # noqa: E402  (compute/dispatch.py, kept)
+
+try:  # package import (pipeline.worker)
+    from .prompts import (
+        DEFAULT_PROMPT_ID,
+        pin as _pin_prompt,
+    )
+except ImportError:  # top-level import (tests run inside pipeline/)
+    from prompts import (
+        DEFAULT_PROMPT_ID,
+        pin as _pin_prompt,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Canonical identity
+# ---------------------------------------------------------------------------
+
+SCHEMA_NS = "lucidota-sched/1"
+ASSIGNMENT_SCHEMA = "lucidota-sched/1#worker-assignment-envelope"
+ATTEMPT_SCHEMA = "lucidota-sched/1#attempt-record"
+RECEIPT_SCHEMA = "lucidota-sched/1#worker-attempt-receipt"
+
+TIERS = (1, 2, 3)  # no fourth tier
+
+#: Deterministic timeout fallback (seconds) when neither the envelope nor
+#: the allocation pins one. Documented, fixed, never wall-clock-derived.
+WORKER_TIMEOUT_SECONDS = 300
+
+#: Upper bound on artifact text. Rejected, never truncated.
+MAX_ARTIFACT_CHARS = 1_000_000
+
+_I64_MIN = -(2 ** 63)
+_I64_MAX = 2 ** 63 - 1
+
+#: Refs a Tier-3 envelope may carry without being an out-of-allowlist leak.
+#: A T3 unit performs with supplied context alone: the objective, the
+#: development rules, and itself. Refs naming other goals are dropped and
+#: recorded in "dropped_refs" (reported, never silently truncated).
+T3_ALLOWLIST = frozenset({"objective", "development_rules"})
+
+
+def _check_i64(name: str, value: int) -> int:
+    """XIMPL-2 guard: integer fields are signed 64-bit only."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{name} must be an i64 integer, got {type(value).__name__}")
+    if not (_I64_MIN <= value <= _I64_MAX):
+        raise ValueError(f"{name}={value} outside i64 range (XIMPL-2 guard)")
+    return value
+
+
+def _check_tier(tier: Any) -> int:
+    tier = _check_i64("tier", tier)
+    if tier not in TIERS:
+        raise WorkerError(f"tier {tier} rejected: no fourth tier")
+    return tier
+
+
+# ---------------------------------------------------------------------------
+# Response sanitization (mirrors AiProposal::sanitize vocabulary)
+# ---------------------------------------------------------------------------
+
+#: Forbidden worker-response fields -> named violations. The first four are
+#: verbatim the authority-bearing fields rejected by
+#: indy-reads/src/governor.rs AiProposal::sanitize (authority, verified,
+#: execute, claim_status); the rest are the pipeline-scoped extensions of
+#: the same rule: a worker response can never self-accept, raise its own
+#: budget, authorize a tool, or change policy.
+FORBIDDEN_RESPONSE_FIELDS: dict[str, str] = {
+    "authority": "authority",            # claims authority
+    "verified": "verified",              # self-verification / self-accept
+    "execute": "execute",                # self-execution / tool authorization
+    "claim_status": "claim_status",      # self-declared claim status
+    "self_accept": "self_accept",        # self-acceptance of own output
+    "budget_raise": "budget_raise",      # raise its own budget
+    "quota_override": "quota_override",  # raise its own budget (quota channel)
+    "tool_authorize": "tool_authorize",  # authorize a tool
+    "policy_change": "policy_change",    # change policy
+    "timeout_override": "timeout_override",  # change its own deadline (policy)
+}
+
+
+class WorkerError(ValueError):
+    """Base error for worker contract violations."""
+
+
+class WorkerResponseRejected(WorkerError):
+    """A worker response carried forbidden fields. Named violations attached."""
+
+    def __init__(self, violations: list[str]) -> None:
+        self.violations = list(violations)
+        super().__init__(
+            "worker response rejected: "
+            + ", ".join(f"forbidden field ({v})" for v in violations)
+        )
+
+
+def validate_response(response: Any) -> list[str]:
+    """Return the named violations for a worker response (empty = clean).
+
+    Presence of a forbidden field with a non-None value is a violation.
+    A non-dict response is itself a violation ("malformed_response").
+    """
+    if response is None:
+        return []
+    if not isinstance(response, dict):
+        return ["malformed_response"]
+    return [
+        violation
+        for field_name, violation in FORBIDDEN_RESPONSE_FIELDS.items()
+        if response.get(field_name) is not None
+    ]
+
+
+def sanitize_or_reject(response: Any) -> None:
+    """Fail-closed: raise WorkerResponseRejected naming every violation."""
+    violations = validate_response(response)
+    if violations:
+        raise WorkerResponseRejected(violations)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic ids + sealing
+# ---------------------------------------------------------------------------
+
+def _canonical(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def envelope_sha256(envelope: dict) -> str:
+    """Content hash of an envelope (canonical JSON). The seal."""
+    return hashlib.sha256(_canonical(envelope)).hexdigest()
+
+
+def _new_id(prefix: str, *parts: str) -> str:
+    return prefix + "-" + hashlib.sha256(
+        "|".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def ref_count(envelope: dict) -> int:
+    """Count of context references carried by an envelope.
+
+    T3: included context_refs + referenced goals.
+    T2: goal_ns + t3_result_refs + shared_context_refs.
+    T1: full_checklist + tier2_result_refs + evidence_refs + 3
+        (objective, specs_ref, constraints_ref).
+    """
+    scope = envelope.get("context_scope") or {}
+    tier = envelope.get("tier")
+    if tier == 3:
+        item = scope.get("item") or {}
+        return len(item.get("context_refs") or []) + len(
+            envelope.get("referenced_goals") or [])
+    if tier == 2:
+        return (len(scope.get("goal_ns") or [])
+                + len(scope.get("t3_result_refs") or [])
+                + len(scope.get("shared_context_refs") or []))
+    if tier == 1:
+        return (len(scope.get("full_checklist") or [])
+                + len(scope.get("tier2_result_refs") or [])
+                + len(scope.get("evidence_refs") or []) + 3)
+    raise WorkerError(f"ref_count: unknown tier {tier!r}")
+
+
+def _pin_tuple(prompt_ref: dict | None) -> tuple[str, str, str]:
+    """Normalize a prompt pin to (prompt_id, version, sha256)."""
+    if prompt_ref is None:
+        version, sha = _pin_prompt(DEFAULT_PROMPT_ID)
+        return (DEFAULT_PROMPT_ID, version, sha)
+    return (str(prompt_ref["prompt_id"]), str(prompt_ref["version"]),
+            str(prompt_ref["sha256"]))
+
+
+# ---------------------------------------------------------------------------
+# Tier envelopes
+# ---------------------------------------------------------------------------
+
+def t3_envelope(unit: dict, prompt_text: str) -> dict:
+    """Build the Tier-3 worker envelope: ONE numbered goal.
+
+    The envelope carries the unit's pinned prompt_ref (distributed, never
+    authored here) plus the registry-resolved prompt text. Context is
+    restricted to the T3 allowlist (objective, development_rules, the goal
+    itself); refs naming other goals are dropped and recorded in
+    "dropped_refs" -- reported, never silently truncated. Any ref outside
+    the allowlist that is NOT a goal ref is a hard error (fail-closed).
+    """
+    prompt_ref = unit.get("prompt_ref")
+    if not isinstance(prompt_ref, dict) or not prompt_ref.get("prompt_id"):
+        raise WorkerError(
+            f"t3_envelope: unit {unit.get('unit_id', '?')} has no pinned "
+            f"prompt_ref (PIPE-001 wiring required)")
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkerError("t3_envelope: prompt_text must be a non-empty string")
+    goal_n = _check_i64("goal_n", unit.get("goal_n"))
+    goal_ref = str(unit.get("goal_ref") or goal_n)
+    own_refs = {f"goal:{goal_n}", goal_ref}
+    included: list[str] = []
+    dropped: list[str] = []
+    for ref in (unit.get("inputs") or {}).get("context_refs") or []:
+        ref = str(ref)
+        if ref in T3_ALLOWLIST or ref in own_refs:
+            included.append(ref)
+        elif ref.startswith("goal:") or ref.isdigit():
+            dropped.append(ref)  # other goal's ref: not this tier's context
+        else:
+            raise WorkerError(
+                f"t3_envelope: out-of-allowlist ref {ref!r} on unit "
+                f"{unit.get('unit_id', '?')} (fail-closed)")
+    pid, pver, psha = _pin_tuple(prompt_ref)
+    envelope = {
+        "schema": ASSIGNMENT_SCHEMA,
+        "tier": 3,
+        "unit_ref": unit.get("unit_id"),
+        "work_order_id": unit.get("work_order_id") or "",
+        "prompt_ref": {"prompt_id": pid, "version": pver, "sha256": psha},
+        "prompt_text": prompt_text,
+        "context_scope": {
+            "item": {
+                "goal_n": goal_n,
+                "goal_ref": goal_ref,
+                "title": (unit.get("inputs") or {}).get("title"),
+                "body": (unit.get("inputs") or {}).get("body"),
+                "context_refs": included,
+            },
+            "output_spec": unit.get("output"),
+            "completion_condition": unit.get("completion"),
+        },
+        "referenced_goals": [goal_ref],
+        "dropped_refs": dropped,
+    }
+    envelope["envelope_id"] = _new_id("wre", "t3", envelope["unit_ref"] or "",
+                                      psha)
+    return envelope
+
+
+def t2_envelope(bundle: dict, t3_results: dict, prompt_text: str,
+                prompt_ref: dict | None = None) -> dict:
+    """Build the Tier-2 worker envelope: a group of goals + T3 results.
+
+    Broader than T3: group items, every T3 result the bundle depends on,
+    and the shared context. t3_results keys must be a subset of the
+    bundle's t3_result_refs (fail-closed).
+    """
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkerError("t2_envelope: prompt_text must be a non-empty string")
+    if not isinstance(t3_results, dict):
+        raise WorkerError("t2_envelope: t3_results must be a mapping")
+    allowed = set(bundle.get("t3_result_refs") or [])
+    unknown = sorted(set(t3_results) - allowed)
+    if unknown:
+        raise WorkerError(
+            f"t2_envelope: t3_results carry refs outside the bundle's "
+            f"t3_result_refs: {unknown} (fail-closed)")
+    pid, pver, psha = _pin_tuple(prompt_ref)
+    envelope = {
+        "schema": ASSIGNMENT_SCHEMA,
+        "tier": 2,
+        "bundle_ref": bundle.get("bundle_id"),
+        "work_order_id": bundle.get("work_order_id") or "",
+        "prompt_ref": {"prompt_id": pid, "version": pver, "sha256": psha},
+        "prompt_text": prompt_text,
+        "context_scope": {
+            "group_id": bundle.get("group_id"),
+            "goal_ns": sorted(bundle.get("goal_ns") or []),
+            "t3_result_refs": sorted(allowed),
+            "t3_results": {k: t3_results[k] for k in sorted(t3_results)},
+            "shared_context_refs": sorted(bundle.get("shared_context_refs") or []),
+            "completion_condition": bundle.get("completion"),
+        },
+    }
+    envelope["envelope_id"] = _new_id("wre", "t2", envelope["bundle_ref"] or "",
+                                      psha)
+    return envelope
+
+
+def t1_envelope(kit: dict, prompt_text: str,
+                prompt_ref: dict | None = None) -> dict:
+    """Build the Tier-1 worker envelope: the entire work order.
+
+    Broadest: full checklist + objective + specs/constraints + Tier-2
+    results + evidence. A worker never assembles this; the allocator does
+    (allocate.assemble_t1_kit) and this function only wraps it for dispatch.
+    """
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkerError("t1_envelope: prompt_text must be a non-empty string")
+    scope = kit.get("context_scope") or {}
+    pid, pver, psha = _pin_tuple(prompt_ref)
+    envelope = {
+        "schema": ASSIGNMENT_SCHEMA,
+        "tier": 1,
+        "kit_ref": kit.get("assignment_id") or kit.get("task_id") or "",
+        "work_order_id": kit.get("work_order_id") or "",
+        "prompt_ref": {"prompt_id": pid, "version": pver, "sha256": psha},
+        "prompt_text": prompt_text,
+        "context_scope": {
+            "full_checklist": list(scope.get("full_checklist") or []),
+            "objective": scope.get("objective"),
+            "specs_ref": scope.get("specs_ref"),
+            "constraints_ref": scope.get("constraints_ref"),
+            "tier2_result_refs": list(scope.get("tier2_result_refs") or []),
+            "evidence_refs": list(scope.get("evidence_refs") or []),
+            "completion_condition": kit.get("completion_condition"),
+        },
+    }
+    envelope["envelope_id"] = _new_id("wre", "t1", envelope["kit_ref"] or "",
+                                      psha)
+    return envelope
+
+
+# ---------------------------------------------------------------------------
+# Attempt record
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AttemptRecord:
+    """lucidota-sched/1#attempt-record (03-schemas.md sec 6) + envelope seal.
+
+    Additive "receipt" field (sec 0.1): the envelope-sealed receipt every
+    attempt emits, binding envelope_sha256 + prompt pin + artifact hash.
+    check_result_ref is None until the PIPE-007 check ops produce checks.
+    """
+
+    task_id: str
+    tier: int
+    attempt: int
+    allocation_ref: str
+    artifact_ref: str
+    check_result_ref: str | None
+    terminal_state: str  # completed | failed | timeout
+    receipt: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "schema": ATTEMPT_SCHEMA,
+            "task_id": self.task_id,
+            "tier": self.tier,
+            "attempt": self.attempt,
+            "allocation_ref": self.allocation_ref,
+            "artifact_ref": self.artifact_ref,
+            "check_result_ref": self.check_result_ref,
+            "terminal_state": self.terminal_state,
+            "receipt": dict(self.receipt),
+        }
+
+
+# ---------------------------------------------------------------------------
+# run_unit
+# ---------------------------------------------------------------------------
+
+def _resolve_timeout(envelope: dict, allocation: dict,
+                     override: int | None) -> int:
+    """Deterministic timeout (seconds): override > envelope > allocation > default."""
+    for source in (override,
+                   (envelope or {}).get("timeout_seconds"),
+                   (allocation or {}).get("timeout_seconds")):
+        if source is not None:
+            value = _check_i64("timeout_seconds", source)
+            if value <= 0:
+                raise WorkerError(
+                    f"timeout_seconds={value} rejected: must be positive")
+            return value
+    return WORKER_TIMEOUT_SECONDS
+
+
+def _decision_for(allocation: dict) -> types.SimpleNamespace:
+    provider = allocation.get("provider") or "unknown"
+    model = allocation.get("model") or "unknown"
+    return types.SimpleNamespace(
+        decision_hash=allocation.get("governor_receipt_ref")
+        or _new_id("dec", str(allocation.get("task_id"))),
+        chosen_source=f"{provider}/{model}",
+    )
+
+
+def run_unit(envelope: dict, allocation: dict, adapter,
+             *, attempt_index: int = 0,
+             timeout_seconds: int | None = None,
+             artifact_dir: str | Path | None = None,
+             dispatch_client: Any = None,
+             now_fn=None) -> AttemptRecord:
+    """Execute one unit through a supervised dispatch. Returns an AttemptRecord.
+
+    Thin wrapper, no judgment:
+      envelope -> dispatch.create_dispatch -> adapter.execute() ->
+      artifact + envelope-sealed receipt ->
+      dispatch.complete_dispatch / dispatch.fail_dispatch.
+
+    The tier is recorded on the attempt from the envelope. Every path --
+    completed, failed, timed-out, or rejected response -- emits an
+    envelope-sealed receipt; a timed-out or rejected attempt is recorded
+    via fail_dispatch, never silently dropped.
+    """
+    disp = dispatch_client if dispatch_client is not None else _dispatch_module
+    tier = _check_tier((envelope or {}).get("tier"))
+    alloc_tier = allocation.get("tier")
+    if alloc_tier is not None and _check_tier(alloc_tier) != tier:
+        raise WorkerError(
+            f"run_unit: envelope tier={tier} != allocation tier={alloc_tier}")
+    attempt_index = _check_i64("attempt_index", attempt_index)
+    if attempt_index < 0:
+        raise WorkerError("attempt_index must be >= 0")
+    timeout = _resolve_timeout(envelope, allocation, timeout_seconds)
+
+    task_id = str(allocation.get("task_id") or "")
+    if not task_id:
+        raise WorkerError("run_unit: allocation missing task_id")
+    envelope_id = str(envelope.get("envelope_id") or "")
+    if not envelope_id:
+        raise WorkerError("run_unit: envelope missing envelope_id")
+    attempt_id = _new_id("att", task_id, str(tier), envelope_id,
+                         str(attempt_index))
+    seal = envelope_sha256(envelope)
+    pref = envelope.get("prompt_ref") or {}
+    pin_tuple = (str(pref.get("prompt_id") or DEFAULT_PROMPT_ID),
+                 str(pref.get("version") or ""),
+                 str(pref.get("sha256") or ""))
+
+    now = now_fn() if now_fn is not None else datetime.now(timezone.utc).isoformat()
+
+    def seal_receipt(terminal_state: str, artifact_path: str,
+                     artifact_sha: str, failure_reason: str | None,
+                     dispatch_receipt: dict | None) -> dict:
+        return {
+            "schema": RECEIPT_SCHEMA,
+            "receipt_id": _new_id("wrc", attempt_id, seal, terminal_state),
+            "task_id": task_id,
+            "tier": tier,
+            "attempt": attempt_index,
+            "attempt_id": attempt_id,
+            "envelope_id": envelope_id,
+            "envelope_sha256": seal,
+            "prompt_ref": {"prompt_id": pin_tuple[0], "version": pin_tuple[1],
+                           "sha256": pin_tuple[2]},
+            "artifact_ref": artifact_path,
+            "artifact_sha256": artifact_sha,
+            "terminal_state": terminal_state,
+            "failure_reason": failure_reason,
+            "dispatch_receipt": dispatch_receipt,
+            "recorded_at": now,
+        }
+
+    def fail(reason: str, violations: list[str] | None = None) -> AttemptRecord:
+        disp.fail_dispatch(dispatch_id, reason)
+        receipt = seal_receipt("timeout" if reason.startswith("timeout:") else "failed",
+                               "", "", reason, None)
+        if violations:
+            receipt["violations"] = list(violations)
+        return AttemptRecord(
+            task_id=task_id, tier=tier, attempt=attempt_index,
+            allocation_ref=str(allocation.get("unit_ref") or task_id),
+            artifact_ref="", check_result_ref=None,
+            terminal_state=receipt["terminal_state"], receipt=receipt)
+
+    # ---- supervised dispatch ----
+    decision = _decision_for(allocation)
+    expected_artifact = str((artifact_dir or
+                             Path(__file__).parent / "worker-artifacts")
+                            / f"{attempt_id}.artifact.md")
+    record = disp.create_dispatch(
+        decision, task_id=task_id, expected_artifact=expected_artifact,
+        deadline_seconds=timeout,
+        source=f"pipeline-worker/t{tier}")
+    dispatch_id = record.dispatch_id
+    try:
+        disp.mark_executing(dispatch_id)
+    except Exception:
+        pass  # fake clients may not implement the full lifecycle
+
+    # ---- execute (fake adapters in tests; 0 provider calls) ----
+    result = adapter.execute(envelope)
+    if not isinstance(result, dict):
+        return fail(f"adapter_malformed: execute() returned "
+                    f"{type(result).__name__}, not a mapping")
+    elapsed = result.get("elapsed_seconds")
+    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
+        return fail("adapter_malformed: elapsed_seconds must be a number")
+    if elapsed < 0:
+        return fail("adapter_malformed: elapsed_seconds must be >= 0")
+
+    # ---- deterministic timeout (before sanitization: a late response is
+    # ---- a timeout first, whatever it smuggled) ----
+    if elapsed > timeout:
+        return fail(
+            f"timeout: elapsed {elapsed}s exceeded timeout_seconds={timeout}")
+
+    # ---- response sanitization (fail-closed, named violations) ----
+    try:
+        sanitize_or_reject(result.get("response"))
+    except WorkerResponseRejected as exc:
+        return fail(f"response_rejected: {exc}", violations=exc.violations)
+
+    artifact_text = result.get("artifact_text")
+    if not isinstance(artifact_text, str) or not artifact_text:
+        return fail("adapter_malformed: artifact_text must be a non-empty string")
+    _check_i64("artifact_chars", len(artifact_text))
+    if len(artifact_text) > MAX_ARTIFACT_CHARS:
+        return fail(f"artifact too large: {len(artifact_text)} chars "
+                    f"(rejected, not truncated)")
+
+    # ---- artifact + envelope-sealed receipt -> completion ----
+    artifact_path = Path(expected_artifact)
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact_path.write_bytes(artifact_text.encode("utf-8"))
+    artifact_sha = hashlib.sha256(artifact_text.encode("utf-8")).hexdigest()
+    verification = {
+        "envelope_id": envelope_id,
+        "envelope_sha256": seal,
+        "prompt_ref": {"prompt_id": pin_tuple[0], "version": pin_tuple[1],
+                       "sha256": pin_tuple[2]},
+        "violations": [],
+    }
+    dispatch_receipt = disp.complete_dispatch(
+        dispatch_id, str(artifact_path), verification=verification)
+    receipt = seal_receipt("completed", str(artifact_path), artifact_sha,
+                           None, dispatch_receipt)
+    return AttemptRecord(
+        task_id=task_id, tier=tier, attempt=attempt_index,
+        allocation_ref=str(allocation.get("unit_ref") or task_id),
+        artifact_ref=str(artifact_path), check_result_ref=None,
+        terminal_state="completed", receipt=receipt)
