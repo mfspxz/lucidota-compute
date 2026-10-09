@@ -152,12 +152,15 @@ _I64_MAX = 2 ** 63 - 1
 
 _RE_OBJECTIVE = re.compile(r"^Objective:(.*)$")
 _RE_RULES_HEADER = re.compile(r"^Development rules:\s*$")
-_RE_GOAL = re.compile(r"^Goal\s+(\d+)\s*(?:\[([^\]]*)\])?\s*:\s*(.*)$")
+# NOTE (cycle 6B, C6B-003): the pre-fix pattern had TWO competing \s*
+# around the optional [type] group -- (\d+)\s*(?:\[...\])?\s*: -- which is
+# quadratic on hostile input ("Goal 1" + 20KB spaces took 0.75s; 10MB
+# would never finish). The \s* now lives INSIDE the optional group, so a
+# space run is consumed exactly once: linear. The accepted language is
+# unchanged (verified by differential test redteam_cycle6b_test.py).
+_RE_GOAL = re.compile(r"^Goal\s+(\d+)(?:\s*\[([^\]]*)\])?\s*:\s*(.*)$")
 _RE_GOAL_LIKE = re.compile(r"^Goal(?:\s|$)")  # malformed-header detector
 _RE_RULE_LINE = re.compile(r"^\s*-\s+(.*)$")
-_RE_DEPENDS = re.compile(r"^Depends-On:\s*(.*)$")
-_RE_GROUP = re.compile(r"^Group:\s*(.*)$")
-_RE_DONEWHEN = re.compile(r"^Done-When:\s*(.*)$")
 _RE_TRAILER_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:")
 _RE_HEADER_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.\-]*:$")
 _RE_TYPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -169,6 +172,47 @@ _RE_RFC3339 = re.compile(
 
 _TRAILERS = ("Depends-On", "Group", "Done-When")
 _MANIFEST_GOAL_FIELDS = ("depends_on", "group", "done_when")
+
+# ---------------------------------------------------------------------------
+# Error-message hygiene (cycle 6B, C6B-004)
+# ---------------------------------------------------------------------------
+
+_ERR_ECHO_CHARS = 80
+
+
+def _clip_echo(value: str, limit: int = _ERR_ECHO_CHARS) -> str:
+    """Truncate hostile input echoed into an error string.
+
+    A 10MB hostile line must not produce a 10MB error string. The first
+    80 chars still name the offending construct; the remainder is cut with
+    a marker. Short values (the entire pre-existing battery) pass through
+    byte-identical, so no locked message changes.
+    """
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "[...truncated]"
+
+
+def _goal_tag(n: object) -> str:
+    """'goal <n>:' error prefix with a hostile n clipped.
+
+    validate_parsed takes arbitrary dicts; a 10MB string as n must not
+    become a 10MB error prefix. Short values pass through unchanged.
+    """
+    return "goal " + _clip_echo(str(n)) + ":"
+
+
+def _trailer_value(stripped: str) -> str:
+    """Value after the first ':' of a trailer line.
+
+    The caller matched _RE_TRAILER_KEY, so a ':' is guaranteed and this
+    can never raise. (Cycle 6B, C6B-001: the old code re-matched with
+    _RE_GROUP/_RE_DONEWHEN -- which require the colon immediately after
+    the key -- and crashed with AttributeError on 'Group : x', i.e. a
+    space before the colon. A space before the colon is now accepted as
+    the same trailer; empty/malformed values still get plain errors.)
+    """
+    return stripped.split(":", 1)[1].strip()
 
 
 # ---------------------------------------------------------------------------
@@ -259,14 +303,15 @@ def _check_type_id(type_id: str, n: int, known_types: Optional[frozenset],
     """Validate a goal type id. Returns the effective type (default generic)."""
     effective = type_id if type_id else DEFAULT_GOAL_TYPE
     if not _RE_TYPE_ID.match(effective):
-        errors.append(f"goal {n}: malformed type id {effective!r}")
+        errors.append(f"goal {n}: malformed type id {_clip_echo(effective)!r}")
         return effective
     if len(effective) > TYPE_ID_MAX_CHARS:
         errors.append(f"goal {n}: type id exceeds {TYPE_ID_MAX_CHARS} chars")
         return effective
     if known_types is not None and effective not in known_types \
             and effective != DEFAULT_GOAL_TYPE:
-        errors.append(f"goal {n}: unknown type {effective!r} (register it first)")
+        errors.append(
+            f"goal {n}: unknown type {_clip_echo(effective)!r} (register it first)")
     return effective
 
 
@@ -275,10 +320,12 @@ def _parse_depends_on(raw: str, n: int, errors: List[str]) -> List[int]:
     for part in raw.split(","):
         part = part.strip()
         if not part:
-            errors.append(f"goal {n}: malformed depends-on value {raw!r}")
+            errors.append(
+                f"goal {n}: malformed depends-on value {_clip_echo(raw)!r}")
             continue
         if not re.fullmatch(r"\d+", part):
-            errors.append(f"goal {n}: malformed depends-on value {part!r}")
+            errors.append(
+                f"goal {n}: malformed depends-on value {_clip_echo(part)!r}")
             continue
         if len(part) > 19:
             # Same i64 digit guard as goal numbers: int() on a >4300-digit
@@ -323,6 +370,12 @@ def parse_workorder(
     if not isinstance(text, str) or not text.strip():
         return None, ["workorder: empty input"]
 
+    # Cycle 6B, C6B-002: a lone surrogate makes text.encode("utf-8") raise
+    # on the success path below. Surrogates are not valid text input --
+    # fail closed with a plain error, never an escaped UnicodeEncodeError.
+    if re.search(r"[\ud800-\udfff]", text):
+        return None, ["workorder: lone surrogate in input (not valid UTF-8)"]
+
     lines = text.split("\n")
     idx = 0
     while idx < len(lines) and not lines[idx].strip():
@@ -346,7 +399,8 @@ def parse_workorder(
         if _RE_GOAL.match(line):
             break  # rules section missing; handled below
         if stripped and _RE_HEADER_LIKE.match(stripped):
-            errors.append(f"workorder: unknown section header {stripped!r}")
+            errors.append(
+                f"workorder: unknown section header {_clip_echo(stripped)!r}")
             idx += 1
             continue
         objective_lines.append(line)
@@ -379,16 +433,19 @@ def parse_workorder(
             if _RE_GOAL.match(line):
                 break
             if _RE_GOAL_LIKE.match(line):
-                errors.append(f"workorder: malformed goal header {stripped!r}")
+                errors.append(
+                    f"workorder: malformed goal header {_clip_echo(stripped)!r}")
                 idx += 1
                 continue
             if stripped and _RE_HEADER_LIKE.match(stripped):
-                errors.append(f"workorder: unknown section header {stripped!r}")
+                errors.append(
+                    f"workorder: unknown section header {_clip_echo(stripped)!r}")
                 idx += 1
                 continue
             rm = _RE_RULE_LINE.match(line)
             if rm is None:
-                errors.append(f"workorder: malformed rule line {stripped!r}")
+                errors.append(
+                    f"workorder: malformed rule line {_clip_echo(stripped)!r}")
                 idx += 1
                 continue
             rule = rm.group(1).strip()
@@ -443,7 +500,8 @@ def parse_workorder(
             current = _GoalDraft(n, type_id, title)
             continue
         if _RE_GOAL_LIKE.match(line):
-            errors.append(f"workorder: malformed goal header {stripped!r}")
+            errors.append(
+                f"workorder: malformed goal header {_clip_echo(stripped)!r}")
             continue
         # NOTE: `current` cannot be None here. The rules loop breaks only on
         # a _RE_GOAL match without consuming it, so the goals loop always
@@ -457,25 +515,24 @@ def parse_workorder(
             key = tm.group(1)
             if key not in _TRAILERS:
                 errors.append(
-                    f"goal {current.n}: unknown trailer key {key!r}")
+                    f"goal {current.n}: unknown trailer key {_clip_echo(key)!r}")
                 continue
             if key in current.trailers_seen:
                 errors.append(
-                    f"goal {current.n}: duplicate trailer {key!r}")
+                    f"goal {current.n}: duplicate trailer {_clip_echo(key)!r}")
                 continue
             current.trailers_seen.add(key)
             if key == "Depends-On":
-                dm = _RE_DEPENDS.match(stripped)
                 current.depends_on = _parse_depends_on(
-                    dm.group(1) if dm else "", current.n, errors)
+                    _trailer_value(stripped), current.n, errors)
             elif key == "Group":
-                gv = _RE_GROUP.match(stripped).group(1).strip()  # type: ignore[union-attr]
+                gv = _trailer_value(stripped)
                 if not gv:
                     errors.append(f"goal {current.n}: empty group id")
                 else:
                     current.group = gv
             else:  # Done-When
-                dw = _RE_DONEWHEN.match(stripped).group(1).strip()  # type: ignore[union-attr]
+                dw = _trailer_value(stripped)
                 if not dw:
                     errors.append(f"goal {current.n}: empty done-when")
                 else:
@@ -563,7 +620,8 @@ def _apply_manifest(manifest: Dict[str, Any], drafts: List[_GoalDraft],
         return
     for top_key in manifest:
         if top_key != "goals":
-            errors.append(f"workorder: manifest has unknown field {top_key!r}")
+            errors.append(
+                f"workorder: manifest has unknown field {_clip_echo(str(top_key))!r}")
     goals_m = manifest.get("goals", {})
     if not isinstance(goals_m, dict):
         errors.append("workorder: malformed manifest goals (not a mapping)")
@@ -573,7 +631,9 @@ def _apply_manifest(manifest: Dict[str, Any], drafts: List[_GoalDraft],
         try:
             n = int(str(raw_key))
         except (TypeError, ValueError):
-            errors.append(f"workorder: malformed manifest goal key {raw_key!r}")
+            errors.append(
+                "workorder: malformed manifest goal key "
+                f"{_clip_echo(str(raw_key))!r}")
             continue
         if n not in by_n:
             errors.append(f"workorder: manifest references unknown goal {n}")
@@ -585,7 +645,8 @@ def _apply_manifest(manifest: Dict[str, Any], drafts: List[_GoalDraft],
         for fkey in spec:
             if fkey not in _MANIFEST_GOAL_FIELDS:
                 errors.append(
-                    f"workorder: manifest has unknown field {fkey!r} for goal {n}")
+                    "workorder: manifest has unknown field "
+                    f"{_clip_echo(str(fkey))!r} for goal {n}")
         if "depends_on" in spec:
             mv = spec["depends_on"]
             if not isinstance(mv, list) or any(
@@ -642,7 +703,8 @@ def _validate_typed_work_order(record: Dict[str, Any], errors: List[str]) -> Non
     allowed = set(ALLOWED_FIELDS["typed-work-order"])
     for f in record:
         if f not in allowed:
-            errors.append(f"workorder: unknown field {f!r}")
+            errors.append(
+                f"workorder: unknown field {_clip_echo(str(f))!r}")
     for f in REQUIRED_FIELDS["typed-work-order"]:
         if f not in record:
             errors.append(f"workorder: missing field {f!r}")
@@ -650,11 +712,13 @@ def _validate_typed_work_order(record: Dict[str, Any], errors: List[str]) -> Non
         return
 
     if record["schema"] != SCHEMA_ID:
-        errors.append(f"workorder: unknown schema {record['schema']!r}")
+        errors.append(
+            f"workorder: unknown schema {_clip_echo(str(record['schema']))!r}")
     if not isinstance(record["work_order_id"], str) or not _RE_WO_ID.match(
             record["work_order_id"]):
         errors.append(
-            f"workorder: malformed work_order_id {record['work_order_id']!r}")
+            "workorder: malformed work_order_id "
+            f"{_clip_echo(str(record['work_order_id']))!r}")
     obj = record["objective"]
     if not _is_nonempty_str(obj):
         errors.append("workorder: empty objective")
@@ -691,12 +755,13 @@ def _validate_typed_work_order(record: Dict[str, Any], errors: List[str]) -> Non
         for g in goals:
             if not isinstance(g, dict):
                 continue
+            gtag = _goal_tag(g.get("n"))
             for dep in g.get("depends_on", []) or []:
                 if dep == g.get("n"):
-                    errors.append(f"goal {g.get('n')}: depends-on itself")
+                    errors.append(f"{gtag} depends-on itself")
                 elif dep not in numset:
                     errors.append(
-                        f"goal {g.get('n')}: depends-on unknown goal {dep}")
+                        f"{gtag} depends-on unknown goal {_clip_echo(str(dep))}")
 
 
 def _validate_goal(g: Any, errors: List[str]) -> None:
@@ -706,29 +771,31 @@ def _validate_goal(g: Any, errors: List[str]) -> None:
     allowed = set(ALLOWED_FIELDS["goal"])
     for f in g:
         if f not in allowed:
-            errors.append(f"goal {g.get('n', '?')}: unknown field {f!r}")
+            errors.append(
+                f"{_goal_tag(g.get('n', '?'))} unknown field {_clip_echo(str(f))!r}")
     for f in REQUIRED_FIELDS["goal"]:
         if f not in g:
-            errors.append(f"goal {g.get('n', '?')}: missing field {f!r}")
+            errors.append(f"{_goal_tag(g.get('n', '?'))} missing field {f!r}")
     n = g.get("n")
+    tag = _goal_tag(n)
     if not _is_i64(n) or n < 1:
-        errors.append(f"goal {n!r}: 'n' must be a positive i64")
+        errors.append(f"{tag} 'n' must be a positive i64")
     if not _is_nonempty_str(g.get("type")):
-        errors.append(f"goal {n}: empty type")
+        errors.append(f"{tag} empty type")
     if not isinstance(g.get("title"), str):
-        errors.append(f"goal {n}: title must be a string")
+        errors.append(f"{tag} title must be a string")
     body = g.get("body")
     if not isinstance(body, str):
-        errors.append(f"goal {n}: body must be a string")
+        errors.append(f"{tag} body must be a string")
     elif len(body) > GOAL_BODY_MAX_CHARS:
-        errors.append(f"goal {n}: body exceeds {GOAL_BODY_MAX_CHARS} chars")
+        errors.append(f"{tag} body exceeds {GOAL_BODY_MAX_CHARS} chars")
     deps = g.get("depends_on")
     if not isinstance(deps, list) or any(not _is_i64(d) or d < 1 for d in deps):
-        errors.append(f"goal {n}: depends_on must be a list of positive i64")
+        errors.append(f"{tag} depends_on must be a list of positive i64")
     for opt in ("group", "done_when"):
         v = g.get(opt)
         if v is not None and not isinstance(v, str):
-            errors.append(f"goal {n}: {opt} must be a string or null")
+            errors.append(f"{tag} {opt} must be a string or null")
 
 
 # ---------------------------------------------------------------------------
@@ -773,10 +840,11 @@ def validate_tiering(pw: Any) -> Tuple[bool, List[str]]:
                 continue
             for dep in g.get("depends_on", []) or []:
                 if dep == g.get("n"):
-                    errors.append(f"goal {g.get('n')}: depends-on itself")
+                    errors.append(f"{_goal_tag(g.get('n'))} depends-on itself")
                 elif dep not in numset:
                     errors.append(
-                        f"goal {g.get('n')}: depends-on unknown goal {dep}")
+                        f"{_goal_tag(g.get('n'))} depends-on unknown goal "
+                        f"{_clip_echo(str(dep))}")
     except Exception as exc:  # never leak
         return False, [f"workorder: validator failure ({type(exc).__name__})"]
     return (len(errors) == 0), errors

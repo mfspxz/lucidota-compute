@@ -93,6 +93,12 @@ WORKER_TIMEOUT_SECONDS = 300
 #: Upper bound on artifact text. Rejected, never truncated.
 MAX_ARTIFACT_CHARS = 1_000_000
 
+#: Suffix of every artifact file. The stem is the attempt_id, which is
+#: always "att-" + 12 hex chars, so the filename itself can never carry
+#: traversal, null bytes, or shell metacharacters. The directory is the
+#: only untrusted component (see _contained_artifact_path).
+_ARTIFACT_SUFFIX = ".artifact.md"
+
 _I64_MIN = -(2 ** 63)
 _I64_MAX = 2 ** 63 - 1
 
@@ -441,7 +447,14 @@ class AttemptRecord:
         {"running", "completed", "failed", "timeout", "dead_letter", "blocked"})
 
     def __post_init__(self) -> None:
-        if self.terminal_state not in self._TERMINAL_STATES:
+        # C6C-005: unhashable garbage (list/dict) must fail closed with the
+        # same ValueError as a wrong string, not a raw TypeError from the
+        # set-membership probe.
+        try:
+            valid = self.terminal_state in self._TERMINAL_STATES
+        except TypeError:
+            valid = False
+        if not valid:
             raise ValueError(
                 f"terminal_state {self.terminal_state!r} not in closed "
                 f"vocabulary {sorted(self._TERMINAL_STATES)}")
@@ -458,6 +471,44 @@ class AttemptRecord:
             "terminal_state": self.terminal_state,
             "receipt": dict(self.receipt),
         }
+
+
+# ---------------------------------------------------------------------------
+# Artifact write containment
+# ---------------------------------------------------------------------------
+
+def _contained_artifact_path(artifact_dir: str | Path | None,
+                             filename: str) -> Path:
+    """Resolve the artifact write path so it can never escape its directory.
+
+    The filename stem is always "att-" + 12 hex chars (see _new_id), so the
+    directory is the only untrusted component. Containment rules:
+      - the base is fully resolved first: ".." components collapse and a
+        caller-supplied symlink-to-outside becomes the (explicitly chosen)
+        real target -- the write then stays inside that resolved base,
+        never somewhere the caller did not name;
+      - a pre-planted symlink AT the target filename is refused outright:
+        the attempt_id is deterministic, so an attacker with filesystem
+        write access could otherwise plant "<attempt_id>.artifact.md" ->
+        /etc/cron.d/x and have the worker follow it out (C6C-004);
+      - after resolution the target's parent must equal the resolved base.
+    Fail-closed: WorkerError, raised before any dispatch is created.
+    TOCTOU on a symlink swapped in between check and write is accepted
+    residual (same class as cycle-5 R11).
+    """
+    base = (Path(artifact_dir) if artifact_dir is not None
+            else Path(__file__).parent / "worker-artifacts")
+    base_r = base.resolve()
+    target = base_r / filename
+    if target.is_symlink():
+        raise WorkerError(
+            f"artifact path {filename!r} is a symlink: refused "
+            f"(never follow symlinks out)")
+    resolved = target.resolve()
+    if resolved.parent != base_r:
+        raise WorkerError(
+            f"artifact path {filename!r} escapes artifact_dir: refused")
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -569,12 +620,15 @@ def run_unit(envelope: dict, allocation: dict, adapter,
             terminal_state=receipt["terminal_state"], receipt=receipt)
 
     # ---- supervised dispatch ----
+    # The artifact write path is resolved and containment-checked BEFORE
+    # any dispatch is minted: a hostile artifact_dir fails closed here
+    # (WorkerError), never mid-run. The filename stem is always the
+    # attempt_id ("att-" + 12 hex chars), so the directory is the only
+    # untrusted component (see _contained_artifact_path).
     decision = _decision_for(allocation)
-    _artifact_base = (Path(artifact_dir) if isinstance(artifact_dir, str)
-                      else (artifact_dir
-                            or Path(__file__).parent / "worker-artifacts"))
-    expected_artifact = str(
-        _artifact_base / f"{attempt_id}.artifact.md")
+    artifact_path = _contained_artifact_path(
+        artifact_dir, f"{attempt_id}{_ARTIFACT_SUFFIX}")
+    expected_artifact = str(artifact_path)
     record = disp.create_dispatch(
         decision, task_id=task_id, expected_artifact=expected_artifact,
         deadline_seconds=timeout,
@@ -634,12 +688,26 @@ def run_unit(envelope: dict, allocation: dict, adapter,
     if len(artifact_text) > MAX_ARTIFACT_CHARS:
         return fail(f"artifact too large: {len(artifact_text)} chars "
                     f"(rejected, not truncated)")
+    # C6C-001: a hostile str can carry lone surrogates, which .encode()
+    # rejects with a raw UnicodeEncodeError -- escaping run_unit with no
+    # sealed receipt and no fail_dispatch. Encode once, fail closed.
+    try:
+        artifact_bytes = artifact_text.encode("utf-8")
+    except UnicodeError as exc:
+        return fail(f"adapter_malformed: artifact_text not UTF-8 encodable: {exc}")
 
     # ---- artifact + envelope-sealed receipt -> completion ----
+    # C6C-002: mkdir/write_bytes can raise OSError (unwritable dir,
+    # ENOSPC, file-where-dir-expected): a failed attempt with a sealed
+    # receipt, never a raw escape. The path was containment-checked above;
+    # the try here covers only write-time filesystem failures.
     artifact_path = Path(expected_artifact)
-    artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    artifact_path.write_bytes(artifact_text.encode("utf-8"))
-    artifact_sha = hashlib.sha256(artifact_text.encode("utf-8")).hexdigest()
+    try:
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        artifact_path.write_bytes(artifact_bytes)
+    except OSError as exc:
+        return fail(f"artifact_write_error: {type(exc).__name__}: {exc}")
+    artifact_sha = hashlib.sha256(artifact_bytes).hexdigest()
     verification = {
         "envelope_id": envelope_id,
         "envelope_sha256": seal,
