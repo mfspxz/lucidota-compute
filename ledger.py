@@ -92,92 +92,10 @@ def _emit_envelope(rec: dict) -> dict:
         lk.close()
 
 
-FLOAT_TAG = "$float"
-
-
-def _encode_floats(obj):
-    """Recursively encode floats as tagged strings: float f -> {"$float": repr(f)}.
-
-    LEDGER-FLOAT-1 (2026-10-08): the envelope spec forbids floats absolutely
-    ("No floats, ever" — cross-implementation contract shared with the Rust
-    reference, RECEIPT-ENVELOPE.md), but TaskFeatures carries float fields
-    (precision_requirement etc.) and float values in extra/budget/cost.
-    record() used to crash in _emit_envelope with EnvelopeError.
-
-    Policy (decided 2026-10-08, ADR-FLOAT-1): canonical tagged encoding at
-    the record() boundary, BEFORE chaining, so the chained record and the
-    envelope payload are byte-identical and payload_hash covers exactly
-    what the ledger holds. repr() is the shortest round-trip form for IEEE
-    754 doubles, so decoding is exact. The tagged form (not a bare string)
-    keeps the encoding self-describing and unambiguous in arbitrary nests
-    like extra/cost, where the schema does not declare types.
-
-    Rejected alternative: rejection at record() time. Fail-closed, but it
-    would hard-fail the hot path — any real task with precision_requirement
-    > 0.0 could never be recorded. Encoding preserves the audit trail.
-
-    The envelope's own _reject_floats stays in place as backstop: if a raw
-    float ever reaches envelope.canonical, it still raises — the ledger is
-    asserting its encoding discipline, not relaxing the transport contract.
-    """
-    if isinstance(obj, float):
-        return {FLOAT_TAG: repr(obj)}
-    if isinstance(obj, dict):
-        return {k: _encode_floats(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_encode_floats(v) for v in obj]
-    return obj
-
-
-class FloatTagError(ValueError):
-    """Raised when a {"$float": s} dict cannot be decoded fail-closed.
-
-    NIH-FIND-3 (2026-10-08): the tagged encoding has no structural
-    collision guard — a legitimate payload dict {"$float": s} is
-    indistinguishable from an encoded float at the byte level. Decode
-    therefore validates strictly: s must parse as a float AND be
-    exactly repr(f). Anything else raises here instead of guessing.
-    """
-
-
-def _decode_floats(obj):
-    """Inverse of _encode_floats: {"$float": s} -> float(s), strictly.
-
-    Tag-collision guard (NIH-FIND-3): the tag fires only when s is the
-    exact repr() form _encode_floats would have emitted. A string that
-    float() parses but repr() never emits ("1e3", "  3.5 ") is not a
-    legitimate encoding and raises FloatTagError — as does a non-float
-    string ("not-a-float"), which previously escaped as a bare
-    ValueError from float().
-
-    Residual honest gap: a legitimate user payload whose string is
-    already repr-form, e.g. {"$float": "3.14"} meant as a dict, still
-    decodes to 3.14 — it is byte-identical to an encoded float and no
-    decode-side check can tell intent apart. Readers that need to
-    distinguish must escape such dicts before record() (see
-    ADR-FLOAT-1 amendment).
-    """
-    if isinstance(obj, dict):
-        if set(obj.keys()) == {FLOAT_TAG} and isinstance(obj[FLOAT_TAG], str):
-            s = obj[FLOAT_TAG]
-            try:
-                f = float(s)
-            except ValueError:
-                raise FloatTagError(
-                    f"ledger: $float tag value {s!r} does not parse as a "
-                    "float — refusing to guess (NIH-FIND-3 tag-collision guard)"
-                )
-            if repr(f) != s:
-                raise FloatTagError(
-                    f"ledger: $float tag value {s!r} is not repr-form "
-                    f"(repr() gives {repr(f)!r}) — refusing to guess "
-                    "(NIH-FIND-3 tag-collision guard)"
-                )
-            return f
-        return {k: _decode_floats(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_decode_floats(v) for v in obj]
-    return obj
+# Float codec lives in integrity.py (wave-37 pl-chained-parity-decisions moved
+# the LEDGER-FLOAT-1 encoding to the append_chained boundary so every chained
+# log is covered). Re-exported here for existing readers (ledger_float_tests).
+from integrity import FLOAT_TAG, FloatTagError, _decode_floats, _encode_floats
 
 
 def _has_visible_identity(value: object) -> bool:
@@ -225,7 +143,10 @@ def record(execution: Execution) -> dict:
             "ledger.record: output without input_ref — provenance unbound, "
             "rejected at ingest")
     rec = execution.to_dict()
-    rec = _encode_floats(rec)  # LEDGER-FLOAT-1: canonical float encoding
+    # Float encoding + i64 pin happen inside integrity.append_chained
+    # (wave-37: LEDGER-FLOAT-1 boundary moved to the chain so every chained
+    # log is covered). _encode_floats is idempotent; the chained record and
+    # the envelope payload stay byte-identical.
     rec = integrity.append_chained(LEDGER_PATH, rec)
     _emit_envelope(rec)
     return rec

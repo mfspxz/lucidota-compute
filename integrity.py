@@ -86,6 +86,117 @@ def _strip_meta(record: dict) -> dict:
     return {k: v for k, v in record.items() if not k.startswith(_META_PREFIX)}
 
 
+# ---------------------------------------------------------------------------
+# Float codec + i64 interop pin — enforced at the append_chained boundary.
+#
+# LEDGER-FLOAT-1 (2026-10-08, ADR-FLOAT-1) adopted the {"$float": repr(f)}
+# canonical encoding for floats. Wave-37 (pl-chained-parity-decisions) moved
+# the encoding from ledger.record()'s boundary to HERE so every chained log
+# (executions.jsonl AND falsification.jsonl) gets the same guarantee: no raw
+# float ever reaches the hash input, so every chained record is re-hashable
+# by the Rust reference (canon::canonical rejects floats outright).
+# Encoding (not rejection) preserves the audit trail for real float-valued
+# fields like precision_requirement — the rejected alternative.
+#
+# PL-REQ-019 / XIMPL-2: the Rust reference also rejects integers outside the
+# i64 range. _reject_out_of_range_ints enforces the same contract here,
+# fail-closed at the write boundary. Verification stays migration-aware
+# (verify_chain accepts whatever was validly chained under the rules at
+# write time) — history is never rewritten to satisfy a new rule.
+# ---------------------------------------------------------------------------
+
+FLOAT_TAG = "$float"
+
+
+def _encode_floats(obj):
+    """Recursively encode floats as tagged strings: float f -> {"$float": repr(f)}.
+
+    See the module note above (LEDGER-FLOAT-1 / ADR-FLOAT-1). repr() is the
+    shortest round-trip form for IEEE 754 doubles, so decoding is exact.
+    Idempotent: an already-encoded {"$float": s} dict passes through
+    unchanged (its value is a string, not a float).
+    """
+    if isinstance(obj, float):
+        return {FLOAT_TAG: repr(obj)}
+    if isinstance(obj, dict):
+        return {k: _encode_floats(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_encode_floats(v) for v in obj]
+    return obj
+
+
+class FloatTagError(ValueError):
+    """Raised when a {"$float": s} dict cannot be decoded fail-closed.
+
+    NIH-FIND-3 (2026-10-08): the tagged encoding has no structural
+    collision guard — a legitimate payload dict {"$float": s} is
+    indistinguishable from an encoded float at the byte level. Decode
+    therefore validates strictly: s must parse as a float AND be
+    exactly repr(f). Anything else raises here instead of guessing.
+    """
+
+
+def _decode_floats(obj):
+    """Inverse of _encode_floats: {"$float": s} -> float(s), strictly.
+
+    Tag-collision guard (NIH-FIND-3): the tag fires only when s is the
+    exact repr() form _encode_floats would have emitted. Anything else
+    raises FloatTagError instead of guessing. Residual honest gap: a
+    legitimate payload dict byte-identical to an encoded float still
+    decodes — no decode-side check can tell intent apart.
+    """
+    if isinstance(obj, dict):
+        if set(obj.keys()) == {FLOAT_TAG} and isinstance(obj[FLOAT_TAG], str):
+            s = obj[FLOAT_TAG]
+            try:
+                f = float(s)
+            except ValueError:
+                raise FloatTagError(
+                    f"integrity: $float tag value {s!r} does not parse as a "
+                    "float — refusing to guess (NIH-FIND-3 tag-collision guard)"
+                )
+            if repr(f) != s:
+                raise FloatTagError(
+                    f"integrity: $float tag value {s!r} is not repr-form "
+                    f"(repr() gives {repr(f)!r}) — refusing to guess "
+                    "(NIH-FIND-3 tag-collision guard)"
+                )
+            return f
+        return {k: _decode_floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_decode_floats(v) for v in obj]
+    return obj
+
+
+_I64MIN = -(2**63)
+_I64MAX = 2**63 - 1
+
+
+def _reject_out_of_range_ints(obj, where: str = "record"):
+    """Enforce the i64 interop contract (PL-REQ-019, XIMPL-2) on chained records.
+
+    The Rust reference (canon::canonical) rejects integers outside i64
+    range; chaining one here would produce a record the reference can never
+    re-hash. Fail-closed at the write boundary: raises ValueError, nothing
+    is chained. Wire-safe: the 2026-10-09 scan found zero out-of-range
+    integers in any existing chained log, so no history is affected.
+    """
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, int):
+        if obj < _I64MIN or obj > _I64MAX:
+            raise ValueError(
+                f"integrity: integer out of i64 interop range ({where}): "
+                f"{obj!r} — refusing to chain (PL-REQ-019/XIMPL-2)")
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _reject_out_of_range_ints(v, f"{where}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            _reject_out_of_range_ints(v, f"{where}[{i}]")
+
+
 def _record_hash(prev_hash: str, seq: int, record: dict) -> str:
     payload = f"{prev_hash}:{seq}:{_canonical(_strip_meta(record))}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -163,6 +274,14 @@ def append_chained(path: str | Path, record: dict) -> dict:
     """
     path = Path(path)
     rec = dict(record)
+    # Parity boundary (wave-37 pl-chained-parity-decisions): normalize BEFORE
+    # hashing so no chained record can diverge from the Rust reference.
+    # Floats -> {"$float": repr(f)} (LEDGER-FLOAT-1 policy, moved here from
+    # ledger.record() so falsification.jsonl is covered too); out-of-i64-range
+    # integers are rejected fail-closed (PL-REQ-019/XIMPL-2). Existing chained
+    # bytes are untouched — verify_chain stays migration-aware.
+    rec = _encode_floats(rec)
+    _reject_out_of_range_ints(rec)
     lock = _locked(path)
     try:
         chunks = _read_chunks(path)

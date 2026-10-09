@@ -212,6 +212,68 @@ ok, bad = verify_chain(p_mig)
 check("tampered legacy record rejected", not ok and bad == 1,
       f"ok={ok} bad={bad}")
 
+# 17 — wave-37 pl-chained-parity-decisions: the append_chained boundary
+# enforces Rust-parity normalization. Floats are encoded to the LEDGER-FLOAT-1
+# tagged form (no raw float ever reaches the hash input); integers outside
+# the i64 interop range (PL-REQ-019/XIMPL-2) are rejected fail-closed.
+p_pb = fresh_tmp()
+rec_f = append_chained(p_pb, {"score": 0.9, "nested": {"x": [1.5, -0.0]},
+                              "inf": float("inf")})
+line_f = p_pb.read_text().splitlines()[-1]
+parsed_f = json.loads(line_f)
+
+
+def _has_float(o):
+    if isinstance(o, float):
+        return True
+    if isinstance(o, dict):
+        return any(_has_float(v) for v in o.values())
+    if isinstance(o, list):
+        return any(_has_float(v) for v in o)
+    return False
+
+
+check("append_chained encodes floats (no raw float on the wire)",
+      '"$float"' in line_f and not _has_float(parsed_f), line_f[:80])
+check("encoded float round-trips via _decode_floats",
+      integrity._decode_floats({"$float": "0.9"}) == 0.9)
+stripped = integrity._strip_meta(json.loads(line_f))
+check("chained float record has no Python-float values",
+      not any(isinstance(v, float) for v in json.dumps(stripped)),
+      "")
+ok, bad = verify_chain(p_pb)
+check("float-encoded record verifies", ok and bad == -1, f"ok={ok} bad={bad}")
+
+# i64 pin: in-range boundaries chain fine; out-of-range raises, nothing chained
+p_pi = fresh_tmp()
+append_chained(p_pi, {"i": 2**63 - 1, "j": -(2**63)})
+check("i64 boundaries chain", True, "")
+n_before = len(p_pi.read_text().splitlines())
+for bad_int, label in [(2**63, "2^63"), (2**64 - 1, "u64max"),
+                       (2**100, "2^100"), (-(2**63) - 1, "-2^63-1")]:
+    try:
+        append_chained(p_pi, {"i": bad_int})
+        raised = False
+    except ValueError:
+        raised = True
+    check(f"i64 pin rejects {label} fail-closed", raised, label)
+n_after = len(p_pi.read_text().splitlines())
+check("rejected int chained nothing", n_before == n_after,
+      f"before={n_before} after={n_after}")
+ok, bad = verify_chain(p_pi)
+check("chain still verifies after pin rejections", ok and bad == -1,
+      f"ok={ok} bad={bad}")
+# nested out-of-range int also rejected
+try:
+    append_chained(p_pi, {"a": {"b": [1, 2**70]}})
+    nested_raised = False
+except ValueError:
+    nested_raised = True
+check("i64 pin rejects nested out-of-range int", nested_raised)
+# bools are not ints for the pin (True == 1 is in-range anyway)
+append_chained(p_pi, {"flag": True})
+check("bool values chain fine under the pin", True)
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} integrity tests pass")
