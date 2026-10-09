@@ -393,6 +393,13 @@ def t1_envelope(kit: dict, prompt_text: str,
     if not isinstance(prompt_text, str) or not prompt_text:
         raise WorkerError("t1_envelope: prompt_text must be a non-empty string")
     scope = kit.get("context_scope") or {}
+    checklist = list(scope.get("full_checklist") or [])
+    # C14-002: checklist items become evidence-binding dict keys
+    # downstream; a non-string item would raise a raw TypeError there.
+    # Fail closed here with a named error instead.
+    if any(not isinstance(item, str) for item in checklist):
+        raise WorkerError(
+            "t1_envelope: full_checklist items must be strings")
     pid, pver, psha = _pin_tuple(prompt_ref)
     envelope = {
         "schema": ASSIGNMENT_SCHEMA,
@@ -402,7 +409,7 @@ def t1_envelope(kit: dict, prompt_text: str,
         "prompt_ref": {"prompt_id": pid, "version": pver, "sha256": psha},
         "prompt_text": prompt_text,
         "context_scope": {
-            "full_checklist": list(scope.get("full_checklist") or []),
+            "full_checklist": checklist,
             "objective": scope.get("objective"),
             "specs_ref": scope.get("specs_ref"),
             "constraints_ref": scope.get("constraints_ref"),

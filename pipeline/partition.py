@@ -187,14 +187,29 @@ def _resolve_goal_type(pw: dict, type_id: str) -> GoalType:
     """Resolve a goal type: manifest registry -> module registry -> atomic.
 
     A goal whose type is absent everywhere is atomic (fail closed, §18):
-    subdivision is never permitted by default.
+    subdivision is never permitted by default. A non-string type_id is
+    absent everywhere by construction (C14-001: unhashable ids raised a
+    raw TypeError out of the registry lookup).
     """
-    manifest = pw.get("manifest") or {}
-    for entry in manifest.get("goal_type_registry") or []:
+    if not isinstance(type_id, str) or not type_id:
+        return GoalType(
+            type_id=str(type_id),
+            subdivisible=False,
+            description="non-string type: atomic (fail closed)",
+        )
+    manifest = (pw.get("manifest") or {}) if isinstance(pw, dict) else {}
+    entries = manifest.get("goal_type_registry") or []
+    if not isinstance(entries, list):
+        entries = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         if entry.get("goal_type") == type_id:
             return GoalType(
                 type_id=type_id,
-                subdivisible=bool(entry.get("subdivision_permitted", False)),
+                # Only a real True permits subdivision: "false", 1 or
+                # None must never enable it (fail closed).
+                subdivisible=entry.get("subdivision_permitted") is True,
                 description="declared in work-order manifest",
             )
     try:
