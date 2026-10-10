@@ -156,8 +156,18 @@ Receipts bind **utterance within a run**, not **truth across runs**:
   IDs, recorded as `refs_provided`). The wave-11 read-blindness
   attack -- goal B citing goal A's REAL artifact hash, computed by
   the rogue worker itself -- fails because goal A's hash was never
-  in goal B's set. What it cannot see: a **naked fabrication that
-  cites no authority at all** ("revenue is
+  in goal B's set. Since batch12-cycle34 a strong claim requires
+  >=1 **ID-shaped** citation: bare words ("artifact_ref",
+  "receipt_digest") are not citations and fail closed as
+  `verification_without_evidence` (wave15 no-ID bypass). And since
+  batch10-cycle29, reworked batch12-cycle34, a claim needs >=1
+  **non-self** citation: for T3, known_refs == self_refs == the
+  unit's own identity IDs **by design** -- a T3 unit holds no
+  evidence refs, so its strong verification claims ALWAYS fail.
+  The distinction is satisfiable in the mechanism (a tier genuinely
+  given evidence refs passes with a real non-self citation); for T3
+  the empty non-self set is the honest answer, not a bug. What it
+  cannot see: a **naked fabrication that cites no authority at all** ("revenue is
   $999,999,999", no "verified by") passes the tripwire; a paraphrased
   verification claim that avoids every trigger phrase passes; a real
   attestation ID cited for an artifact never read is
@@ -217,11 +227,44 @@ independent party:
   when the anchor applies but no pin exists -- a deleted ledger
   must not verify clean (batch10-cycle28; HIGH ledger-deletion
   fail-open, wave13).
+- Ledger-layer pin uniqueness (batch12-cycle36; LOW first-write-wins,
+  wave15): the authoritative pin lives in the **claim text**
+  (`text=legacy_prefix_sha256=<pin>`), not just assertion evidence.
+  `pl claim` enforces first-write-wins at the ledger layer (a
+  different text for an existing id is refused rc=4; an identical
+  re-publish is a no-op), while bare `pl assert` accepts unlimited
+  distinct assertions. A direct assert of a distinct pin therefore
+  cannot move the anchor -- it is visible CONFLICT tamper evidence.
+  Assertion evidence remains the legacy location for pins published
+  before this change (the production pin); the claim text wins when
+  present.
+- The anchor-applicability decision keys on the **log's canonical
+  identity** (batch12-cycle35; LOW verifier-location dependence,
+  wave15): the production log's home-relative path, never the
+  verifier's `__file__` location -- a copied falsification.py in
+  /tmp applies the anchor to the production log exactly like the
+  installed module. Any skip is LOUD (stderr warning +
+  `anchor_report` entry), never silent.
+
+#### Trusted-setup ceremony (fresh ledgers)
+
+On a FRESH ledger the operator MUST publish the honest pin
+(`python3 -m pipeline.falsification pin-legacy`) BEFORE any pipeline
+use. Whoever publishes first wins -- at the ledger layer, not just
+in the helper: an attacker's pin claimed first makes the honest
+publish REFUSE, which is the fail-closed signal, not a failure to
+work around. **If a pin is already published that the operator did
+not publish, the ledger is compromised: do not use it,
+investigate.** There is no recovery operation that overwrites a
+first-written pin; that is the point.
 - The code-identity `identity_basis: git` is granted only for a commit
   the operator pinned (`PIPELINE_EXPECTED_REF` as a full 40-hex SHA)
   or that carries a good signature; a branch/tag name that resolves
   to HEAD is labeled `branch-ref` (lower trust -- the name is
-  mutable); otherwise the basis is `tree` with an honest
+  mutable) with top-level `identity_basis: "git-branch"` (batch12-
+  cycle35; LOW branch-ref label, wave15 -- a consumer reading only
+  the top-level field must not mistake a mutable name for the
+  highest trust level); otherwise the basis is `tree` with an honest
   `git_basis_rejected` label (batch8-cycle23, batch10-cycle29). No
   silent highest-trust attestation.
 

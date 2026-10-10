@@ -201,33 +201,77 @@ def read_ledger_heads(ledger_path: str | Path | None = None
     return heads
 
 
+def _read_pin_claim(ledger_path: str | Path | None = None
+                  ) -> tuple[str, str] | None:
+    """The legacy pin from the CLAIM record's text, if it carries one.
+
+    LOW ledger-layer pin uniqueness (wave15 2026-10-10): first-write-
+    wins was enforced only in this Python helper -- ``pl assert``
+    accepts unlimited distinct assertions on the same claim_id, so a
+    direct assert of a distinct pin (or a first-publisher-wins race on
+    a fresh ledger) bypassed the helper. The proof-ledger DOES enforce
+    first-write-wins at the ledger layer for CLAIM text: ``pl claim``
+    refuses a different text for an existing id (rc=4) and treats an
+    identical re-publish as a no-op. So the authoritative pin now
+    lives in the claim text (``legacy_prefix_sha256=<64hex>``); the
+    assertion evidence is the legacy location (kept for backward
+    compatibility with pins published before this change).
+    Returns (pin, recorded_at) or None.
+    """
+    for rec in _ledger_records(ledger_path):
+        if rec.get("kind") != "claim":
+            continue
+        if rec.get("id") != LEDGER_PIN_CLAIM_ID:
+            continue
+        pin = _parse_evidence_pin(rec.get("text"))
+        if pin:
+            return pin, str(rec.get("recorded_at", ""))
+        return None
+    return None
+
+
 def publish_pin_to_ledger(pin: str, seq: int | None,
                           ledger_path: str | Path | None = None
                           ) -> tuple[bool, str]:
     """Publish the legacy-prefix pin to the proof-ledger (first-write-wins).
 
-    Runs ``pl claim`` (idempotent) then ``pl assert``. Refuses when a
-    DIFFERING pin is already published: the earliest pin is
-    authoritative and a second pin is conflicting-anchor tamper
-    evidence, never an update. Re-publishing the IDENTICAL pin is a
-    no-op (LOW pin-publish race, wave13 2026-10-10: the old
-    check-then-act refused even identical re-publishes, so a publisher
-    that crashed between assert and ack could never retry -- permanent
-    CONFLICT, a fail-closed DoS on verification).
+    The pin is published in the CLAIM text (ledger-layer first-write-
+    wins: ``pl claim`` refuses a different text for an existing id),
+    then as an assertion (legacy location, kept for backward
+    compatibility). Refuses when a DIFFERING pin is already published:
+    the earliest pin is authoritative and a second pin is
+    conflicting-anchor tamper evidence, never an update.
+    Re-publishing the IDENTICAL pin is a no-op (LOW pin-publish race,
+    wave13 2026-10-10: the old check-then-act refused even identical
+    re-publishes, so a publisher that crashed between assert and ack
+    could never retry -- permanent CONFLICT, a fail-closed DoS on
+    verification).
+
+    Trusted-setup ceremony (wave15): on a FRESH ledger the operator
+    must publish the honest pin (``pin-legacy``) BEFORE any pipeline
+    use -- whoever publishes first wins, at the ledger layer, not
+    just in this helper. If a pin is already published that the
+    operator did not publish, the ledger is compromised: do not use
+    it, investigate.
     """
     if len(pin) != 64:
         return False, "pin must be 64 hex chars"
+    claim_pin = _read_pin_claim(ledger_path)
     existing = read_ledger_pins(ledger_path)
-    if existing:
-        if existing[0][0] == pin:
-            return True, (f"ledger pin already published at "
-                          f"{existing[0][1]} (identical pin -- no-op, "
-                          f"not a conflict)")
-        return False, (f"REFUSED: ledger pin already published at "
-                       f"{existing[0][1]} (first-write-wins); a second pin "
-                       f"would be conflicting-anchor tamper evidence")
+    authoritative = (claim_pin[0] if claim_pin
+                     else existing[0][0] if existing else None)
+    if authoritative:
+        at = (claim_pin[1] if claim_pin else existing[0][1])
+        if authoritative == pin:
+            return True, (f"ledger pin already published at {at} "
+                          f"(identical pin -- no-op, not a conflict)")
+        return False, (f"REFUSED: ledger pin already published at {at} "
+                       f"(first-write-wins); a second pin would be "
+                       f"conflicting-anchor tamper evidence")
     rc, out, err = _run_pl("claim", f"id={LEDGER_PIN_CLAIM_ID}",
-                           "kind=falsification-pin", ledger_path=ledger_path)
+                           "kind=falsification-pin",
+                           f"text=legacy_prefix_sha256={pin}",
+                           ledger_path=ledger_path)
     if rc is None:
         return False, f"pl unavailable: {err}"
     if rc != 0 and "already recorded" not in (out + err):
@@ -657,32 +701,50 @@ def _verify_ledger_anchor(legacy_bytes: bytes, tail_seq: int | None,
     """
     violations: list[str] = []
     pins = read_ledger_pins()
+    # LOW ledger-layer pin uniqueness (wave15 2026-10-10): the pin in
+    # the CLAIM text is authoritative when present -- pl claim
+    # enforces first-write-wins at the ledger layer (a different text
+    # for the same id is refused rc=4), while bare assertions are not
+    # uniqueness-constrained. Legacy deployments published the pin
+    # only in assertion evidence; the earliest assertion is the
+    # fallback authority.
+    claim_pin = _read_pin_claim()
     # LOW pin-publish race (wave13 2026-10-10): identical re-published
     # pins are redundant, not conflicting -- only DISTINCT pin values
-    # are conflicting-anchor tamper evidence.
+    # are conflicting-anchor tamper evidence. A distinct pin in ANY
+    # assertion that disagrees with the authoritative pin is tamper
+    # evidence (a direct pl assert bypassing the helper cannot move
+    # the anchor, but the attempt is visible).
     distinct: list[tuple[str, str]] = []
     for _pin, _at in pins:
         if _pin not in [d[0] for d in distinct]:
             distinct.append((_pin, _at))
-    if len(distinct) >= 2:
+    authoritative = claim_pin[0] if claim_pin else (
+        distinct[0][0] if distinct else None)
+    auth_at = claim_pin[1] if claim_pin else (
+        distinct[0][1] if distinct else "")
+    conflicting = [d for d in distinct if d[0] != authoritative]
+    if conflicting:
         violations.append(
             f"ledger anchor CONFLICT: {len(distinct)} distinct legacy pins "
-            f"published under '{LEDGER_PIN_CLAIM_ID}' (first "
-            f"{distinct[0][1]}, latest {distinct[-1][1]}) -- conflicting "
-            f"anchors are tamper evidence; the earliest pin "
-            f"{distinct[0][0][:12]}... is authoritative")
+            f"published under '{LEDGER_PIN_CLAIM_ID}' (authoritative "
+            f"{authoritative[:12] if authoritative else None}... from "
+            f"{'claim text' if claim_pin else 'earliest assertion'}, "
+            f"conflicting {conflicting[0][1]}) -- conflicting anchors "
+            f"are tamper evidence; the authoritative pin "
+            f"{authoritative[:12] if authoritative else None}... stands")
         return violations
-    if len(distinct) == 1:
+    if authoritative:
         if not ledger_chain_ok():
             violations.append(
                 "proof-ledger chain integrity failure (pl audit != 0) -- "
                 "the external anchor is untrustworthy; investigate before "
                 "trusting any pin")
             return violations
-        if _sha256_hex(legacy_bytes) != distinct[0][0]:
+        if _sha256_hex(legacy_bytes) != authoritative:
             violations.append(
                 "legacy prefix mismatch vs LEDGER-published pin "
-                f"({distinct[0][0][:12]}... published {distinct[0][1]}): "
+                f"({authoritative[:12]}... published {auth_at}): "
                 "pre-chain history was modified after the external anchor "
                 "was established -- the wave-11 GENESIS-pin bypass shape "
                 "(forge + re-chain + pin-legacy rc=0) is caught here "
