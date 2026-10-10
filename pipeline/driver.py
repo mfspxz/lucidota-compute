@@ -41,11 +41,18 @@ import importlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: no flock; claim refuses (fail closed)
+    fcntl = None
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +835,21 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "drifted": bool(receipt.get("code_ref_drifted", False)),
         "drift": list(cref.get("code_ref_drift") or []),
     }
+    # MEDIUM wave19 J-021 (batch 16, cycle 47): the T1 coherence label
+    # verification_basis="consistency-only" was sealed in the receipt's
+    # check detail but invisible in report.json/report.txt, so operators
+    # read a bare "T1 pass". Same promotion treatment as composition
+    # and code_ref: a report-level field wherever the pass count shows.
+    t1_bases = sorted({
+        (c.get("measured") or {}).get("verification_basis")
+        for c in receipt.get("checks", [])
+        if str(c.get("tier")) == "1"
+        and (c.get("measured") or {}).get("verification_basis")})
+    t1_verification_report = {
+        "t1_checks": sum(1 for c in receipt.get("checks", [])
+                         if str(c.get("tier")) == "1"),
+        "verification_bases": t1_bases,
+    }
     return {
         "schema": "lucidota-sched/1#run-report",
         "run_id": receipt["run_id"],
@@ -840,6 +862,7 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "per_tier": per_tier,
         "composition": composition_report,
         "code_ref": code_ref_report,
+        "t1_verification": t1_verification_report,
         "quota_used": dict(receipt["quota"]["used"]),
         "dead_letters": [d["task_id"] for d in receipt["dead_letters"]],
         "blocked": [b["task_id"] for b in receipt["blocked"]],
@@ -970,6 +993,14 @@ def format_report(report: dict) -> str:
         lines.append(
             f"CODE REF DRIFT DETECTED: {cr.get('drift', [])} -- "
             f"run sealed as failed, nothing materialized")
+    # MEDIUM wave19 J-021 (batch 16, cycle 47): the T1 basis travels with
+    # the T1 counts -- a bare "T1 pass" must never read as
+    # truth-verification again.
+    t1v = report.get("t1_verification") or {}
+    if t1v.get("t1_checks"):
+        lines.append(
+            f"t1_verification: checks={t1v.get('t1_checks')} "
+            f"bases={t1v.get('verification_bases', [])}")
     for tier in ("3", "2", "1"):
         s = report["per_tier"][tier]
         lines.append(
@@ -1152,11 +1183,17 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     return errors
 
 
-# J-008 inversion (cycle 41 2026-10-10): leading instruction boilerplate
-# ("Render exactly the twenty rows below as a markdown table...") must
-# not become the keyword set -- otherwise a pure-table artifact fails
-# while a rogue echoing boilerplate passes. These markers identify an
-# instruction-shaped sentence (whole-word, case-insensitive).
+# J-008 inversion (cycle 41 2026-10-10, reworked cycle 46 wave19 HIGH):
+# leading instruction boilerplate ("Render exactly the twenty rows below
+# as a markdown table...") must not become the keyword set -- otherwise a
+# pure-table artifact fails while a rogue echoing boilerplate passes.
+# Wave19 showed the cycle-41 fix (strip LEADING instruction sentences
+# only) is bypassed two ways: (a) a substantive first sentence disables
+# stripping entirely, so non-leading boilerplate becomes keywords; (b)
+# morphological variants ("Outputting...") are not in the base-form verb
+# set. Now: instruction-shaped sentences are stripped ANYWHERE in the
+# goal text, and the verb test stems inflections. These markers identify
+# an instruction-shaped sentence (whole-word, case-insensitive).
 _T3_INSTRUCTION_VERBS = frozenset({
     "write", "render", "generate", "create", "produce", "list", "output",
     "return", "implement", "build", "begin", "add", "draft", "compose",
@@ -1169,22 +1206,50 @@ _T3_DEICTIC_POINTERS = frozenset({"below", "following", "attached", "above"})
 _T3_INSTRUCTION_WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+def _t3_stem(word: str) -> str:
+    """Crude inflectional stemmer for the instruction-verb test.
+
+    Strips -ing/-ed/-es/-s and undoubles consonants ("outputting" ->
+    "output", "rendered" -> "render", "writes" -> "writ"), so morphological
+    variants of instruction verbs are still recognized. Deterministic,
+    no tables, no dependencies. Only used for verb-set membership -- the
+    stem is never surfaced.
+    """
+    for suffix in ("ing", "ed", "es", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            stem = word[:-len(suffix)]
+            # Undouble: "runn" -> "run", "omitt" -> "omit".
+            if (len(stem) >= 4 and stem[-1] == stem[-2]
+                    and stem[-1] not in "aeiou"):
+                stem = stem[:-1]
+            return stem
+    return word
+
+
 def _t3_sentence_is_instruction(sentence: str) -> bool:
-    """True if a leading sentence is instruction boilerplate rather than
-    substantive content."""
-    words = set(_T3_INSTRUCTION_WORD_RE.findall(sentence.lower()))
-    if words & _T3_INSTRUCTION_VERBS:
-        return True
-    if words & _T3_DEICTIC_POINTERS:
+    """True if a sentence is instruction boilerplate rather than
+    substantive content (position-independent)."""
+    words = _T3_INSTRUCTION_WORD_RE.findall(sentence.lower())
+    for word in words:
+        stem = _t3_stem(word)
+        # e-dropping verbs: "writes" -> "writ" -> "write".
+        if (stem in _T3_INSTRUCTION_VERBS
+                or (stem + "e") in _T3_INSTRUCTION_VERBS):
+            return True
+    wordset = set(words)
+    if wordset & _T3_DEICTIC_POINTERS:
         return True
     lowered = sentence.lower()
     return any(p in lowered for p in _T3_INSTRUCTION_PHRASES)
 
 
 def _t3_substantive_text(alloc: dict, limit: int = 10) -> str:
-    """Goal title+body with leading instruction-boilerplate sentences
-    stripped (J-008 inversion fix).
+    """Goal title+body with instruction-boilerplate sentences stripped
+    (J-008 inversion fix, cycle 46: anywhere in the text, not just
+    leading, with morphological verb matching).
 
+    A substantive first sentence no longer protects boilerplate later in
+    the goal, and "Outputting the data..." no longer evades the verb set.
     Only strips while what remains still yields enough content words
     (>= 3); a goal that is nothing but instructions keeps its original
     text -- never strip a goal down to nothing.
@@ -1194,12 +1259,10 @@ def _t3_substantive_text(alloc: dict, limit: int = 10) -> str:
     # Split into sentences on terminators and newlines; keep non-empty.
     sentences = [s.strip() for s in
                  re.split(r"[.!?]+\s+|\n+", text) if s.strip()]
-    idx = 0
-    while idx < len(sentences) and _t3_sentence_is_instruction(
-            sentences[idx]):
-        idx += 1
-    if idx:
-        stripped = " ".join(sentences[idx:])
+    kept = [s for s in sentences
+            if not _t3_sentence_is_instruction(s)]
+    if kept and len(kept) < len(sentences):
+        stripped = " ".join(kept)
         words = _T3_INSTRUCTION_WORD_RE.findall(stripped.lower())
         content = [w for w in words if len(w) >= 4
                    and w not in _T3_KEYWORD_STOPWORDS]
@@ -1212,8 +1275,9 @@ def _t3_goal_keywords(alloc: dict, limit: int = 10) -> list[str]:
     """Content words from the goal's substantive text for the J-008 tripwire.
 
     Deterministic: lowercase alnum words >= 4 chars, minus stopwords,
-    first-seen order, capped. Leading instruction boilerplate is skipped
-    (cycle 41): the T3 check requires the artifact to hit at least
+    first-seen order, capped. Instruction boilerplate is skipped anywhere
+    in the goal text (cycle 41 leading, cycle 46 anywhere + morphology):
+    the T3 check requires the artifact to hit at least
     min_keyword_hits of these -- a rogue emitting unrelated garbage
     fails even though it is non-empty, and a rogue echoing boilerplate
     ("render exactly markdown table") now fails too.
@@ -2680,6 +2744,15 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha, force: bool = False) -> Path:
             raise RunDirError(
                 f"--run-dir contains a planted symlink: {child.name}; "
                 f"refusing")
+        # MEDIUM wave19 (batch 16, cycle 45): the symlink-only scan let
+        # FIFOs/sockets/devices through, and a FIFO planted as
+        # .run-claim.json hung the driver forever in a blocking
+        # read_text() (fail-deadly, not fail-closed). Refuse any special
+        # file outright. Directories are still allowed (harmless).
+        if not child.is_dir() and not child.is_file():
+            raise RunDirError(
+                f"--run-dir contains a planted non-regular special file: "
+                f"{child.name}; refusing")
     receipt = resolved / "run-receipt.json"
     # C12-001: never read_text() a non-regular file. A FIFO/socket/device
     # planted as run-receipt.json would block the read forever (DoS);
@@ -2725,6 +2798,10 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha, force: bool = False) -> Path:
 
 
 _RUN_CLAIM_NAME = ".run-claim.json"
+_RUN_CLAIM_LOCK_NAME = ".run-claim.lock"
+# Bound on claim-file reads: our own claim bodies are ~200 bytes. Anything
+# bigger is foreign; read at most this much and never block on a FIFO.
+_CLAIM_MAX_BYTES = 65536
 
 
 def _pid_alive(pid) -> bool:
@@ -2745,14 +2822,176 @@ def _pid_alive(pid) -> bool:
     return True
 
 
+def _read_claim_bounded(claim: Path):
+    """Read a claim file without following symlinks, without blocking,
+    and without trusting the content.
+
+    Opens with O_NOFOLLOW|O_NONBLOCK (a FIFO plant fails closed instead of
+    hanging the reader forever), requires a regular file via fstat, reads
+    at most _CLAIM_MAX_BYTES. Returns the parsed dict, or None when the
+    file is missing, non-regular, a redirection, or unparseable.
+    """
+    try:
+        fd = os.open(str(claim),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+        except OSError:
+            return None
+        data = b""
+        while len(data) < _CLAIM_MAX_BYTES:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return None
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _claim_is_regular(claim: Path) -> bool:
+    """True only for a real regular file (never a symlink, FIFO, socket,
+    device, or directory). lstat-based: no redirection is followed."""
+    try:
+        return stat.S_ISREG(os.lstat(str(claim)).st_mode)
+    except OSError:
+        return False
+
+
+def _takeover_claim(claim: Path, body: str, run_id: str,
+                    resolved: Path) -> None:
+    """Atomically replace a stale/forced claim and verify we won.
+
+    Called with the per-dir claim lock held (see _claim_run_dir), so no
+    two processes adjudicate concurrently; the atomic rename +
+    post-write re-verification below are defense in depth. Write the new
+    claim to a uniquely-named temp file, os.rename it over the claim
+    (atomic on POSIX; rename replaces a symlink/FIFO itself rather than
+    following it), then RE-READ and confirm our own run_id+pid won.
+    """
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(
+            dir=str(claim.parent), prefix=_RUN_CLAIM_NAME + ".takeover-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            # Atomic publish. Never follows a redirection: rename(2)
+            # replaces the destination link itself.
+            os.rename(tmp, str(claim))
+            tmp = None  # renamed: no longer ours to clean up
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+    except OSError as exc:
+        raise RunDirError(
+            f"--run-dir claim takeover failed atomically: {exc}; "
+            f"refusing: {resolved}") from exc
+    # Post-write re-verification: the race is decided by whose bytes are
+    # in the file NOW, not by who passed adjudication earlier.
+    won = _read_claim_bounded(claim)
+    if not (isinstance(won, dict) and won.get("run_id") == run_id
+            and won.get("pid") == os.getpid()):
+        winner = (won.get("run_id") if isinstance(won, dict) else "?")
+        raise RunDirError(
+            f"--run-dir claim lost the takeover race (winner "
+            f"run_id={winner}); refusing concurrent use: {resolved}")
+
+
 def _claim_run_dir(resolved: Path, run_id: str, wo_sha: str,
                    force: bool) -> None:
     """Atomically claim a run dir for this run. Raises RunDirError on a
-    foreign live claim (unless force)."""
+    foreign live claim (unless force), on a lost takeover race, and on
+    any non-regular claim file.
+
+    HIGH wave19 (batch 16, cycle 45): the stale-takeover path was
+    check-then-act -- two drivers racing one stale claim both passed
+    adjudication before either wrote (49/120 double-wins). An atomic
+    rename alone does NOT fix it (A renames, A reads "A"; B renames, B
+    reads "B" -- both win). The whole adjudicate+takeover critical
+    section is now serialized with an flock(LOCK_EX) on a per-dir lock
+    file: the second process blocks until the first finishes, then reads
+    the first's LIVE claim and refuses. The kernel releases the lock on
+    process death, so a crash can never wedge the dir. The atomic
+    rename + post-write re-verification remain as defense in depth.
+    """
+    if fcntl is None:
+        raise RunDirError(
+            "--run-dir claim requires POSIX flock; refusing: "
+            f"{resolved}")
     claim = resolved / _RUN_CLAIM_NAME
     payload = {"run_id": run_id, "pid": os.getpid(),
                "claimed_at": _utc_iso(), "work_order_sha256": wo_sha}
     body = json.dumps(payload, sort_keys=True) + "\n"
+    # Per-dir mutual exclusion for the critical section below. O_NOFOLLOW
+    # + regular-file check: a planted symlink/FIFO as the lock file fails
+    # closed instead of locking the wrong file or hanging.
+    lock_path = resolved / _RUN_CLAIM_LOCK_NAME
+    try:
+        lock_fd = os.open(str(lock_path),
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                          | os.O_NONBLOCK, 0o644)
+    except OSError as exc:
+        raise RunDirError(
+            f"--run-dir claim lock cannot be opened safely: {exc}; "
+            f"refusing: {resolved}") from exc
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                raise RunDirError(
+                    f"--run-dir claim lock is not a regular file; "
+                    f"refusing: {resolved}")
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise RunDirError(
+                    f"--run-dir claim lock cannot be acquired: {exc}; "
+                    f"refusing: {resolved}") from exc
+            _claim_run_dir_locked(resolved, claim, body, run_id, wo_sha,
+                                  force)
+        finally:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+    except RunDirError:
+        raise
+    except OSError as exc:
+        raise RunDirError(
+            f"--run-dir claim failed: {exc}; refusing: "
+            f"{resolved}") from exc
+
+
+def _claim_run_dir_locked(resolved: Path, claim: Path, body: str,
+                          run_id: str, wo_sha: str, force: bool) -> None:
+    """Claim body with the per-dir lock held. See _claim_run_dir."""
+    # MEDIUM wave19 (batch 16, cycle 45): never touch a claim file that
+    # is not a regular file. A planted FIFO hung adjudication in
+    # read_text() forever; a planted symlink was followed by the
+    # takeover write, clobbering the link target. lstat: no redirection
+    # followed, not even for the check itself.
+    if claim.exists() or claim.is_symlink():
+        if not _claim_is_regular(claim):
+            raise RunDirError(
+                f"--run-dir claim file is not a regular file; refusing: "
+                f"{resolved}")
     try:
         fd = os.open(str(claim),
                      os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
@@ -2769,10 +3008,8 @@ def _claim_run_dir(resolved: Path, run_id: str, wo_sha: str,
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
         return
-    try:
-        prior = json.loads(claim.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        prior = None
+    # Adjudication: bounded, non-blocking, symlink-proof read.
+    prior = _read_claim_bounded(claim)
     if isinstance(prior, dict) and prior.get("run_id") == run_id:
         return  # re-entrant: same run claiming twice
     cpid = prior.get("pid") if isinstance(prior, dict) else None
@@ -2782,11 +3019,12 @@ def _claim_run_dir(resolved: Path, run_id: str, wo_sha: str,
             f"--run-dir is claimed by a live run (run_id={prid}, "
             f"pid={cpid}); refusing concurrent use: {resolved} "
             f"(use --force-run-dir to take over explicitly)")
-    # Stale claim (claimant dead) or explicit --force: take over loudly.
+    # Stale claim (claimant dead) or explicit --force: take over loudly
+    # and ATOMICALLY (wave19 HIGH).
     print(f"warning: taking over run-dir claim (prior run_id={prid}, "
           f"pid={cpid} not alive or --force-run-dir): {resolved}",
           file=sys.stderr)
-    claim.write_text(body, encoding="utf-8")
+    _takeover_claim(claim, body, run_id, resolved)
 
 
 def _release_run_claim(run_dir: Path) -> None:
@@ -2795,9 +3033,10 @@ def _release_run_claim(run_dir: Path) -> None:
     raises -- a release failure must not fail a sealed run."""
     try:
         claim = Path(run_dir) / _RUN_CLAIM_NAME
-        try:
-            prior = json.loads(claim.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        # Bounded, symlink-proof read: a FIFO swapped in after claiming
+        # must not hang the release (or the sealed run) forever.
+        prior = _read_claim_bounded(claim)
+        if not isinstance(prior, dict):
             return
         if isinstance(prior, dict) and prior.get("pid") == os.getpid():
             claim.unlink(missing_ok=True)

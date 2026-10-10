@@ -196,12 +196,55 @@ _CODE_DEF_RE = re.compile(
 _CODE_BRACE_RE = re.compile(r"[{}]")
 _CODE_OP_RE = re.compile(r"->|::|=>")
 _CODE_SEMI_END_RE = re.compile(r";\s*$")
+_CODE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _code_line(ln: str) -> bool:
+    """True if a single line carries code signals (definition keyword,
+    braces, ->/::/=>, or a statement-final semicolon)."""
+    return bool(_CODE_DEF_RE.search(ln) or _CODE_BRACE_RE.search(ln)
+                or _CODE_OP_RE.search(ln) or _CODE_SEMI_END_RE.search(ln))
+
+
+def _strip_code_line_identifiers(text: str) -> str:
+    """For code-shaped artifacts: remove identifier tokens from lines that
+    themselves look like code, so `fn funding(){}` cannot satisfy the
+    prose keyword tripwire via bare substrings (wave19, batch 16).
+
+    Prose lines are left intact -- a mixed artifact (explanation + code
+    sample) still engages prose vocabulary through its prose lines.
+    Residual: a stuffed-code artifact with one added prose line passes
+    the prose layer -- equivalent to the pre-existing prose-rogue
+    weakness of this tripwire, not a new hole. Likewise, code lines
+    without code signals (e.g. a bare struct field
+    `pub jurisdiction: String,`) keep their identifiers: chasing those
+    would need a parser, and the bar is already far above the
+    demonstrated `fn word(){}` stuffing.
+    """
+    return "\n".join(
+        _CODE_IDENT_RE.sub(" ", ln) if _code_line(ln) else ln
+        for ln in text.splitlines())
 # A goal is a code goal if it names source files or uses code vocabulary.
-_CODE_GOAL_RE = re.compile(
+# Wave19 (batch 16, cycle 47): the old single regex matched common English
+# words ("method", "class", "function") alone, so prose goals like
+# "Describe the teaching method..." were classified as code goals and got
+# the weaker identifier fallback. Now: a file extension is a strong
+# signal (one suffices); bare code words need either a second distinct
+# code word or a creation-frame verb ("write a function", "implement the
+# method") -- "the teaching method" has neither and stays prose.
+# Deliberate residual: single-word code goals without a creation verb
+# ("Debug the payment flow") still classify as prose; the strengthened
+# fallback below makes over-classification harmless for content-free
+# artifacts either way.
+_CODE_GOAL_EXT_RE = re.compile(
     r"(?i)\.(?:rs|py|js|jsx|ts|tsx|go|java|c|h|cpp|hpp|cs|rb|php|swift|kt|"
-    r"scala|sh|sql)\b"
-    r"|\b(?:module|function|crate|compile|class|struct|interface|library|"
-    r"package|import|method|variable|constant)\b")
+    r"scala|sh|sql)\b")
+_CODE_GOAL_WORD_RE = re.compile(
+    r"\b(?:module|function|crate|compile|class|struct|interface|library|"
+    r"package|import|method|variable|constant)\b", re.IGNORECASE)
+_CODE_GOAL_CREATE_RE = re.compile(
+    r"\b(?:write|create|make|build|implement|develop|code|script|program|"
+    r"refactor|debug|generate)\b", re.IGNORECASE)
 
 
 def _looks_like_code(text: str) -> bool:
@@ -225,8 +268,23 @@ def _looks_like_code(text: str) -> bool:
 
 
 def _goal_is_code(goal_text: str) -> bool:
-    """True if the goal text names source files or code vocabulary."""
-    return bool(_CODE_GOAL_RE.search(goal_text or ""))
+    """True if the goal text names source files or code vocabulary.
+
+    File extension: strong signal, one suffices. Bare code words need a
+    second distinct code word or a creation-frame verb, so "Describe the
+    teaching method" (single "method", descriptive verb) is prose while
+    "Write a function to sort a list" (single "function", creation verb)
+    is code.
+    """
+    text = goal_text or ""
+    if _CODE_GOAL_EXT_RE.search(text):
+        return True
+    words = {w.lower() for w in _CODE_GOAL_WORD_RE.findall(text)}
+    if len(words) >= 2:
+        return True
+    if words and _CODE_GOAL_CREATE_RE.search(text):
+        return True
+    return False
 
 
 def _code_identifiers(text: str, limit: int = 80) -> list:
@@ -443,29 +501,54 @@ def check_t3_completion(unit: Dict[str, Any],
             raise ValueError(
                 "unit.completion_condition.min_keyword_hits: int required")
         lowered = text.lower()
-        hits = sorted({k for k in keywords if k.lower() in lowered})
-        ok = len(hits) >= max(1, min_hits)
         # T3 code false-positive fix (cycle 41): prose-vocabulary overlap
         # is the wrong instrument for code. If the prose check failed but
         # this is a code goal with a code artifact, fall back to
         # identifier engagement: the code's identifiers against the
-        # goal's identifier vocabulary. A code-shaped rogue
+        # goal's identifier vocabulary.
+        #
+        # Wave19 (batch 16, cycle 47) rework: (a) the prose check is
+        # substring-based, so identifier-stuffed code passed WITHOUT the
+        # fallback (`fn funding(){}` satisfied "Write a paragraph about
+        # adult education funding"). For code-shaped artifacts, prose
+        # matching now runs against code-line identifier-stripped text:
+        # identifiers are the fallback's instrument, not prose's. A
+        # code-shaped artifact must win via the identifier fallback or
+        # fail. (b) 3-char identifiers (lib/src/app) are
+        # fallback-vocabulary but prose-invisible, so content-free
+        # `fn lib(){}` passed with zero prose overlap: only identifiers
+        # >= 4 chars now count as fallback hits. (c) Pure echo
+        # (`fn jurisdiction(){}` x N, naming only goal words) passed:
+        # the artifact must additionally show at least one >= 4-char
+        # identifier OUTSIDE the goal's vocabulary. A code-shaped rogue
         # ("fn garbage() {}") still fails (no identifier overlap); a
         # prose goal with a code artifact does NOT get the fallback
-        # (mismatch stays a prose failure).
+        # (mismatch stays a failure).
         is_code_artifact = _looks_like_code(text)
+        if is_code_artifact:
+            prose_text = _strip_code_line_identifiers(text).lower()
+        else:
+            prose_text = lowered
+        hits = sorted({k for k in keywords if k.lower() in prose_text})
+        ok = len(hits) >= max(1, min_hits)
+        measured["prose_suppressed_for_code"] = is_code_artifact
         code_fallback = False
         if not ok and is_code_artifact and _goal_is_code(goal_text):
             code_ids = set(_code_identifiers(text))
-            goal_ids = cond.get("code_identifiers") or []
-            chits = sorted({g for g in goal_ids
-                            if g.lower() in code_ids})
-            if len(chits) >= max(1, min_hits):
+            goal_id_set = {g.lower()
+                           for g in (cond.get("code_identifiers") or [])}
+            chits = sorted({g for g in goal_id_set
+                            if len(g) >= 4 and g in code_ids})
+            non_echo = sorted({c for c in code_ids
+                               if len(c) >= 4 and c not in goal_id_set})
+            if len(chits) >= max(1, min_hits) and non_echo:
                 ok = True
                 code_fallback = True
             measured["code_identifier_hits"] = {
                 "want": max(1, min_hits), "have": len(chits),
-                "hits": chits, "pass": code_fallback}
+                "hits": chits, "pass": code_fallback,
+                "non_echo_identifiers": non_echo[:10],
+                "non_echo_ok": bool(non_echo)}
         measured["code_artifact"] = is_code_artifact
         outcomes.append(ok)
         measured["keyword_hits"] = {"want": max(1, min_hits),
