@@ -519,3 +519,61 @@ def test_schedule_order_degen_kit_all_completed():
                 "t3-bbb": {"check": {"pass": True}}}
     ready = schedule_order(allocs, terminal)
     assert [a["task_id"] for a in ready] == ["task-t3a", "task-t3b", "task-k1"]
+
+
+# ---------------------------------------------------------------------------
+# HIGH J-014 (2026-10-10): reserve() enforces the reservation TTL.
+# sweep_expired() had zero production callers, so one hostile reserve
+# bricked the pool until process restart. The sweep now runs on the
+# reserve path (amortized, same lock).
+# ---------------------------------------------------------------------------
+
+def _deepseek_pool():
+    return allocate._pool_id_for("deepseek-rpm")
+
+
+def test_j014_expired_reservations_swept_on_reserve(tmp_path):
+    clock = make_clock()
+    c = coord(tmp_path, clock)
+    pool = _deepseek_pool()
+    hostile = c.reserve(pool, {"task_id": "t-evil", "attempt_id": "a1",
+                               "units": 6, "minter": "pipeline-driver"})
+    assert not hostile.get("refused")
+    blocked = c.reserve(pool, {"task_id": "t-good", "attempt_id": "a1",
+                               "units": 1, "minter": "pipeline-driver"})
+    assert blocked.get("refused")
+    assert blocked["reason_code"] == "BUDGET_EXCEEDED"
+    clock.advance(300)  # past the 120s TTL
+    freed = c.reserve(pool, {"task_id": "t-good", "attempt_id": "a2",
+                             "units": 1, "minter": "pipeline-driver"})
+    assert not freed.get("refused"), (
+        "expired reservations must be swept on the reserve path (J-014)")
+    assert c.reservations[hostile["reservation_id"]]["state"] == "expired"
+
+
+def test_j014_unexpired_still_block(tmp_path):
+    clock = make_clock()
+    c = coord(tmp_path, clock)
+    pool = _deepseek_pool()
+    c.reserve(pool, {"task_id": "t-evil", "attempt_id": "a1",
+                     "units": 6, "minter": "pipeline-driver"})
+    clock.advance(60)  # within the 120s TTL
+    blocked = c.reserve(pool, {"task_id": "t-good", "attempt_id": "a1",
+                               "units": 1, "minter": "pipeline-driver"})
+    assert blocked.get("refused")
+    assert blocked["reason_code"] == "BUDGET_EXCEEDED"
+
+
+def test_j014_sweep_is_idempotent_and_logged(tmp_path):
+    clock = make_clock()
+    c = coord(tmp_path, clock)
+    pool = _deepseek_pool()
+    r = c.reserve(pool, {"task_id": "t", "attempt_id": "a1",
+                         "units": 2, "minter": "pipeline-driver"})
+    clock.advance(500)
+    first = c.sweep_expired()
+    second = c.sweep_expired()
+    assert first == [r["reservation_id"]]
+    assert second == []
+    # A second sweep finds nothing: expired state is terminal for sweep.
+    assert c.reservations[r["reservation_id"]]["state"] == "expired"

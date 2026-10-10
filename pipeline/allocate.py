@@ -360,6 +360,12 @@ class QuotaCoordinator:
                 now,
             )
         with self._lock:
+            # HIGH J-014 2026-10-10: enforce the reservation TTL on the
+            # reserve path. sweep_expired() had zero production callers,
+            # so one hostile reserve bricked the pool until process
+            # restart. Amortized sweep here (same lock; the inner
+            # variant avoids re-acquiring the non-reentrant lock).
+            self._sweep_expired_locked()
             # PH-C1-004: a non-string pool_id (None is the common case, but
             # also unhashable junk) fails closed as UNAVAILABLE instead of
             # escaping TypeError from the dict lookup.
@@ -481,19 +487,25 @@ class QuotaCoordinator:
 
     def sweep_expired(self) -> list[str]:
         """reserved past expires_ts -> expired. Returns expired ids."""
+        with self._lock:
+            return self._sweep_expired_locked()
+
+    def _sweep_expired_locked(self) -> list[str]:
+        """Inner sweep; caller must hold self._lock (threading.Lock, not
+        re-entrant). Split out so reserve() can enforce the TTL on the
+        reserve path without deadlocking (HIGH J-014 2026-10-10)."""
         now = _utc_now(self._now_fn)
         expired = []
-        with self._lock:
-            for rid, r in self.reservations.items():
-                if r["state"] != "reserved":
-                    continue
-                exp = datetime.fromisoformat(r["expires_ts"].replace("Z", "+00:00"))
-                if exp <= now:
-                    pool = self.pools[r["pool_id"]]
-                    pool["held"] -= r["units"]
-                    r["state"] = "expired"
-                    expired.append(rid)
-                    self._append_log({"event": "expired", "reservation_id": rid})
+        for rid, r in self.reservations.items():
+            if r["state"] != "reserved":
+                continue
+            exp = datetime.fromisoformat(r["expires_ts"].replace("Z", "+00:00"))
+            if exp <= now:
+                pool = self.pools[r["pool_id"]]
+                pool["held"] -= r["units"]
+                r["state"] = "expired"
+                expired.append(rid)
+                self._append_log({"event": "expired", "reservation_id": rid})
         return expired
 
     # -- crash recovery ---------------------------------------------------
