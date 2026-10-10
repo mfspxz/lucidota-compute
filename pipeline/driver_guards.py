@@ -385,10 +385,18 @@ class RetryLoop:
                      result: "checks.CheckResult",
                      dependents: List[str] = ()) -> Dict[str, Any]:
         """Apply the retry loop to one check result. Pass -> {"action": "ok"};
-        fail/unknown -> classified and handled as a failure."""
+        fail/unknown -> classified and handled as a failure.
+
+        Adoption sprint 2026-10-10 (check severities): a failed check with
+        severity "warn" returns {"action": "warn"} -- the driver seals the
+        verdict, records it in the falsification log, and continues WITHOUT
+        dead-lettering. Only severity "fail" (the default) dead-letters.
+        """
         failure_class = classify_check(result)
         if failure_class is None:
             return {"action": "ok", "check": result.to_dict()}
+        if result.gate_action() == "warn":
+            return {"action": "warn", "check": result.to_dict()}
         outcome = self.handle_failure(
             task_id, tier, failure_class, attempt, dependents,
             reason=f"check {result.op} outcome={result.passed}")

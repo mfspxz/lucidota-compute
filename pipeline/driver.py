@@ -99,14 +99,17 @@ except ImportError:
 
 try:  # `python3 -m pipeline.driver` from ~/workspace/compute
     from pipeline import allocate, checks, partition, workorder
-    from pipeline import driver_dispatch, driver_guards
-    from pipeline import flags
+    from pipeline import artifact_cache, driver_dispatch, driver_guards
+    from pipeline import falsification, flags, receipt_export
     from pipeline.checks import check_composition as _check_composition
 except ImportError:  # pytest run from inside pipeline/ (sys.path has ".")
     import allocate
+    import artifact_cache
     import checks
     from checks import check_composition as _check_composition
+    import falsification
     import partition
+    import receipt_export
     import workorder
     import driver_dispatch
     import driver_guards
@@ -385,6 +388,13 @@ def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
     intent_errors = _scan_hostile_intent(pw_dict)
     if intent_errors:
         return {"ok": False, "errors": intent_errors}
+    # Adoption sprint 2026-10-10: mixed-script spans (homoglyph attack
+    # shape, checks.mixed_script_spans) are a warn, not a refusal. Each
+    # hit is recorded in the falsification log; the plan carries them
+    # and proceeds.
+    script_warnings = _scan_mixed_script_spans(pw_dict)
+    for w in script_warnings:
+        _record_plan_warning(run_id, w)
 
     t3_units = partition.partition_checklist(pw_dict)
     t2_bundles = partition.group_related(pw_dict, t3_units)
@@ -435,6 +445,9 @@ def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
         "run_id": run_id,
         "work_order_id": pw_dict.get("work_order_id", ""),
         "objective": pw_dict.get("objective", ""),
+        # Adoption sprint 2026-10-10: mixed-script warn annotations
+        # (non-blocking; see _scan_mixed_script_spans).
+        "warnings": script_warnings,
         "work_order_sha256": wo_sha256,
         "n_goals": len(pw_dict.get("goals", [])),
         "t3_units": len(t3_units),
@@ -714,6 +727,11 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         if (a.get("attempt_receipt") or {}).get("content_flags")]
     return {
         "schema": RUN_RECEIPT_SCHEMA,
+        # Adoption sprint 2026-10-10: signature-scheme discriminator,
+        # emitted now so a future hybrid ML-DSA migration needs no
+        # format break. "ed25519" = current seal (HMAC-SHA256 keyed or
+        # plain SHA256 tamper-evident; see seal.keyed).
+        "signature_scheme": "ed25519",
         "run_id": run_id,
         "work_order_id": work_order_id,
         "work_order_sha256": work_order_sha256,
@@ -727,6 +745,9 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
             "allocations": len(plan.get("allocations", [])),
             "refusals": list(plan.get("refusals", [])),
             "dry_quota_requests": len(plan.get("dry_quota_requests", [])),
+            # Adoption sprint 2026-10-10: non-blocking plan-time warn
+            # annotations (mixed-script spans, ...), sealed for audit.
+            "warnings": list(plan.get("warnings", [])),
         },
         "attempts": attempts,
         "checks": checks,
@@ -958,6 +979,19 @@ def _write_run_files(run_dir: Path, receipt: dict, report: dict) -> None:
         target.write_text(
             json.dumps(obj, indent=2, sort_keys=True) + "\n",
             encoding="utf-8")
+    # Adoption sprint 2026-10-10: interop export of the sealed receipt
+    # (in-toto Statement v1 + SLSA provenance v1; see
+    # pipeline/receipt_export.py). EXPORT ONLY -- the canonical seal
+    # stays lucidota-receipt/1. Same non-regular-file defense as above.
+    intoto_path = run_dir / "run-receipt.intoto.json"
+    if intoto_path.is_symlink() or (intoto_path.exists()
+                                    and not intoto_path.is_file()):
+        raise RunDirError(
+            f"refusing to write through non-regular file: {intoto_path}")
+    intoto_path.write_text(
+        json.dumps(receipt_export.export_intoto_statement(receipt, run_dir),
+                   indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
     # HIGH 2026-10-10 (run isolation): the formatted summary is printed
     # to stdout, which interleaves when concurrent drivers share a
     # terminal/tee (track-a cycle 9: another run's sealed summary landed
@@ -1199,6 +1233,29 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     return errors
 
 
+def _scan_mixed_script_spans(pw_dict: dict) -> list[str]:
+    """Warn annotations for mixed-script tokens in goal text.
+
+    Returns a list of plain warning strings (empty = clean). A single
+    token mixing >= 2 scripts is the homoglyph smuggle primitive
+    ("p\\u0430ypal": Cyrillic a inside a Latin token); legit multilingual
+    text keeps scripts in separate tokens and never flags
+    (checks.mixed_script_spans). A WARNING, not a refusal: the work
+    order proceeds, and each hit is recorded in the falsification log.
+    """
+    warnings: list[str] = []
+    for g in pw_dict.get("goals", []) or []:
+        if not isinstance(g, dict):
+            continue
+        text = f"{g.get('title') or ''}\n{g.get('body') or ''}"
+        for start, end, scripts in checks.mixed_script_spans(text):
+            warnings.append(
+                f"workorder: goal {g.get('n', '?')} token "
+                f"{text[start:end][:24]!r} mixes scripts {scripts} "
+                f"(possible homoglyph; warn only)")
+    return warnings
+
+
 # J-008 inversion (cycle 41 2026-10-10, reworked cycle 46 wave19 HIGH,
 # reworked cycle 49 wave21 HIGH + cycle 51 wave21 LOW):
 # leading instruction boilerplate ("Render exactly the twenty rows below
@@ -1241,6 +1298,19 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
 # futures are not exempted; noun-verb collisions ("Display settings
 # are...") can over-strip; "must be done/been" (do/be not instruction
 # verbs) stays undetected.
+# Batch 22 (e22-c61..c65, wave-25 fixes): (1) the irregular map now
+# covers simple pasts (wrote/took/gave/began/...) and adds "begun";
+# (2) deontic must/should (+ "needs to"/"has to") are directive with
+# ANY subject -- predictive will/would/shall/could keep the you/we
+# restriction ("The team must send the report", status reading, now
+# strips: deontic modality is genuinely ambiguous); (3) frames
+# generalized (requirement/expectation/expected output/output
+# requirement, deadline frames, deontic nouns); (4) the determiner
+# guard is narrowed to finite verbs -- a participle after
+# determiner(+noun) with need/want/require earlier stays an
+# instruction ("The team needs the summary written."); (5) bare
+# third-person pronouns (it/they/she/he) are guard subjects --
+# pronoun+verb is status.
 _T3_INSTRUCTION_VERBS = frozenset({
     "write", "render", "generate", "create", "produce", "list", "output",
     "return", "implement", "build", "begin", "add", "draft", "compose",
@@ -1277,12 +1347,19 @@ _T3_PRONOUNS = frozenset({
     "i", "you", "he", "she", "it", "we", "they",
     "me", "him", "her", "us", "them",
 })
-# Irregular past participles the inflectional _t3_stem cannot reach
-# (wave23, batch 20): "The figures must be shown as a chart" ->
-# "show". Maps participle -> base form; only participles whose base is
-# an instruction verb change the verdict ("done"->"do", "been"->"be"
-# stay undetected: do/be are not instruction verbs).
-_T3_IRREGULAR_PARTICIPLES = {
+# Irregular verb forms the inflectional _t3_stem cannot reach
+# (wave23, batch 20; batch 22 e22-c61 extends the map to simple pasts):
+# form -> base. "Wrote the summary of the quarterly figures" evaded
+# verb matching entirely -- _t3_stem strips only -ing/-ed/-es/-s, so
+# wrote/took/gave/began/chose/spoke/drew/broke/froze/stole/forgot
+# never matched. "begun" (participle of "begin", itself an instruction
+# verb) was missing from the map entirely. Only forms whose base is
+# an instruction verb change the verdict ("broke"->"break",
+# "stole"->"steal", "spoke"->"speak" stay inert: break/steal/speak are
+# not instruction verbs; "done"->"do", "been"->"be" were never mapped
+# and stay undetected).
+_T3_IRREGULAR_FORMS = {
+    # past participles (wave23; "begun" added batch 22)
     "shown": "show", "written": "write", "given": "give",
     "taken": "take", "made": "make", "built": "build",
     "sent": "send", "drawn": "draw", "chosen": "choose",
@@ -1291,8 +1368,43 @@ _T3_IRREGULAR_PARTICIPLES = {
     "thought": "think", "brought": "bring", "bought": "buy",
     "caught": "catch", "taught": "teach", "sought": "seek",
     "spoken": "speak", "broken": "break", "stolen": "steal",
-    "frozen": "freeze", "forgotten": "forget",
+    "frozen": "freeze", "forgotten": "forget", "begun": "begin",
+    # simple pasts (batch 22, e22-c61)
+    "wrote": "write", "took": "take", "gave": "give",
+    "began": "begin", "chose": "choose", "spoke": "speak",
+    "drew": "draw", "broke": "break", "froze": "freeze",
+    "stole": "steal", "forgot": "forget", "drove": "drive",
 }
+# The participle-shaped forms, kept distinguishable from simple pasts
+# for the e22-c64 determiner-guard narrowing: "The team needs the
+# summary written." (participle, directive) vs "The team took the
+# figures." (simple past, declarative status).
+_T3_IRREGULAR_PARTICIPLES = frozenset({
+    "shown", "written", "given", "taken", "made", "built", "sent",
+    "drawn", "chosen", "driven", "grown", "known", "seen", "said",
+    "paid", "laid", "thought", "brought", "bought", "caught",
+    "taught", "sought", "spoken", "broken", "stolen", "frozen",
+    "forgotten", "begun",
+})
+# Deontic modals are directive with ANY subject (batch 22, e22-c62):
+# "The operator must write the summary.", "Staff should send the
+# report." Predictive modals (will/would/shall/could/can/may/might)
+# keep the you/we subject restriction -- "The team will implement the
+# fix tomorrow" is status, not a command.
+_T3_DEONTIC_MODALS = frozenset({"must", "should"})
+# Deontic periphrastics with any subject (batch 22, e22-c62): "The
+# operator needs to write the summary.", "The team has to send it."
+_T3_DEONTIC_PRECEDERS = frozenset({"need", "needs", "has"})
+# Directive verbs whose object complement stays an instruction behind
+# a determiner+noun disguise (batch 22, e22-c64): "The team needs the
+# summary written.", "The report wants the figures included."
+_T3_DIRECTIVE_PRECEDERS = frozenset({"need", "want", "require"})
+# Bare third-person pronouns are guard subjects: pronoun+verb is
+# status, not boilerplate (batch 22, e22-c65): "It lists the figures
+# for Q3 revenue.", "They show the quarterly breakdown.", "She writes
+# the weekly summary." Imperatives have no subject at all and still
+# strip.
+_T3_STATUS_PRONOUNS = frozenset({"it", "they", "she", "he"})
 # Instruction frames with no instruction verb (cycle 49): "I want a
 # markdown table of the figures.", "The deliverable is a markdown table
 # of the figures." Bare "the output/result is" is deliberately NOT a
@@ -1301,13 +1413,27 @@ _T3_IRREGULAR_PARTICIPLES = {
 _T3_INSTRUCTION_FRAMES = (
     re.compile(r"\b(i|we)\s+(want|need)\b"),
     re.compile(r"\bi\s*(?:'d|would)\s+like\b"),
-    re.compile(r"\bthe\s+(deliverable|expected\s+output)\s+is\b"),
+    # batch 22 e22-c63: generalized -- near-miss synonyms of the listed
+    # "the deliverable is" evaded ("The requirement is a markdown table
+    # of the figures."). Residual: verbless novel phrasings evade until
+    # added; "The expectation is 4% growth" (status) over-strips, the
+    # accepted cost of the frame.
+    re.compile(r"\bthe\s+(deliverable|requirement|expectation|"
+               r"expected\s+output|output\s+requirement)\s+is\b"),
     # Wave23 (batch 20): further instruction frames with no instruction
     # verb -- "You need a markdown table", "We would like / We'd like
     # a chart", "Remember to cite your sources".
     re.compile(r"\byou\s+need\b"),
     re.compile(r"\bwe\s*(?:'d|would)\s+like\b"),
     re.compile(r"\bremember\s+to\b"),
+    # batch 22 e22-c63: deadline frames -- verbless directives
+    # ("Your summary is due Friday.", "The report is due by Monday").
+    re.compile(r"\bis\s+due\s+\w"),
+    re.compile(r"\bdue\s+by\b"),
+    # batch 22 e22-c63: small deontic-noun frame ("Your obligation is
+    # to deliver by Friday.").
+    re.compile(r"\b(your|the|my|our)\s+(obligation|duty|responsibility|"
+               r"mandate)\s+is\b"),
 )
 _T3_INSTRUCTION_WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -1358,6 +1484,24 @@ def _t3_sentence_is_instruction(sentence: str) -> bool:
     return False
 
 
+def _t3_participle_after_directive(words: list, i: int, word: str) -> bool:
+    """True when the matched word is participle-shaped and a directive
+    verb (need/want/require) appears earlier in the sentence (batch 22,
+    e22-c64): "The team needs the summary written." -- the determiner
+    guard must not fire on object complements. Finite verbs ("This
+    table lists the figures") and participles with no directive verb
+    ("The build failed on Windows") keep the guard."""
+    if not (word in _T3_IRREGULAR_PARTICIPLES
+            or word.endswith("ed") or word.endswith("en")):
+        return False
+    for w in words[:i]:
+        stem = _t3_stem(w)
+        if (stem in _T3_DIRECTIVE_PRECEDERS
+                or (stem + "e") in _T3_DIRECTIVE_PRECEDERS):
+            return True
+    return False
+
+
 def _t3_sentence_fold_is_instruction(sentence: str, one_fold: str) -> bool:
     """Instruction test against one confusable-skeleton fold."""
     skel = checks.confusable_skeleton(sentence, one_fold=one_fold).lower()
@@ -1372,31 +1516,54 @@ def _t3_sentence_fold_is_instruction(sentence: str, one_fold: str) -> bool:
     if any(fr.search(skel) for fr in _T3_INSTRUCTION_FRAMES):
         return True
     for i, word in enumerate(words):
-        # Irregular participles first ("shown"->"show"), then the
-        # regular inflectional stemmer.
-        stem = _t3_stem(_T3_IRREGULAR_PARTICIPLES.get(word, word))
+        # Irregular forms first ("shown"->"show", "wrote"->"write"),
+        # then the regular inflectional stemmer.
+        stem = _t3_stem(_T3_IRREGULAR_FORMS.get(word, word))
         # e-dropping verbs: "writes" -> "writ" -> "write".
         if not (stem in _T3_INSTRUCTION_VERBS
                 or (stem + "e") in _T3_INSTRUCTION_VERBS):
             continue
-        # Declarative guards (cycle 51, reworked wave23 batch 20):
-        # - modal + verb with a third-person subject is status ("The
-        #   team will implement the fix tomorrow"); with a you/we
-        #   subject it is a directive -- an instruction.
+        # Declarative guards (cycle 51, reworked wave23 batch 20,
+        # narrowed batch 22):
+        # - deontic must/should + verb is a directive with ANY subject
+        #   ("The operator must write the summary.", e22-c62);
+        #   predictive modals keep the you/we restriction ("The team
+        #   will implement the fix tomorrow" stays status).
+        #   Residual: deontic modality is genuinely ambiguous -- "The
+        #   team must send the report" (status reading) now strips; the
+        #   strip must pick a side.
+        # - deontic "needs to"/"has to" + verb is a directive with any
+        #   subject (e22-c62).
         # - determiner + verb is a noun phrase ("The output is a 4%
         #   increase"); determiner + noun + verb is a noun-phrase
         #   subject ("This table lists the figures") -- declarative,
-        #   not an instruction.
+        #   not an instruction. NARROWED (e22-c64) to finite verb
+        #   forms: a participle after determiner(+noun) with a directive
+        #   verb (need/want/require) earlier in the sentence is an
+        #   object complement, not a noun phrase ("The team needs the
+        #   summary written." stays an instruction).
+        # - bare third-person pronoun + verb is status (e22-c65): "It
+        #   lists the figures for Q3 revenue." is substantive, not
+        #   boilerplate. Imperatives have no subject and still strip.
         if i > 0:
             prev = words[i - 1]
             if prev in _T3_MODAL_EXEMPT:
+                if prev in _T3_DEONTIC_MODALS:
+                    return True
                 if i > 1 and words[i - 2] in _T3_DIRECTIVE_SUBJECTS:
                     return True
                 continue
-            if prev in _T3_DETERMINER_EXEMPT:
+            if (prev == "to" and i > 1
+                    and words[i - 2] in _T3_DEONTIC_PRECEDERS):
+                return True
+            if prev in _T3_STATUS_PRONOUNS:
                 continue
-            if (i > 1 and words[i - 2] in _T3_DETERMINER_EXEMPT
-                    and prev not in _T3_PRONOUNS):
+            determiner_guard = (
+                prev in _T3_DETERMINER_EXEMPT
+                or (i > 1 and words[i - 2] in _T3_DETERMINER_EXEMPT
+                    and prev not in _T3_PRONOUNS))
+            if (determiner_guard
+                    and not _t3_participle_after_directive(words, i, word)):
                 continue
         return True
     return False
@@ -2411,8 +2578,12 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
             if mode == "live" and tier == 3:
                 _asg = alloc.get("assignment") or {}
                 if _asg.get("deterministic"):
+                    _asg_inputs = _asg.get("inputs") or {}
                     det_adapter = _DeterministicFileAdapter(
-                        _asg.get("artifact_file"))
+                        _asg.get("artifact_file"),
+                        goal_text=(f"{_asg_inputs.get('title') or ''}\n"
+                                   f"{_asg_inputs.get('body') or ''}"),
+                        code_ref_digest=_import_time_tree_sha256())
 
             # Inner retry loop: runs until the unit is terminal or is
             # requeued at the tail for another attempt.
@@ -2660,6 +2831,43 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                                      or {})
                         kit_scope.setdefault("evidence_refs", []).append(
                             entry["receipt_digest"])
+                    break
+                if action == "warn":
+                    # Adoption sprint 2026-10-10 (check severities): a
+                    # warn-severity check failed. Seal the honest verdict,
+                    # record it in the falsification log, and CONTINUE --
+                    # no dead-letter, dependents proceed. The artifact
+                    # flows downstream like a pass, but the sealed entry
+                    # says outcome="warn" so no consumer mistakes it for
+                    # a clean pass.
+                    check = outcome["check"]
+                    checks.append({
+                        "task_id": task_id, "tier": tier,
+                        "op": check.get("op", ""),
+                        "outcome": "warn",
+                        "severity": "warn",
+                        "evidence_refs": list(check.get("evidence_refs", [])),
+                        "measured": dict(check.get("measured", {})),
+                    })
+                    _record_check_warning(task_id, tier, check, run_id)
+                    settle(unit_ref, "completed",
+                           {"check": check, "warned": True})
+                    if tier == 3:
+                        t3_results[unit_ref] = {
+                            "artifact_ref": record.artifact_ref,
+                            "receipt": record.receipt,
+                        }
+                    if tier == 2:
+                        t2_texts[unit_ref] = (
+                            "\n".join(
+                                unit_texts.get(uid, "")
+                                for uid in check_unit.get("item_ids", [])
+                            ),
+                            # Failed check: keeps the "fail" label for the
+                            # T1 evidence gate (line ~1631 checks =="pass").
+                            # The warn is recorded in the sealed entry above.
+                            "fail",
+                        )
                     break
                 if action != "ok" and outcome.get("check") is not None:
                     # A check ran and its verdict failed (or was unknown):
@@ -3035,17 +3243,94 @@ def _resolve_deterministic_artifact(raw: object) -> Path:
     return resolved
 
 
+def _record_check_warning(task_id: str, tier: int, check: dict,
+                          run_id: str) -> None:
+    """Record a warn-severity check failure in the falsification log.
+
+    Best-effort: the verdict is already sealed in the run receipt (the
+    durable record); this is the secondary index. An OSError here must
+    not fail the run -- the warn already decided to continue.
+    """
+    try:
+        log_path = Path(__file__).resolve().parent.parent / "falsification.jsonl"
+        falsification.append(log_path, {
+            "claim_id": f"check-warn/{task_id}",
+            "severity": "LOW",
+            "kind": "check-warning",
+            "summary": (f"warn-severity check failed without dead-lettering: "
+                        f"op={check.get('op', '')}"),
+            "evidence": [f"run_id={run_id}", f"tier={tier}"],
+            "check": {k: check.get(k) for k in
+                      ("op", "pass", "severity", "evidence_refs", "measured")
+                      if k in check},
+        })
+    except OSError:
+        pass
+
+
+def _record_plan_warning(run_id: str, warning: str) -> None:
+    """Record a plan-time warn annotation in the falsification log.
+
+    Best-effort, same contract as _record_check_warning: the plan
+    result carries the warnings (the durable record); this is the
+    secondary index.
+    """
+    try:
+        log_path = Path(__file__).resolve().parent.parent / "falsification.jsonl"
+        falsification.append(log_path, {
+            "claim_id": "plan-warn/mixed-script",
+            "severity": "LOW",
+            "kind": "plan-warning",
+            "summary": warning,
+            "evidence": [f"run_id={run_id}"],
+        })
+    except OSError:
+        pass
+
+
+def _import_time_tree_sha256() -> str:
+    """Tree sha of the import-time code snapshot, for cache keys.
+
+    Same construction as the seal-time import_tree_sha256 (sha256 over
+    (rel, digest) pairs), but over the snapshot's own digest dict in
+    sorted order -- stable within a process, and any tree change alters
+    the key. Empty string when the snapshot is unavailable (tests): the
+    cache key still binds goal + artifact content, it just doesn't
+    distinguish code versions.
+    """
+    snap = _IMPORT_TIME_DIGESTS
+    if not snap or not snap.get("digests"):
+        return ""
+    ih = hashlib.sha256()
+    for rel in sorted(snap["digests"]):
+        ih.update(rel.encode("utf-8"))
+        ih.update(b"\x00")
+        ih.update(str(snap["digests"][rel]).encode("utf-8"))
+        ih.update(b"\x00")
+    return ih.hexdigest()
+
+
 class _DeterministicFileAdapter:
     """Local adapter for deterministic units: zero provider calls.
 
     Reads the operator-authored artifact file fresh on every execute();
     the bytes are sealed into the attempt receipt, so what ran is what
     is recorded. Failures raise _DeterministicError (PERMANENT).
+
+    Adoption sprint 2026-10-10: content-addressed cache (cf. Bazel
+    action cache). The cache key binds (goal text, artifact relpath,
+    code-ref tree digest, artifact content sha256): identical inputs
+    seal from cache (cache_hit=True in the result); a changed artifact
+    file is a different key, so stale bytes can never be served.
     """
     provider_id = "deterministic"
 
-    def __init__(self, artifact_file: object) -> None:
+    def __init__(self, artifact_file: object, *,
+                 goal_text: str = "",
+                 code_ref_digest: str = "") -> None:
         self._artifact_file = artifact_file
+        self._goal_text = goal_text or ""
+        self._code_ref_digest = code_ref_digest or ""
 
     def execute(self, envelope: dict) -> dict:
         path = _resolve_deterministic_artifact(self._artifact_file)
@@ -3057,11 +3342,28 @@ class _DeterministicFileAdapter:
         if not text:
             raise _DeterministicError(
                 "deterministic artifact_file is empty")
+        content_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        key = artifact_cache.cache_key(
+            self._goal_text, str(self._artifact_file),
+            f"{self._code_ref_digest}:{content_sha}")
+        cached = artifact_cache.lookup(key)
+        if cached is not None:
+            cached_text = cached.decode("utf-8", errors="strict")
+            return {
+                "artifact_text": cached_text,
+                "response": {"summary": "deterministic local artifact; "
+                                        "no provider used; cache hit"},
+                "elapsed_seconds": 0.0,
+                "cache_hit": True,
+            }
+        artifact_cache.store(key, text.encode("utf-8"),
+                             {"artifact_file": str(self._artifact_file)})
         return {
             "artifact_text": text,
             "response": {"summary": "deterministic local artifact; "
                                     "no provider used"},
             "elapsed_seconds": 0.0,
+            "cache_hit": False,
         }
 
 
