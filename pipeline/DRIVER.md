@@ -432,10 +432,16 @@ mid-edit). Two rules:
    and explicitly does NOT attest the code that executed during the
    run, because a tamper -> execute -> restore cycle between audits is
    invisible by construction. Two tripwires narrow the window: a
-   mid-dispatch live-digest recheck (`midrun-object-drift` joins the
-   gate) and run-start object identities compared at seal
+   mid-dispatch live-digest recheck at a run_id-seeded point
+   (`midrun-object-drift` joins the gate; MEDIUM wave24 batch21-cycle60:
+   the old deterministic midpoint was observable, so any in-process
+   code counting dispatches owned the whole second half -- the point
+   is now hash-derived from run_id, uniform over [1, total_allocs])
+   and run-start object identities compared at seal
    (`object-identity-changed` catches tamper -> re-exec pristine ->
    restore; restoring the IDENTICAL original object stays invisible).
    Residuals: co_firstlineno excluded; origin detects
-   path-substitution, never content-substitution; J-019 malicious
-   measurer stands.
+   path-substitution, never content-substitution; an in-process
+   observer that reads run_id from its envelope can recompute the
+   tripwire point mid-run (window then random-length, not
+   guaranteed-half); J-019 malicious measurer stands.

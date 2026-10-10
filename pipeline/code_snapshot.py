@@ -27,9 +27,17 @@ from __future__ import annotations
 import enum
 import functools
 import hashlib
+from hashlib import sha256 as _sha256  # HIGH wave24 (batch21-cycle59):
+# code_snapshot's hash primitive is bound at IMPORT. hashlib.sha256 is
+# looked up at call time everywhere else -- rebinding it pre-run made
+# every _code_fingerprint identical and blinded the code layer. The
+# bound reference below is unaffected by later rebinding; the audit
+# additionally seals "hash-primitive-rebound" drift when it detects
+# the swap (fail-closed, not just immune).
 import importlib.util
 import re
 import sys
+import threading
 import types
 from pathlib import Path, PosixPath, WindowsPath, \
     PurePosixPath, PureWindowsPath
@@ -76,7 +84,7 @@ def _snapshot_import_time_digests(pdir=None) -> dict:
     digests: dict[str, str] = {}
     for rel, f in _code_ref_files(pdir):
         try:
-            digests[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+            digests[rel] = _sha256(f.read_bytes()).hexdigest()
         except OSError:
             continue
     return {"pdir": str(pdir.resolve()), "digests": digests}
@@ -116,12 +124,20 @@ def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
 #      the measured file (catches substitution from another path, e.g.
 #      a tampered copy under /tmp planted under a measured name).
 #   2. state binding: a canonical digest of the live namespace must match
-#      a fresh exec of the measured disk bytes. Functions/classes by code
-#      fingerprint (bytecode + consts + names -- co_filename and line
-#      numbers excluded, they are load-path artifacts, not behavior),
-#      regexes by (pattern, flags), plain data by canonical repr.
-#      Catches in-memory mutation like the wave-20 neutering, where the
-#      origin is the pristine path and only the object differs.
+#      a fresh exec of the measured disk bytes. Functions by code
+#      fingerprint (bytecode + consts + names + the __globals__ values
+#      the code actually reads -- HIGH wave24: same code object under
+#      evil globals canon'd identical) plus __defaults__/__kwdefaults__
+#      /closure over the whole __wrapped__ chain; classes by attr canon
+#      plus the METACLASS's attr canon (HIGH wave24: evil-metaclass
+#      recreation invisible) with __func__ unwrapped only for exact
+#      staticmethod/classmethod (HIGH wave24: forged descriptors canon
+#      honest while __get__ serves evil); regexes by (pattern, flags),
+#      plain data by canonical repr. Catches in-memory mutation like
+#      the wave-20 neutering, where the origin is the pristine path
+#      and only the object differs. The hash primitive itself is bound
+#      at import (MEDIUM wave24: hashlib.sha256 rebind blinded the
+#      code layer) and a rebind seals hash-primitive-rebound drift.
 #
 # Modules are found two ways. Forward: pipeline/<stem>.py is expected in
 # sys.modules under its canonical name. Reverse: ANY sys.modules entry
@@ -134,11 +150,21 @@ def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
 # as opaque with their live type tag ("module.qualname"). A name opaque
 # on BOTH sides with the SAME type tag is honest unknown, never drift;
 # a DIFFERENT type tag across sides is opaque-type-drift (HIGH wave22
-# T3c: datetime -> lying subclass). A name opaque on exactly ONE side
+# T3c: datetime -> lying subclass). HIGH wave24 (batch21-cycle59): the
+# tag is two writable strings, so both-sides-opaque ALSO compares the
+# type's non-dunder attr canon (a forged "_thread.lock" drifts on attr
+# canon with a perfect tag), and security-surface bindings
+# (_OPAQUE_TYPE_PINS, e.g. allocate._default_lock) are verified by
+# EXACT type identity against the import-time-pinned reference, never
+# the tag. A name opaque on exactly ONE side
 # is drift (HIGH wave22 T2e: C-builtin swap; MEDIUM wave22 T3b: added
 # opaque names seal as object-added, never silent) -- except the
 # allow-listed lazy-init None -> object transition
-# (allocate._default_coordinator), which seals as a note. Container /
+# (allocate._default_coordinator), which seals as a note ONLY when the
+# arriving object's type canons identically to the fresh module's
+# expected type (MEDIUM wave24: the old shape-only check let an evil
+# coordinator seal as a note while _default() served it -- now
+# object-type-mismatch drift). Container /
 # scalar / pattern / path dispatch is exact-type: any SUBCLASS is
 # opaque (HIGH wave22 T2d: dict subclass with honest items() and lying
 # get()). Functions are fingerprinted over the whole __wrapped__ chain
@@ -166,8 +192,10 @@ def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
 # that executed during the run" -- a tamper -> execute -> restore
 # cycle between audits is invisible by construction. Two tripwires
 # narrow the window but do not close it: (1) a mid-dispatch live-digest
-# recheck (no fresh exec) fails the run on un-restored mid-run
-# tampering; (2) run-start object identities are compared at seal --
+# recheck (no fresh exec) at a run_id-seeded point -- MEDIUM wave24:
+# the old deterministic midpoint was observable, handing the attacker
+# the whole second half on a schedule -- fails the run on un-restored
+# mid-run tampering; (2) run-start object identities are compared at seal --
 # canon-identical but identity-changed names seal as
 # object-identity-changed (tamper -> re-exec pristine -> restore is
 # caught; restoring the IDENTICAL original object is not). Both are
@@ -182,9 +210,56 @@ _PATH_TYPES = (PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
 # pattern: the ONLY one-side-opaque transition that seals as a note
 # rather than drift (HIGH wave22 T3b, batch19-cycle53). Everything else
 # opaque-on-exactly-one-side is drift -- fail closed.
-_OPAQUE_NONE_ALLOWLIST = frozenset({
-    ("pipeline.allocate", "_default_coordinator"),
+#
+# MEDIUM wave24 (batch21-cycle59): the value is the EXPECTED TYPE's
+# attribute name on the FRESH module, not a bare membership flag. The
+# old frozenset authenticated the transition SHAPE -- any evil object
+# sealed as a note while _default() served it. Now the arriving
+# object's type must canon identically to the fresh module's expected
+# type (QuotaCoordinator from pristine bytes); anything else is
+# object-type-mismatch drift.
+_OPAQUE_NONE_ALLOWLIST = {
+    ("pipeline.allocate", "_default_coordinator"): "QuotaCoordinator",
+}
+
+# Security-surface opaque bindings: (module, name) -> expected type
+# object, pinned at code_snapshot import (the trust root: first lines
+# of pipeline/__init__, before any measured module or attacker code
+# loads). HIGH wave24 (batch21-cycle59): the both-sides-opaque rule
+# compared __module__/__qualname__ -- both writable strings, so a
+# forged no-op lock printed exactly "_thread.lock" and sealed clean
+# while mutual exclusion was gone. Pinned names are verified by EXACT
+# type identity against the pinned reference, never the tag strings.
+# A legitimate change to the binding's type must update this table
+# alongside -- a silent type change here is drift by design.
+_OPAQUE_TYPE_PINS: dict = {}
+
+
+def _pin_opaque_type(modname, attr, ref_type):
+    _OPAQUE_TYPE_PINS[(modname, attr)] = ref_type
+
+
+try:
+    _pin_opaque_type("pipeline.allocate", "_default_lock",
+                     type(threading.Lock()))
+except Exception:
+    pass
+
+
+# Loader-identity names: never part of the __globals__ fingerprint.
+# They legitimately differ between aliased execs of the same file and
+# rebinding them changes nothing the function does.
+_GLOBAL_IDENTITY_SKIP = frozenset({
+    "__name__", "__doc__", "__package__", "__loader__",
+    "__spec__", "__file__", "__cached__", "__builtins__",
+    "__module__", "__qualname__", "__annotations__",
 })
+
+
+# Metaclass dunders that intercept instance creation: included in the
+# metaclass attr canon (HIGH wave24, batch21-cycle58). All other
+# dunders stay skipped.
+_META_BEHAVIOR_DUNDERS = frozenset({"__call__", "__new__", "__init__"})
 
 
 def _code_fingerprint(code) -> str:
@@ -219,7 +294,7 @@ def _code_fingerprint(code) -> str:
         code.co_freevars,
         code.co_cellvars,
     )
-    return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
+    return _sha256(repr(payload).encode("utf-8")).hexdigest()
 
 
 def _canon_function(value, _seen):
@@ -288,6 +363,40 @@ def _canon_function(value, _seen):
             dopaque = dopaque or o
             dparts.append("cell%d:%s" % (j, t))
         parts.append("L%d:state:(%s)" % (i, ",".join(dparts)))
+        # HIGH wave24 (batch21-cycle58): fingerprint the namespace the
+        # code executes against. types.FunctionType(same_code,
+        # evil_globals) rebinds with a byte-identical code object while
+        # every global the function reads resolves attacker-controlled --
+        # bytecode is not behavior when the namespace is swapped. Only
+        # co_names actually read from globals are bound (bounded,
+        # precise). Loader-identity names (__name__, __spec__, ...) are
+        # skipped: they legitimately differ between aliased execs of the
+        # same file (bare `prompts` vs `pipeline.prompts`) and rebinding
+        # them changes nothing the function does. Modules are skipped
+        # (identity, not behavior -- consistent with
+        # _module_state_digest). Opaque globals (locks, singletons,
+        # foreign objects) are skipped too: they are audited at module
+        # level (one-side-opaque rule, type pins), and including them
+        # would poison comparability -- every function touching a lock
+        # would go opaque -- while their tags carry __module__ strings
+        # that differ under aliased execs.
+        gparts = []
+        g = getattr(fn, "__globals__", None)
+        if type(g) is dict:
+            for gn in sorted(set(getattr(code, "co_names", ())) & set(g)):
+                if gn in _GLOBAL_IDENTITY_SKIP:
+                    continue
+                gv = g[gn]
+                if isinstance(gv, types.ModuleType):
+                    continue
+                try:
+                    t, o = _canon_value(gv, _seen)
+                except Exception:
+                    continue
+                if o:
+                    continue
+                gparts.append("%s=%s" % (gn, t))
+        parts.append("L%d:globals:(%s)" % (i, ",".join(gparts)))
         opaque = opaque or dopaque
     return ("fn(" + "|".join(parts) + ")", opaque)
 
@@ -336,16 +445,59 @@ def _canon_value(value, _seen=frozenset()):
         kc, ko = _canon_value(value.keywords or {}, _seen)
         return ("partial(%s,%s,%s)" % (fc, ac, kc), fo or ao or ko)
     if isinstance(value, type):
+        if id(value) in _seen:
+            return ("<cycle>", True)
+        _seen = _seen | {id(value)}
         parts = []
         opaque = False
         for attr in sorted(vars(value)):
             if attr.startswith("__") and attr.endswith("__"):
                 continue
             sub = vars(value)[attr]
-            sub = getattr(sub, "__func__", sub)  # staticmethod/classmethod
+            # HIGH wave24 (batch21-cycle58): only unwrap __func__ for
+            # EXACT staticmethod/classmethod. The old
+            # getattr(sub, "__func__", sub) trusted an attacker-settable
+            # attribute: a forged descriptor exposing an innocent
+            # __func__ while __get__ serves evil canon'd identically to
+            # the honest method. Any other object carrying __func__
+            # seals the whole class opaque (type-tagged) -- it drifts
+            # via the one-side-opaque rule instead of canon-matching.
+            if type(sub) in (staticmethod, classmethod):
+                sub = sub.__func__
+            elif hasattr(sub, "__func__"):
+                return ("<opaque:descriptor:%s.%s>"
+                        % (type(sub).__module__,
+                           type(sub).__qualname__), True)
             text, sub_opaque = _canon_value(sub, _seen)
             opaque = opaque or sub_opaque
             parts.append("%s=%s" % (attr, text))
+        # HIGH wave24 (batch21-cycle58): the metaclass builds every
+        # instance -- it is behavior, and it was completely outside the
+        # fingerprint. Recreating a class with an evil metaclass and
+        # identical attrs canon'd byte-identical. The metaclass's attrs
+        # join the canon as TEXT (their opaqueness is not propagated:
+        # type's own attrs are C descriptors, which would otherwise
+        # make every class opaque and destroy comparability). An evil
+        # __call__/__new__/__init__ -- the instantiation interception
+        # points -- then drifts on attr canon even with identical class
+        # attrs. Behavior dunders are included; the rest stay skipped.
+        # Attrs, not the __module__/__qualname__ tag: tags are writable
+        # strings (wave24 T2b) and the tag's module prefix shifts under
+        # aliased execs (bare `prompts` vs `pipeline.prompts`).
+        mparts = []
+        for mattr in sorted(vars(type(value))):
+            is_dunder = mattr.startswith("__") and mattr.endswith("__")
+            if is_dunder and mattr not in _META_BEHAVIOR_DUNDERS:
+                continue
+            msub = vars(type(value))[mattr]
+            if type(msub) in (staticmethod, classmethod):
+                msub = msub.__func__
+            try:
+                text, _ = _canon_value(msub, _seen)
+            except Exception:
+                text = "<meta-canon-error>"
+            mparts.append("%s=%s" % (mattr, text))
+        parts.append("metaclass={%s}" % ",".join(mparts))
         return ("class:{" + ",".join(parts) + "}", opaque)
     if isinstance(value, enum.Enum):
         text, sub_opaque = _canon_value(value.value, _seen)
@@ -438,9 +590,57 @@ def _module_state_digest(mod):
     return digest, opaque, otypes, ids
 
 
+def _type_attr_canon(t):
+    """Canon text of a type's non-dunder attrs, or None when uncanonable.
+
+    Used by the both-sides-opaque rule (HIGH wave24, batch21-cycle59):
+    the __module__/__qualname__ tag is two writable strings, so a
+    forged class can match the tag exactly. The attr canon binds what
+    the type DOES -- a no-op lock forged as "_thread.lock" drifts on
+    attr canon even with a perfect tag. None (rather than a guess)
+    when the type cannot be canon'd; callers fall back to the tag.
+    """
+    try:
+        text, _ = _canon_value(t)
+        return text
+    except Exception:
+        return None
+
+
+def _drift_severity(entry):
+    """Evidence rank for the drift cap (LOW wave24, batch21-cycle60).
+
+    The audit seals at most 64 drift entries. The old alphabetical
+    truncation let 70 junk object-added names push the REAL
+    object-drift entry off the sealed evidence -- fail-closed was
+    preserved (the run still failed) but forensics degraded. Entries
+    now sort by severity class first: the entries that name actual
+    tampering always survive the cap; object-added floods truncate
+    among themselves.
+    """
+    for prefixes, rank in (
+        (("origin-mismatch:", "origin-loader-mismatch:",
+          "baseline-exec-failed:", "audit-error:",
+          "hash-primitive-rebound:", "midrun-object-drift:"), 0),
+        (("object-drift:", "opaque-type-drift:",
+          "opaque-type-pin-drift:", "object-identity-changed:",
+          "object-type-mismatch:"), 1),
+        (("object-removed:",), 2),
+        (("object-added:",), 3),
+    ):
+        if entry.startswith(prefixes):
+            return rank
+    return 4
+
+
+def _truncate_drift(entries):
+    return sorted(set(entries),
+                  key=lambda e: (_drift_severity(e), e))[:64]
+
+
 def _digest_sha256(digest):
     """Content hash of a name -> canonical-text digest (sorted, stable)."""
-    h = hashlib.sha256()
+    h = _sha256()
     for k in sorted(digest):
         h.update(k.encode("utf-8"))
         h.update(b"\x00")
@@ -556,6 +756,13 @@ def _audit_live_modules(pdir=None, seal_digests=None):
     result = {"drift": [], "audited": [], "not_loaded": [],
               "opaque": {}, "notes": []}
     try:
+        # MEDIUM wave24 (batch21-cycle59): the canon's hash primitive is
+        # bound at import (_sha256), so a hashlib.sha256 rebind cannot
+        # blind the code layer anymore -- but the rebind itself is
+        # tampering with the measurer's dependencies. Seal it as its
+        # own drift entry (fail-closed), never silently immune.
+        if hashlib.sha256 is not _sha256:
+            result["drift"].append("hash-primitive-rebound:hashlib.sha256")
         pdir = Path(pdir).resolve() if pdir is not None \
             else Path(__file__).resolve().parent
         measured = {}
@@ -658,26 +865,81 @@ def _audit_live_modules(pdir=None, seal_digests=None):
                     # before comparing. A genuine swap (different
                     # qualname or different defining module) still
                     # drifts.
-                    ltag = live_otypes[attr]
-                    prefix = name + "."
-                    if ltag.startswith(prefix):
-                        ltag = fresh_name + ltag[len(name):]
-                    if ltag != fresh_otypes[attr]:
-                        result["drift"].append(
-                            "opaque-type-drift:%s live=%s fresh=%s"
-                            % (tag, live_otypes[attr], fresh_otypes[attr]))
+                    #
+                    # HIGH wave24 (batch21-cycle59): the tag is two
+                    # writable strings -- a forged class prints exactly
+                    # "_thread.lock" and sealed clean. Pinned
+                    # security-surface bindings are verified by EXACT
+                    # type identity against the import-time reference,
+                    # never the tag. All other both-sides-opaque names
+                    # additionally compare the TYPE's non-dunder attr
+                    # canon: a forged class drifts on attr canon even
+                    # when the tag matches (and the alias-exec case
+                    # stays clean, because attr canon carries no
+                    # __module__ strings).
+                    live_ns = getattr(mod, "__dict__", None) or {}
+                    fresh_ns = getattr(fresh, "__dict__", None) or {}
+                    live_val = live_ns.get(attr)
+                    fresh_val = fresh_ns.get(attr)
+                    pin = _OPAQUE_TYPE_PINS.get((fresh_name, attr))
+                    if pin is not None:
+                        if (type(live_val) is not pin
+                                or type(fresh_val) is not pin):
+                            result["drift"].append(
+                                "opaque-type-pin-drift:%s live-type=%s.%s" % (
+                                    tag, type(live_val).__module__,
+                                    type(live_val).__qualname__))
+                    else:
+                        ltag = live_otypes[attr]
+                        prefix = name + "."
+                        if ltag.startswith(prefix):
+                            ltag = fresh_name + ltag[len(name):]
+                        drifted = ltag != fresh_otypes[attr]
+                        ltc = _type_attr_canon(type(live_val))
+                        ftc = _type_attr_canon(type(fresh_val))
+                        if ((ltc is None) != (ftc is None)
+                                or (ltc is not None and ltc != ftc)):
+                            drifted = True
+                        if drifted:
+                            result["drift"].append(
+                                "opaque-type-drift:%s live=%s fresh=%s"
+                                % (tag, live_otypes[attr],
+                                   fresh_otypes[attr]))
                 elif in_ld and in_fo:
                     if (live_digest[attr] == "None"
-                            and (name, attr) in _OPAQUE_NONE_ALLOWLIST):
+                            and (fresh_name, attr) in _OPAQUE_NONE_ALLOWLIST):
                         result["notes"].append(
                             "opaque-none-transition:" + tag)
                     else:
                         result["drift"].append("object-drift:" + tag)
                 elif in_lo and in_fd:
+                    # MEDIUM wave24 (batch21-cycle59): the allow-list
+                    # used to authenticate the transition SHAPE -- any
+                    # evil object sealed as a note while _default()
+                    # served it. Now the arriving object's TYPE must
+                    # canon identically to the fresh module's expected
+                    # type (pristine bytes); anything else is
+                    # object-type-mismatch drift.
+                    expected = _OPAQUE_NONE_ALLOWLIST.get((fresh_name, attr))
                     if (fresh_digest[attr] == "None"
-                            and (name, attr) in _OPAQUE_NONE_ALLOWLIST):
-                        result["notes"].append(
-                            "opaque-none-transition:" + tag)
+                            and expected is not None
+                            and hasattr(fresh, expected)):
+                        live_val = (getattr(mod, "__dict__", None)
+                                    or {}).get(attr)
+                        try:
+                            lt_canon, _ = _canon_value(type(live_val))
+                            ft_canon, _ = _canon_value(
+                                getattr(fresh, expected))
+                            type_ok = lt_canon == ft_canon
+                        except Exception:
+                            type_ok = False
+                        if type_ok:
+                            result["notes"].append(
+                                "opaque-none-transition:" + tag)
+                        else:
+                            result["drift"].append(
+                                "object-type-mismatch:%s expected=%s.%s"
+                                % (tag, name, expected))
                     else:
                         result["drift"].append("object-drift:" + tag)
                 elif in_ld or in_lo:
@@ -688,7 +950,7 @@ def _audit_live_modules(pdir=None, seal_digests=None):
     except Exception as exc:  # fail-closed containment, never false-clean
         result["drift"].append("audit-error:%s: %s"
                               % (type(exc).__name__, exc))
-    result["drift"] = sorted(set(result["drift"]))[:64]
+    result["drift"] = _truncate_drift(result["drift"])
     result["audited"] = sorted(set(result["audited"]))
     result["not_loaded"] = sorted(set(result["not_loaded"]))
     result["notes"] = sorted(set(result["notes"]))

@@ -26,6 +26,7 @@ from .code_snapshot import (
     _digest_sha256,
     _module_state_digest,
     _snapshot_import_time_digests,
+    _truncate_drift,
 )
 
 # Import-time snapshot: taken on the FIRST lines of the package init,
@@ -48,4 +49,5 @@ __all__ = [
     "_digest_sha256",
     "_module_state_digest",
     "_snapshot_import_time_digests",
+    "_truncate_drift",
 ]

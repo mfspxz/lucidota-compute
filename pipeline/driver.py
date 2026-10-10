@@ -82,6 +82,7 @@ try:
         _digest_sha256,
         _module_state_digest,
         _snapshot_import_time_digests,
+        _truncate_drift,
     )
 except ImportError:
     from code_snapshot import (
@@ -91,6 +92,7 @@ except ImportError:
         _digest_sha256,
         _module_state_digest,
         _snapshot_import_time_digests,
+        _truncate_drift,
     )
     _IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
 
@@ -2103,7 +2105,7 @@ def _refresh_seal_time_audit(pipeline_code_ref, pdir=None):
             if attr in d and ids.get(attr) != iid:
                 audit["drift"].append(
                     "object-identity-changed:%s.%s" % (modname, attr))
-    audit["drift"] = sorted(set(audit["drift"]))[:64]
+    audit["drift"] = _truncate_drift(audit["drift"])
     pipeline_code_ref["module_object_drift"] = audit["drift"]
     pipeline_code_ref["attests"] = (
         "measured files' bytes on disk at import and at seal, and the "
@@ -2112,6 +2114,29 @@ def _refresh_seal_time_audit(pipeline_code_ref, pdir=None):
         "bytes). Does NOT attest the code that executed during the run: "
         "tamper->execute->restore between audits is invisible by "
         "construction (see DRIVER.md).")
+
+
+def _tripwire_point(run_id: str, total_allocs: int) -> int | None:
+    """Dispatch index that fires the mid-run object tripwire.
+
+    MEDIUM wave24 (batch21-cycle60): the midpoint (total_allocs+1)//2
+    was deterministic and externally observable -- any in-process code
+    that can count dispatches (a provider adapter, a worker, an import
+    hook) knew EXACTLY when the tripwire fired and got a guaranteed
+    tamper window for the entire second half. The point is now
+    hash-derived from run_id, uniform over [1, total_allocs]:
+    run_id carries microseconds + pid, so the point is unpredictable
+    before the run starts. None when there is nothing to split
+    (total_allocs <= 1 keeps the old no-tripwire behavior).
+
+    Residual (documented in DRIVER.md): an in-process observer that
+    reads run_id from its envelope can recompute the point mid-run --
+    the window is then random-length, not guaranteed-half.
+    """
+    if total_allocs <= 1:
+        return None
+    digest = hashlib.sha256(str(run_id).encode("utf-8")).hexdigest()
+    return 1 + (int(digest, 16) % total_allocs)
 
 
 def _midrun_object_tripwire(pipeline_code_ref):
@@ -2144,7 +2169,7 @@ def _midrun_object_tripwire(pipeline_code_ref):
         if _digest_sha256(live_digest) != snap.get("digest_sha256"):
             drift.append("midrun-object-drift:%s" % modname)
     if drift:
-        pipeline_code_ref["midrun_object_drift"] = sorted(set(drift))[:64]
+        pipeline_code_ref["midrun_object_drift"] = _truncate_drift(drift)
 
 
 def _rpm_state_sha256(pdir=None) -> str | None:
@@ -2291,9 +2316,16 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     attempts_made: dict = {}
     aborted = False
     # HIGH wave22 T4a structural (batch19-cycle54): mid-run tripwire
-    # state -- one live-digest recheck at the dispatch midpoint.
+    # state -- one live-digest recheck at a run_id-seeded point.
+    # MEDIUM wave24 (batch21-cycle60): the old (total_allocs+1)//2
+    # midpoint was deterministic and observable -- any in-process code
+    # counting dispatches knew exactly when the tripwire fired and
+    # owned the entire second half. The point is now hash-derived
+    # from run_id (microseconds + pid: unpredictable before the run),
+    # uniform over [1, total_allocs].
     midrun_checked = False
     total_allocs = len(allocs)
+    tripwire_point = _tripwire_point(run_id, total_allocs)
 
     def record_attempt(task_id, tier, n, record) -> dict:
         receipt = dict(record.receipt or {})
@@ -2341,12 +2373,13 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                 break
             # HIGH wave22 T4a structural (batch19-cycle54): mid-run
             # tripwire -- re-verify the live-side digest against the
-            # run-start snapshot once at the dispatch midpoint. Catches
-            # mid-run tampering that has not yet been restored; a
-            # tamper->restore cycle fully inside one half still evades
-            # (documented in `attests`).
-            if (not midrun_checked and total_allocs > 1
-                    and len(attempts) >= (total_allocs + 1) // 2):
+            # run-start snapshot once at the run_id-seeded point (not
+            # the observable midpoint; MEDIUM wave24 batch21-cycle60).
+            # Catches mid-run tampering that has not yet been restored;
+            # a tamper->restore cycle fully inside one half still evades
+            # (documented in `attests` and DRIVER.md).
+            if (not midrun_checked and tripwire_point is not None
+                    and len(attempts) >= tripwire_point):
                 midrun_checked = True
                 _midrun_object_tripwire(pipeline_code_ref)
             # schedule_order indexes inter-bundle deps from the allocations
