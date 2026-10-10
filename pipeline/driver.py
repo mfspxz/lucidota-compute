@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import importlib
 import json
 import os
@@ -315,6 +316,14 @@ def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
     if not ok:
         return {"ok": False, "errors": list(verrs)}
     pw_dict = pw.to_dict()
+    # MEDIUM J-004: the driver never commits to unbounded dispatch.
+    # (The format validator deliberately allows large goal counts --
+    # partition/assign handle them; execution is what gets bounded.)
+    n_goals = len(pw_dict.get("goals", []))
+    if n_goals > workorder.MAX_GOALS:
+        return {"ok": False, "errors": [
+            f"workorder: {n_goals} goals exceeds MAX_GOALS="
+            f"{workorder.MAX_GOALS} (split into smaller work orders)"]}
 
     t3_units = partition.partition_checklist(pw_dict)
     t2_bundles = partition.group_related(pw_dict, t3_units)
@@ -452,26 +461,66 @@ def format_plan(plan: dict) -> str:
 # Run receipts + reports (Goal 6)
 # ---------------------------------------------------------------------------
 
-def seal_run_receipt(attempts: list) -> dict:
+def _seal_key() -> bytes | None:
+    """Operator-held seal key (HIGH J-009 2026-10-10).
+
+    PIPELINE_SEAL_KEY, when set, upgrades the run-receipt seal from
+    tamper-evident to authenticated: chain steps become HMAC-SHA256
+    under the key instead of plain SHA256, so tampering + resealing
+    with the public seal_run_receipt() no longer verifies clean --
+    the attacker doesn't have the key. The key never enters the
+    receipt; the receipt declares seal.keyed so verifiers know the
+    seal's strength. Unset (default): legacy unkeyed chain, declared
+    keyed=false (honest about the weaker guarantee).
+    """
+    raw = os.environ.get("PIPELINE_SEAL_KEY", "")
+    return raw.encode("utf-8") if raw else None
+
+
+def _chain_step(prev: str, receipt_id: str, receipt_digest: str,
+                key: bytes | None) -> str:
+    data = _canonical_bytes({"prev": prev, "receipt_id": receipt_id,
+                             "receipt_digest": receipt_digest})
+    if key is not None:
+        return hmac.new(key, data, hashlib.sha256).hexdigest()
+    return _sha256_hex(data)
+
+
+def seal_run_receipt(attempts: list, key: bytes | None = None) -> dict:
     """Envelope seal: sha256 chain over attempt receipts in dispatch order.
 
     attempts: list of {"receipt_id", "receipt_digest"}. The chain head binds
     the full ordered sequence; any reorder/tamper changes the head.
+    key (None = read PIPELINE_SEAL_KEY): when set, steps are HMAC-SHA256
+    under the key (authenticated seal); otherwise plain SHA256
+    (tamper-evident only). The receipt records which it is.
     """
+    if key is None:
+        # None means "not provided" -> read env. An explicit empty key
+        # is treated as unkeyed (there is no key to authenticate with).
+        key = _seal_key()
+    if not key:
+        key = None
     prev = "genesis"
     for a in attempts:
-        prev = _sha256_hex(_canonical_bytes({
-            "prev": prev,
-            "receipt_id": a.get("receipt_id", ""),
-            "receipt_digest": a.get("receipt_digest", ""),
-        }))
-    return {"chain_head": prev, "n_attempts": len(attempts)}
+        prev = _chain_step(prev, a.get("receipt_id", ""),
+                           a.get("receipt_digest", ""), key)
+    return {"chain_head": prev, "n_attempts": len(attempts),
+            "keyed": key is not None}
 
 
-def verify_run_receipt(receipt: dict) -> list[str]:
+def verify_run_receipt(receipt: dict, key: bytes | None = None) -> list[str]:
     """Verify a run receipt by recomputation. Returns violations (empty =
     valid). Checks: every attempt's receipt_digest against its embedded
-    attempt_receipt, and the seal chain head against the sealed sequence."""
+    attempt_receipt, and the seal chain head against the sealed sequence.
+
+    key (None = read PIPELINE_SEAL_KEY): must be the key the receipt was
+    sealed with. A receipt sealed keyed that is verified without the key
+    fails with seal_key_missing (fail-closed) -- never a silent pass.
+    Temporal binding (HIGH J-010): every attempt's recorded_at must parse
+    as ISO-8601, fall inside the run's [started_at, finished_at] window,
+    and be monotone non-decreasing in dispatch order.
+    """
     if not isinstance(receipt, dict):
         return ["malformed_receipt"]
     violations: list[str] = []
@@ -498,15 +547,72 @@ def verify_run_receipt(receipt: dict) -> list[str]:
             "receipt_id": a.get("receipt_id", ""),
             "receipt_digest": a.get("receipt_digest", ""),
         })
+    if key is None:
+        key = _seal_key()
     seal = receipt.get("seal") or {}
     if not isinstance(seal, dict):
         # A non-dict seal is malformed, not a chain to recompute --
         # never let .get raise a raw AttributeError (red-team 9A).
         return violations + ["seal_malformed"]
-    if seal_run_receipt(sealed_inputs) != {
+    if seal.get("keyed") and key is None:
+        # Authenticated seal, no key offered: cannot verify. Fail
+        # closed with a named violation, not a generic mismatch.
+        violations.append("seal_key_missing")
+    elif seal_run_receipt(sealed_inputs, key=key) != {
             "chain_head": seal.get("chain_head", ""),
-            "n_attempts": seal.get("n_attempts", -1)}:
+            "n_attempts": seal.get("n_attempts", -1),
+            "keyed": seal.get("keyed", False)}:
         violations.append("seal_chain_mismatch")
+    violations.extend(_check_temporal_binding(receipt, attempts))
+    return violations
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp; None on any failure (never raises)."""
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _check_temporal_binding(receipt: dict, attempts: list) -> list[str]:
+    """HIGH J-010: bind attempt timestamps to the run window.
+
+    Every attempt's recorded_at must parse as ISO-8601, fall inside the
+    run's [started_at, finished_at] window, and be monotone
+    non-decreasing in dispatch order. A resealed receipt with backdated
+    attempts (2020 for a 2026 run) now fails loudly instead of
+    verifying clean. Unparseable timestamps fail closed.
+    """
+    violations: list[str] = []
+    start = _parse_iso(receipt.get("started_at"))
+    end = _parse_iso(receipt.get("finished_at"))
+    if start is None or end is None:
+        # No window to bind against (hand-built receipt): the seal still
+        # covers integrity; time claims are simply unchecked.
+        return violations
+    prev: datetime | None = None
+    for a in attempts:
+        if not isinstance(a, dict):
+            continue
+        rec = a.get("attempt_receipt")
+        if not isinstance(rec, dict):
+            continue
+        task = str(a.get("task_id", "?"))
+        ts = _parse_iso(rec.get("recorded_at"))
+        if ts is None:
+            violations.append(f"recorded_at_unparseable:{task}")
+            continue
+        if not (start <= ts <= end):
+            violations.append(f"recorded_at_out_of_window:{task}")
+        if prev is not None and ts < prev:
+            violations.append(f"recorded_at_not_monotone:{task}")
+        prev = ts if prev is None or ts > prev else prev
     return violations
 
 
@@ -897,13 +1003,15 @@ def _dependents(allocs: list, plan: dict) -> dict:
 
 def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
              wo_bytes: bytes, adapter=None, quota_guard=None,
-             dispatch_client=None) -> int:
+             dispatch_client=None, sleep_fn=None) -> int:
     """Execute the plan: dispatch loop with tier checks, retry, quota guards.
 
     adapter: injected provider adapter (live). None in live mode is a plain
     error. quota_guard: injectable driver_guards.QuotaGuard (tests).
     dispatch_client: shadow defaults to FakeDispatchClient (hermetic);
     live defaults to the real dispatch module.
+    sleep_fn: injectable sleep for retry backoff (tests pass a recorder;
+    default time.sleep). HIGH J-002: the computed backoff is honored.
     """
     # PH-C1-002: a programmatic caller passing args=None gets a plain
     # error, never a raw AttributeError deep in the run.
@@ -981,6 +1089,9 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     retry_loop = driver_guards.RetryLoop(
         max_attempts=args.max_attempts,
         dead_letter_path=run_dir / "dead-letter.jsonl")
+    # HIGH J-002: honor the computed retry backoff. Injectable so tests
+    # don't sleep through real backoff windows.
+    _sleep = sleep_fn if callable(sleep_fn) else time.sleep
 
     allocs = list(plan["allocations"])
     deps = _dependents(allocs, plan)
@@ -1244,6 +1355,13 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
 
                 action = outcome["action"]
                 if action == "retry_at_tail":
+                    # HIGH J-002: the retry policy computed a backoff and
+                    # the driver used to ignore it (0.104s vs mandated
+                    # 30s), hot-looping rate-limited providers into 429s.
+                    # Honor it before requeueing.
+                    backoff_s = outcome.get("backoff_s") or 0
+                    if backoff_s > 0:
+                        _sleep(backoff_s)
                     remaining.append(alloc)  # tail, never head-of-line
                     break
                 if action == "ok":

@@ -255,10 +255,15 @@ def test_c16_driver_retry_seals(tmp_path, monkeypatch):
     rd = tmp_path / "runs"
     args = driver.parse_args([wo, "--live", "--run-dir", str(rd),
                               "--max-attempts", "3"])
+    sleeps: list = []
     rc = driver.run_exec(args, "live", Path(wo), Path(wo).read_bytes(),
                          adapter=_FlakyAdapter(),
-                         dispatch_client=FakeDispatchClient())
+                         dispatch_client=FakeDispatchClient(),
+                         sleep_fn=sleeps.append)
     assert rc == 0
+    # HIGH J-002: the retry honored the computed backoff (RETRYABLE
+    # attempt 1 -> 30s) instead of hot-looping.
+    assert sleeps == [30], sleeps
     receipt = (rd / "run-receipt.json")
     assert receipt.exists()
     run = json.loads(receipt.read_text(encoding="utf-8"))

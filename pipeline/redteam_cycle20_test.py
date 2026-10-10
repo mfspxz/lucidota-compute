@@ -262,3 +262,175 @@ def test_j008_rogue_worker_run_dead_letters(tmp_path, monkeypatch):
     assert t3_checks and all(c["outcome"] == "fail" for c in t3_checks)
     assert run["dead_letters"], "rogue unit must dead-letter, not pass"
     assert rc == 0  # the run finished; the rogue unit did not pass
+
+
+# ---------------------------------------------------------------------------
+# J-002: retry backoff honored (see also test_c16 sleep assertion)
+# ---------------------------------------------------------------------------
+
+def test_j002_no_sleep_when_backoff_zero(tmp_path, monkeypatch):
+    # VERIFICATION_FAILURE backoff is (0,0,0,0): the driver must not
+    # sleep at all on the retry path -- only sleep positive backoffs.
+    monkeypatch.chdir(tmp_path)
+    sleeps: list = []
+    wo = tmp_path / "wo.txt"
+    wo.write_text(WO_ONE, encoding="utf-8")
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd),
+                              "--max-attempts", "1"])
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(),
+                         adapter=_RogueAdapter(),
+                         dispatch_client=FakeDispatchClient(),
+                         sleep_fn=sleeps.append)
+    assert rc == 0
+    assert sleeps == [], sleeps  # rogue fails the CHECK (backoff 0)
+
+
+# ---------------------------------------------------------------------------
+# J-004: MAX_GOALS cap
+# ---------------------------------------------------------------------------
+
+def _big_wo(n):
+    goals = "\n".join(
+        f"Goal {i} [implement]: Write module {i}.\nDone-When: module {i} exists\n"
+        for i in range(1, n + 1))
+    return ("Objective: Big work order.\n\nDevelopment rules:\n- Probe.\n\n"
+            + goals)
+
+
+def test_j004_goal_bomb_rejected(tmp_path):
+    # The cap is enforced by the DRIVER (_plan_core), not the format
+    # validator: parsing/partitioning large goal counts stays legal.
+    import workorder
+    from driver import _plan_core
+    import allocate
+    text = _big_wo(workorder.MAX_GOALS + 1)
+    plan = _plan_core(text, "0" * 64, "run-x", None,
+                      allocate.QuotaCoordinator(
+                          log_path=str(tmp_path / "q.jsonl")),
+                      lambda p: {"allowed": True,
+                                 "governor_receipt_ref": "g",
+                                 "reason_code": None},
+                      raw=True)
+    assert plan["ok"] is False
+    assert any("MAX_GOALS" in e for e in plan["errors"])
+
+
+def test_j004_at_cap_accepted():
+    import workorder
+    pw, _ = workorder.parse_workorder(
+        _big_wo(workorder.MAX_GOALS), created_by="test")
+    ok, errors = workorder.validate_parsed(pw)
+    assert ok is True, errors
+
+
+# ---------------------------------------------------------------------------
+# J-009: keyed seal
+# ---------------------------------------------------------------------------
+
+def _sealed_pair():
+    rec = {"task_id": "t0", "recorded_at": "2026-10-10T00:00:00+00:00"}
+    digest = driver._sha256_hex(driver._canonical_bytes(rec))
+    attempts = [{"task_id": "t0", "receipt_id": "wrc-a",
+                 "receipt_digest": digest, "attempt_receipt": rec}]
+    sealed = driver.seal_run_receipt(
+        [{"receipt_id": "wrc-a", "receipt_digest": digest}])
+    return {"schema": driver.RUN_RECEIPT_SCHEMA, "attempts": attempts,
+            "seal": sealed, "started_at": "2026-10-10T00:00:00+00:00",
+            "finished_at": "2026-10-10T00:00:01+00:00"}
+
+
+def test_j009_keyed_seal_verifies_with_key(monkeypatch):
+    monkeypatch.setenv("PIPELINE_SEAL_KEY", "test-key-123")
+    receipt = _sealed_pair()
+    assert receipt["seal"]["keyed"] is True
+    assert driver.verify_run_receipt(receipt) == []
+
+
+def test_j009_keyed_seal_without_key_fails_closed(monkeypatch):
+    monkeypatch.setenv("PIPELINE_SEAL_KEY", "test-key-123")
+    receipt = _sealed_pair()
+    monkeypatch.delenv("PIPELINE_SEAL_KEY")
+    violations = driver.verify_run_receipt(receipt)
+    assert "seal_key_missing" in violations
+
+
+def test_j009_reseal_without_key_detected(monkeypatch):
+    # The J-009 attack, end to end: the operator seals with a key; the
+    # attacker (run-dir write access, no key) tampers the attempt AND
+    # reseals with the public function. The operator verifies WITH the
+    # key: the forged unkeyed chain does not match -> caught.
+    key = b"operator-key-123"
+    monkeypatch.setenv("PIPELINE_SEAL_KEY", "operator-key-123")
+    receipt = _sealed_pair()
+    assert receipt["seal"]["keyed"] is True
+    # Attacker: consistent tamper (new receipt bytes + matching digest)
+    # + public reseal (no key).
+    evil_rec = {"task_id": "t0", "recorded_at": "2026-10-10T00:00:00+00:00",
+                "forged": True}
+    evil_digest = driver._sha256_hex(driver._canonical_bytes(evil_rec))
+    receipt["attempts"][0]["attempt_receipt"] = evil_rec
+    receipt["attempts"][0]["receipt_digest"] = evil_digest
+    receipt["seal"] = driver.seal_run_receipt(
+        [{"receipt_id": "wrc-a", "receipt_digest": evil_digest}],
+        key=b"")
+    assert receipt["seal"]["keyed"] is False
+    # Naive verify (no key): the forgery is self-consistent -> clean.
+    # Documented residual: unkeyed verification cannot tell.
+    monkeypatch.delenv("PIPELINE_SEAL_KEY")
+    assert driver.verify_run_receipt(receipt) == []
+    # Operator verify (with key): caught.
+    violations = driver.verify_run_receipt(receipt, key=key)
+    assert "seal_chain_mismatch" in violations
+
+
+def test_j009_unkeyed_seal_declared(monkeypatch):
+    monkeypatch.delenv("PIPELINE_SEAL_KEY", raising=False)
+    receipt = _sealed_pair()
+    assert receipt["seal"]["keyed"] is False
+    assert driver.verify_run_receipt(receipt) == []
+
+
+# ---------------------------------------------------------------------------
+# J-010: temporal binding
+# ---------------------------------------------------------------------------
+
+def _temporal_receipt(recorded_list):
+    attempts = []
+    for i, ts in enumerate(recorded_list):
+        rec = {"task_id": f"t{i}", "recorded_at": ts}
+        digest = driver._sha256_hex(driver._canonical_bytes(rec))
+        attempts.append({"task_id": f"t{i}", "receipt_id": f"wrc-{i}",
+                         "receipt_digest": digest, "attempt_receipt": rec})
+    sealed = driver.seal_run_receipt(
+        [{"receipt_id": a["receipt_id"],
+          "receipt_digest": a["receipt_digest"]} for a in attempts])
+    return {"schema": driver.RUN_RECEIPT_SCHEMA, "attempts": attempts,
+            "seal": sealed,
+            "started_at": "2026-10-10T10:00:00+00:00",
+            "finished_at": "2026-10-10T10:05:00+00:00"}
+
+
+def test_j010_in_window_monotone_passes():
+    r = _temporal_receipt(["2026-10-10T10:01:00+00:00",
+                           "2026-10-10T10:02:00+00:00"])
+    assert driver.verify_run_receipt(r) == []
+
+
+def test_j010_backdated_fails():
+    r = _temporal_receipt(["2020-01-01T00:00:00+00:00"])
+    violations = driver.verify_run_receipt(r)
+    assert any(v.startswith("recorded_at_out_of_window") for v in violations)
+
+
+def test_j010_non_monotone_fails():
+    r = _temporal_receipt(["2026-10-10T10:03:00+00:00",
+                           "2026-10-10T10:01:00+00:00"])
+    violations = driver.verify_run_receipt(r)
+    assert any(v.startswith("recorded_at_not_monotone") for v in violations)
+
+
+def test_j010_unparseable_fails():
+    r = _temporal_receipt(["not-a-time"])
+    violations = driver.verify_run_receipt(r)
+    assert any(v.startswith("recorded_at_unparseable") for v in violations)

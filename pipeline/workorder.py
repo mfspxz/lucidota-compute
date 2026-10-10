@@ -155,6 +155,14 @@ ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
 # ---------------------------------------------------------------------------
 
 OBJECTIVE_MAX_CHARS = 4096
+
+# MEDIUM J-004: hard cap on goals per work order, enforced by the
+# DRIVER (not the format validator -- parsing/partitioning large goal
+# counts is legitimate; committing the driver to unbounded dispatch is
+# not). A 5,000-goal work order parsed, partitioned, and dispatched
+# with no cap or warning. Bound it: split the work order or run it in
+# explicitly bounded pieces.
+MAX_GOALS = 500
 GOAL_BODY_MAX_CHARS = 4096
 RULES_TOTAL_MAX_CHARS = 4096
 TYPE_ID_MAX_CHARS = 64
