@@ -39,6 +39,7 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +64,205 @@ DEFAULT_PATH = Path(__file__).resolve().parent.parent / "falsification.jsonl"
 #: independence needs an external append-only system (the ledger).
 DEFAULT_WITNESS_PATH = Path(__file__).resolve().parent.parent / \
     "falsification.witness.json"
+
+#: External anchoring (HIGH GENESIS-pin-bypass 2026-10-10, wave11).
+#: The witness pin was bypassed by the exact attack it was built to stop:
+#: re-chain the forged log (0.08s), the GENESIS anchor matches the forged
+#: prefix, ``pin-legacy`` returns rc=0 and pins the forgery. The pin's
+#: security reduced entirely to witness-file integrity, which has no
+#: protection beyond the log's. Pattern across waves 9-11: trust anchors
+#: built inside the trust domain they anchor. The fix moves the anchor
+#: OUTSIDE the writer's write domain: the proof-ledger
+#: (~/workspace/proof-ledger/ledger.jsonl) is append-only, hash-chained,
+#: and independently auditable (``pl audit``) by parties other than the
+#: pipeline. The legacy pin is published there under a well-known claim
+#: id with FIRST-WRITE-WINS semantics: the earliest pin assertion is
+#: authoritative, so an attacker who rewrites log + witness cannot move
+#: the anchor without rewriting the shared ledger chain (detectable by
+#: any independent ``pl audit``) or publishing a visibly conflicting
+#: second pin (itself tamper evidence). Honest boundary: an attacker
+#: with full VM write access who rewrites the ledger chain too forges
+#: consistently -- but that attack breaks the chain for every other
+#: ledger consumer, unlike the silent single-file rewrite.
+LEDGER_PIN_CLAIM_ID = "falsification-legacy-pin"
+LEDGER_HEAD_CLAIM_ID = "falsification-chain-head"
+PL_BIN = Path(__file__).resolve().parent.parent.parent / "proof-ledger" / "pl"
+
+
+def _pl_ledger_path(ledger_path: str | Path | None = None) -> Path:
+    """Resolve the proof-ledger path: explicit arg, PL_LEDGER env, default."""
+    if ledger_path is not None:
+        return Path(ledger_path)
+    env = os.environ.get("PL_LEDGER")
+    if env:
+        return Path(env)
+    return Path.home() / "workspace" / "proof-ledger" / "ledger.jsonl"
+
+
+def _run_pl(*argv: str, ledger_path: str | Path | None = None,
+            timeout: int = 30) -> tuple[int | None, str, str]:
+    """Run the pl binary. Returns (rc, stdout, stderr); rc None if missing."""
+    env = dict(os.environ)
+    env["PL_LEDGER"] = str(_pl_ledger_path(ledger_path))
+    try:
+        proc = subprocess.run([str(PL_BIN), *argv], env=env,
+                              capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return None, "", f"pl binary missing: {PL_BIN}"
+    except subprocess.TimeoutExpired:
+        return None, "", "pl timed out"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _ledger_records(ledger_path: str | Path | None = None) -> list[dict]:
+    """Parse the proof-ledger JSONL into record dicts (skips bad lines)."""
+    lp = _pl_ledger_path(ledger_path)
+    if not lp.exists():
+        return []
+    out = []
+    try:
+        for ln in lp.read_text(encoding="utf-8").split("\n"):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    except OSError:
+        return []
+    return out
+
+
+def _parse_evidence_pin(evidence: object) -> str | None:
+    """Extract legacy_prefix_sha256=<64hex> from a pl evidence string."""
+    if not isinstance(evidence, str):
+        return None
+    for token in evidence.split():
+        if token.startswith("legacy_prefix_sha256="):
+            pin = token.split("=", 1)[1]
+            if len(pin) == 64 and all(c in "0123456789abcdef" for c in pin):
+                return pin
+    return None
+
+
+def read_ledger_pins(ledger_path: str | Path | None = None
+                     ) -> list[tuple[str, str]]:
+    """All (pin, recorded_at) published under the legacy-pin claim, in order.
+
+    First-write-wins: the EARLIEST assertion is authoritative. A second pin
+    assertion is not an update -- it is conflicting-anchor tamper evidence.
+    """
+    pins = []
+    for rec in _ledger_records(ledger_path):
+        if rec.get("kind") != "assertion":
+            continue
+        if rec.get("claim_id") != LEDGER_PIN_CLAIM_ID:
+            continue
+        pin = _parse_evidence_pin(rec.get("evidence"))
+        if pin:
+            pins.append((pin, str(rec.get("recorded_at", ""))))
+    return pins
+
+
+def read_ledger_heads(ledger_path: str | Path | None = None
+                      ) -> list[tuple[int, str, str]]:
+    """All (seq, head_hash, recorded_at) under the chain-head claim, in order.
+
+    Latest-wins for heads (they advance). Unlike pins, multiple head
+    assertions are normal -- publish-head runs periodically.
+    """
+    heads = []
+    for rec in _ledger_records(ledger_path):
+        if rec.get("kind") != "assertion":
+            continue
+        if rec.get("claim_id") != LEDGER_HEAD_CLAIM_ID:
+            continue
+        ev = rec.get("evidence")
+        if not isinstance(ev, str):
+            continue
+        seq = hsh = None
+        for token in ev.split():
+            if token.startswith("seq="):
+                try:
+                    seq = int(token.split("=", 1)[1])
+                except ValueError:
+                    seq = None
+            elif token.startswith("head_hash="):
+                hsh = token.split("=", 1)[1]
+        if isinstance(seq, int) and isinstance(hsh, str) and len(hsh) == 64:
+            heads.append((seq, hsh, str(rec.get("recorded_at", ""))))
+    return heads
+
+
+def publish_pin_to_ledger(pin: str, seq: int | None,
+                          ledger_path: str | Path | None = None
+                          ) -> tuple[bool, str]:
+    """Publish the legacy-prefix pin to the proof-ledger (first-write-wins).
+
+    Runs ``pl claim`` (idempotent) then ``pl assert``. Refuses when a pin
+    is already published: the earliest pin is authoritative and a second
+    pin is conflicting-anchor tamper evidence, never an update.
+    """
+    if len(pin) != 64:
+        return False, "pin must be 64 hex chars"
+    existing = read_ledger_pins(ledger_path)
+    if existing:
+        return False, (f"REFUSED: ledger pin already published at "
+                       f"{existing[0][1]} (first-write-wins); a second pin "
+                       f"would be conflicting-anchor tamper evidence")
+    rc, out, err = _run_pl("claim", f"id={LEDGER_PIN_CLAIM_ID}",
+                           "kind=falsification-pin", ledger_path=ledger_path)
+    if rc is None:
+        return False, f"pl unavailable: {err}"
+    if rc != 0 and "already recorded" not in (out + err):
+        return False, f"pl claim failed rc={rc}: {(out + err).strip()[:200]}"
+    ev = f"legacy_prefix_sha256={pin}"
+    if seq is not None:
+        ev += f" pinned_at_seq={seq}"
+    rc, out, err = _run_pl("assert", f"id={LEDGER_PIN_CLAIM_ID}",
+                           "state=proven", f"evidence={ev}",
+                           ledger_path=ledger_path)
+    if rc != 0:
+        return False, f"pl assert failed rc={rc}: {(out + err).strip()[:200]}"
+    return True, f"ledger pin published: {pin[:12]}..."
+
+
+def publish_head_to_ledger(seq: int, head_hash: str,
+                           ledger_path: str | Path | None = None
+                           ) -> tuple[bool, str]:
+    """Publish the current chain head to the proof-ledger (latest-wins).
+
+    A tripwire for the incompetent variant: an attacker who rewrites the
+    log but does not publish a new head is caught by the ledger/head
+    comparison in verify(). A knowledgeable attacker who also publishes
+    a head leaves a visible assertion in the shared ledger -- unlike the
+    silent witness rewrite. Documented boundary, not a strong anchor;
+    the pin (first-write-wins) is the strong one.
+    """
+    if len(head_hash) != 64:
+        return False, "head_hash must be 64 hex chars"
+    rc, out, err = _run_pl("claim", f"id={LEDGER_HEAD_CLAIM_ID}",
+                           "kind=falsification-head", ledger_path=ledger_path)
+    if rc is None:
+        return False, f"pl unavailable: {err}"
+    if rc != 0 and "already recorded" not in (out + err):
+        return False, f"pl claim failed rc={rc}: {(out + err).strip()[:200]}"
+    rc, out, err = _run_pl("assert", f"id={LEDGER_HEAD_CLAIM_ID}",
+                           "state=proven",
+                           f"evidence=seq={seq} head_hash={head_hash}",
+                           ledger_path=ledger_path)
+    if rc != 0:
+        return False, f"pl assert failed rc={rc}: {(out + err).strip()[:200]}"
+    return True, f"ledger head published: seq={seq} {head_hash[:12]}..."
+
+
+def ledger_chain_ok(ledger_path: str | Path | None = None) -> bool:
+    """Check the proof-ledger's own chain integrity via ``pl audit``."""
+    rc, _out, _err = _run_pl("audit", ledger_path=ledger_path, timeout=60)
+    return rc == 0
 
 
 def _canonical(obj) -> bytes:
@@ -222,7 +422,8 @@ def append(path: str | Path, fields: dict,
 
 
 def verify(path: str | Path,
-           witness_path: str | Path | None = None) -> list[str]:
+           witness_path: str | Path | None = None,
+           check_ledger: bool = True) -> list[str]:
     """Verify the hash chain. Returns violations (empty = valid).
 
     When a witness file is given (or the default sibling exists), the
@@ -232,6 +433,23 @@ def verify(path: str | Path,
     violation (fresh setups); a stale witness (behind the log, e.g.
     crash between writes) is not a violation either -- only a witness
     AHEAD of or DIVERGING from the log tail breaks.
+
+    External anchoring (HIGH GENESIS-pin-bypass 2026-10-10, wave11):
+    when check_ledger is true (default), the proof-ledger is consulted
+    for the legacy-pin claim. The EARLIEST pin assertion is
+    authoritative (first-write-wins); a second pin is conflicting
+    tamper evidence. A log whose legacy prefix disagrees with the
+    ledger pin is forged -- this catches the wave-11 bypass (forge +
+    re-chain + pin-legacy rc=0), which the in-domain witness pin could
+    not. A missing ledger pin is not a violation (anchor not yet
+    published); a missing/unavailable pl binary degrades to the
+    witness-only check, documented here rather than failing closed,
+    because failing closed on missing external infra would break
+    fresh setups and offline verification. The ledger anchor is
+    per-log: it applies to the default production log path, or when
+    PL_LEDGER is explicitly set (a scratch log legitimately has a
+    different prefix; consulting the production pin for it would be a
+    false positive by design).
     """
     p = Path(path)
     violations: list[str] = []
@@ -326,11 +544,79 @@ def verify(path: str | Path,
                 f"of log tail seq={tail_seq} -- log truncated")
         # w_seq < tail_seq: stale witness (crash between writes); the
         # log itself verifies, so this is not a violation.
+    if check_ledger and _ledger_applies_to(path):
+        violations.extend(_verify_ledger_anchor(legacy_bytes, tail_seq,
+                                                tail_hash))
+    return violations
+
+
+def _ledger_applies_to(path: str | Path) -> bool:
+    """Whether the proof-ledger anchor applies to this log path.
+
+    The ledger pin anchors THE production falsification log's legacy
+    prefix -- a scratch log legitimately has a different prefix, so
+    consulting the production pin for it would be a false positive by
+    design. The anchor applies when verifying the default production
+    path, or when PL_LEDGER is explicitly set (tests and operators
+    verifying a specific log against a specific ledger).
+    """
+    try:
+        if Path(path).resolve() == DEFAULT_PATH.resolve():
+            return True
+    except OSError:
+        pass
+    return "PL_LEDGER" in os.environ
+
+
+def _verify_ledger_anchor(legacy_bytes: bytes, tail_seq: int | None,
+                          tail_hash: str | None) -> list[str]:
+    """Check the log against the proof-ledger external anchor."""
+    violations: list[str] = []
+    pins = read_ledger_pins()
+    if len(pins) >= 2:
+        violations.append(
+            f"ledger anchor CONFLICT: {len(pins)} legacy pins published "
+            f"under '{LEDGER_PIN_CLAIM_ID}' (first {pins[0][1]}, latest "
+            f"{pins[-1][1]}) -- conflicting anchors are tamper evidence; "
+            f"the earliest pin {pins[0][0][:12]}... is authoritative")
+        return violations
+    if len(pins) == 1:
+        if not ledger_chain_ok():
+            violations.append(
+                "proof-ledger chain integrity failure (pl audit != 0) -- "
+                "the external anchor is untrustworthy; investigate before "
+                "trusting any pin")
+            return violations
+        if _sha256_hex(legacy_bytes) != pins[0][0]:
+            violations.append(
+                "legacy prefix mismatch vs LEDGER-published pin "
+                f"({pins[0][0][:12]}... published {pins[0][1]}): pre-chain "
+                "history was modified after the external anchor was "
+                "established -- the wave-11 GENESIS-pin bypass shape "
+                "(forge + re-chain + pin-legacy rc=0) is caught here "
+                "because the attacker cannot move the first-written pin")
+    heads = read_ledger_heads()
+    if heads and tail_seq is not None and tail_hash:
+        h_seq, h_hash, h_at = heads[-1]
+        if h_seq == tail_seq and h_hash != tail_hash:
+            violations.append(
+                f"ledger head mismatch: ledger-published head seq={h_seq} "
+                f"hash {h_hash[:12]}... ({h_at}) != log tail hash "
+                f"{str(tail_hash)[:12]}... -- tail entry rewritten "
+                "out-of-band after the head was anchored")
+        elif h_seq > tail_seq:
+            violations.append(
+                f"ledger head ahead: ledger-published head seq={h_seq} "
+                f"({h_at}) > log tail seq={tail_seq} -- log truncated "
+                "after the head was anchored")
+        # h_seq < tail_seq: stale head (published before later appends);
+        # the log itself verifies, so this is not a violation.
     return violations
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    violations = verify(args.path, witness_path=args.witness)
+    violations = verify(args.path, witness_path=args.witness,
+                        check_ledger=not args.no_ledger)
     if not violations:
         print(f"falsification chain OK: {args.path}")
         return 0
@@ -364,6 +650,13 @@ def _cmd_pin_legacy(args: argparse.Namespace) -> int:
 
     Verifies the current prefix against the GENESIS anchor first;
     refuses to pin a prefix that already fails the anchor check.
+
+    External anchoring (HIGH GENESIS-pin-bypass 2026-10-10, wave11):
+    the pin is ALSO published to the proof-ledger (first-write-wins).
+    The ledger publication is the real anchor -- the witness pin is a
+    local cache. Refuses when a ledger pin already exists: the earliest
+    pin is authoritative and a second pin is conflicting tamper
+    evidence, never an update.
     """
     p = Path(args.path)
     wp = Path(args.witness)
@@ -378,6 +671,15 @@ def _cmd_pin_legacy(args: argparse.Namespace) -> int:
               "match the GENESIS anchor (forgery already present); "
               "pinning it would bless the forgery", file=sys.stderr)
         return 1
+    # The ledger anchor is per-log (see _ledger_applies_to): a scratch
+    # log must not publish its pin to the production ledger.
+    if not args.no_ledger and _ledger_applies_to(p):
+        ok, msg = publish_pin_to_ledger(digest, None)
+        if not ok:
+            print(f"pin-legacy: ledger publish failed: {msg}",
+                  file=sys.stderr)
+            return 1
+        print(msg)
     with open(p, "a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
@@ -410,6 +712,46 @@ def _cmd_pin_legacy(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_publish_head(args: argparse.Namespace) -> int:
+    """Publish the current chain head (seq + entry_hash) to the ledger.
+
+    Latest-wins tripwire: verify() reports a log tail that diverges
+    from or falls behind the ledger-published head. A knowledgeable
+    attacker who also publishes a head leaves a visible assertion in
+    the shared ledger -- unlike the silent witness rewrite.
+    """
+    p = Path(args.path)
+    if not p.exists():
+        print(f"publish-head: no log file: {p}", file=sys.stderr)
+        return 2
+    tail_seq = tail_hash = None
+    for ln in p.read_text(encoding="utf-8").split("\n"):
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if _is_chained(obj):
+            tail_seq = obj.get("seq")
+            tail_hash = obj.get("entry_hash")
+    if not isinstance(tail_seq, int) or not tail_hash:
+        print("publish-head: no chained entries yet -- nothing to "
+              "publish", file=sys.stderr)
+        return 1
+    # Per-log scoping (see _ledger_applies_to): a scratch log must not
+    # publish its head to the production ledger.
+    if not _ledger_applies_to(p):
+        print("publish-head: skipped -- ledger anchor does not apply "
+              f"to {p} (not the production log and PL_LEDGER unset)")
+        return 0
+    ok, msg = publish_head_to_ledger(tail_seq, tail_hash)
+    print(msg if ok else f"publish-head failed: {msg}",
+          file=sys.stderr if not ok else sys.stdout)
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pipeline.falsification")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -431,11 +773,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="falsification log path")
     ap_pin.add_argument("--witness", default=str(DEFAULT_WITNESS_PATH),
                         help="chain-head witness path")
+    ap_pin.add_argument("--no-ledger", action="store_true",
+                        help="do not publish the pin to the proof-ledger")
+    ap_head = sub.add_parser("publish-head",
+                             help="publish the chain head to the ledger")
+    ap_head.add_argument("--path", default=str(DEFAULT_PATH),
+                         help="falsification log path")
+    sub_verify.add_argument("--no-ledger", action="store_true",
+                            help="skip the proof-ledger external-anchor check")
     args = ap.parse_args(argv)
     if args.cmd == "verify":
         return _cmd_verify(args)
     if args.cmd == "pin-legacy":
         return _cmd_pin_legacy(args)
+    if args.cmd == "publish-head":
+        return _cmd_publish_head(args)
     return _cmd_append(args)
 
 
