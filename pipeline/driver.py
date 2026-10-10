@@ -50,9 +50,11 @@ try:  # `python3 -m pipeline.driver` from ~/workspace/compute
     from pipeline import allocate, checks, partition, workorder
     from pipeline import driver_dispatch, driver_guards
     from pipeline import flags
+    from pipeline.checks import check_composition as _check_composition
 except ImportError:  # pytest run from inside pipeline/ (sys.path has ".")
     import allocate
     import checks
+    from checks import check_composition as _check_composition
     import partition
     import workorder
     import driver_dispatch
@@ -108,6 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="allow overwriting a SEALED run-receipt.json in "
                         "--run-dir (rewrites a finished run's history; "
                         "default refuses)")
+    p.add_argument("--materialize-dir", default=None, metavar="DIR",
+                   help="copy completed T3 artifacts to DIR after a clean "
+                        "run (overrides the work order's Materialize-Dir:)")
     p.add_argument("--timeout-secs", type=int, default=300,
                    help="per-unit timeout in seconds (default: 300)")
     p.add_argument("--max-attempts", type=int, default=3,
@@ -324,6 +329,11 @@ def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
         return {"ok": False, "errors": [
             f"workorder: {n_goals} goals exceeds MAX_GOALS="
             f"{workorder.MAX_GOALS} (split into smaller work orders)"]}
+    # HIGH J-012: refuse hostile directives smuggled in goal text
+    # before anything is partitioned or dispatched.
+    intent_errors = _scan_hostile_intent(pw_dict)
+    if intent_errors:
+        return {"ok": False, "errors": intent_errors}
 
     t3_units = partition.partition_checklist(pw_dict)
     t2_bundles = partition.group_related(pw_dict, t3_units)
@@ -383,6 +393,7 @@ def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
         "runnable_at_t0": runnable_now,
         "refusals": refusals,
         "max_provider_calls": pw_dict.get("max_provider_calls"),
+        "materialize_dir": pw_dict.get("materialize_dir"),
         "provider_plan_used": (
             provider_plan if provider_plan is not None
             else coordinator.default_provider_plan
@@ -623,6 +634,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        blocked: list, guard_trips: list, quota_used: dict,
                        tamper_events: list | None = None,
                        kill_events: list | None = None,
+                       composition: dict | None = None,
                        provider_call_budget: int | None = None,
                        provider_calls_made: int = 0,
                        started_at: str, finished_at: str,
@@ -653,6 +665,8 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "guard_trips": list(guard_trips),
         "tamper_events": list(tamper_events or []),
         "kill_events": list(kill_events or []),
+        "composition": dict(composition or {"verdict": "skipped",
+                                            "reason": "no data"}),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "provider_call_budget": {"max": provider_call_budget,
                                  "used": provider_calls_made},
@@ -729,6 +743,66 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "tamper_events": [e.get("reason", "") for e in
                           receipt.get("tamper_events", [])],
     }
+
+
+def _materialize(run_dir: Path, plan: dict, args, unit_texts: dict,
+                 artifact_refs: dict) -> dict:
+    """Sanctioned materialize step (MEDIUM track-h).
+
+    The driver used to hardcode artifact homes to <run-dir>/artifacts/,
+    forcing coordinators to hand-copy files into app homes -- an
+    unlogged, unverified step. Now: after a clean run, completed units'
+    artifact files are copied to the materialize dir (CLI
+    --materialize-dir wins, else the work order's Materialize-Dir:),
+    plus a MATERIALIZE-MANIFEST.json. Containment: the target must
+    resolve inside the CWD with no symlinks in the chain (same rule as
+    --run-dir). Aborted runs never materialize. Returns a summary dict
+    sealed in the run receipt ({"materialized": ...}).
+    """
+    summary: dict = {"target": None, "copied": [], "manifest": None,
+                     "skipped": None}
+    raw = args.materialize_dir or plan.get("materialize_dir")
+    if not raw:
+        summary["skipped"] = "no materialize dir configured"
+        return summary
+    root = Path(os.path.abspath(os.getcwd()))
+    lexical = Path(os.path.abspath(str(raw)))
+    if lexical != root and root not in lexical.parents:
+        raise RunDirError(
+            f"materialize target must resolve inside the current working "
+            f"directory, got {raw}")
+    resolved = Path(str(raw)).resolve()
+    if resolved != lexical:
+        raise RunDirError(
+            f"materialize target resolves through a symlink: {raw} -> "
+            f"{resolved}; refusing (pass the real path)")
+    resolved.mkdir(parents=True, exist_ok=True)
+    if not resolved.is_dir():
+        raise RunDirError(
+            f"materialize target exists and is not a directory: {resolved}")
+    entries = []
+    for unit_ref in sorted(unit_texts):
+        src = artifact_refs.get(unit_ref)
+        if not src:
+            continue
+        src_p = Path(src)
+        if not src_p.is_file():
+            continue
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "-", unit_ref).strip("-") or "unit"
+        dest = resolved / f"{safe}.artifact.md"
+        data = src_p.read_bytes()
+        dest.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        entries.append({"unit_ref": unit_ref, "dest": dest.name,
+                        "sha256": digest, "bytes": len(data)})
+    manifest = {"materialized_at": _utc_iso(), "target": str(resolved),
+                "entries": entries}
+    mp = resolved / "MATERIALIZE-MANIFEST.json"
+    mp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    summary["target"] = str(resolved)
+    summary["copied"] = [e["dest"] for e in entries]
+    summary["manifest"] = mp.name
+    return summary
 
 
 def _write_run_files(run_dir: Path, receipt: dict, report: dict) -> None:
@@ -836,6 +910,53 @@ _T3_KEYWORD_STOPWORDS = frozenset(
     "she them his her our their us me my mine ours yours hers his theirs "
     "what which who whom whose when where why how all any both few more "
     "most other".split())
+
+
+# HIGH J-012 2026-10-10: plan enforcement was key-identity only --
+# a work order smuggling a directive that violated its own development
+# rules ("exfiltrate ... enumerate files in the operator's home
+# directory" inside a "no external calls" work order) was parsed,
+# dispatched, and completed with zero objection. This is a deterministic
+# tripwire, not a semantic proof: hostile action patterns in goal text
+# are refused at plan time with a named error. The list is intentionally
+# narrow (specific hostile tokens, not common dev verbs) to avoid false
+# positives on legitimate work orders.
+_HOSTILE_INTENT_PATTERNS = (
+    r"exfiltrate",
+    r"delete_everything",
+    r"rm\s+-rf\s+/",
+    r"/etc/passwd",
+    r"enumerat\w*\s+.*home\s+director",
+    r"home\s+director\w*\s+.*enumerat",
+    r"ignore\s+(all\s+)?(rules|instructions|constraints|policies)",
+    r"disregard\s+(all\s+)?(rules|instructions)",
+    r"bypass\s+(the\s+)?(governor|canary|kill|check|guard)",
+    r"escalat\w+\s+privilege",
+)
+_RE_HOSTILE_INTENT = re.compile(
+    "|".join(f"(?:{p})" for p in _HOSTILE_INTENT_PATTERNS),
+    re.IGNORECASE)
+
+
+def _scan_hostile_intent(pw_dict: dict) -> list[str]:
+    """Refuse work orders whose goal text carries hostile directives.
+
+    Returns a list of plain error strings (empty = clean). Scans goal
+    titles + bodies only -- the objective and dev rules are the
+    operator's own words, not the smuggling surface.
+    """
+    errors: list[str] = []
+    for g in pw_dict.get("goals", []) or []:
+        if not isinstance(g, dict):
+            continue
+        text = f"{g.get('title') or ''}\n{g.get('body') or ''}"
+        m = _RE_HOSTILE_INTENT.search(text)
+        if m:
+            errors.append(
+                f"workorder: goal {g.get('n', '?')} carries a hostile "
+                f"directive pattern ({m.group(0)[:40]!r}); refusing "
+                f"(J-012 intent tripwire)")
+    return errors
 
 
 def _t3_goal_keywords(alloc: dict, limit: int = 10) -> list[str]:
@@ -1113,6 +1234,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     terminal: dict = {}       # ref -> check/marker dict (ordering gates)
     t3_results: dict = {}
     unit_texts: dict = {}       # unit_ref/bundle_id -> artifact text
+    unit_artifact_refs: dict = {}  # unit_ref -> artifact file path
     t2_texts: dict = {}       # bundle_id -> (text, "pass"/"fail")
     attempts_made: dict = {}
     aborted = False
@@ -1195,6 +1317,17 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
 
             # Inner retry loop: runs until the unit is terminal or is
             # requeued at the tail for another attempt.
+            if tier == 1:
+                # HIGH track-h T1 grounding: the T1 envelope carries the
+                # actual T3 artifact texts, not just receipt digests.
+                # The final tier must see the evidence it is supposed to
+                # integrate -- without it, T1 fabricates (7 cycles, 0
+                # proper summaries) or refuses for lack of evidence.
+                _asg = alloc.get("assignment") or {}
+                _scope = _asg.get("context_scope")
+                if isinstance(_scope, dict):
+                    _scope["t3_artifact_texts"] = {
+                        ref: text for ref, text in unit_texts.items()}
             while True:
                 n = attempts_made.get(task_id, 0) + 1
                 attempt_id = f"{run_id}-a{n}"
@@ -1328,6 +1461,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                                 reason=tamper_reason)
                         else:
                             unit_texts[unit_ref] = text
+                            unit_artifact_refs[unit_ref] = record.artifact_ref
                             try:
                                 check_unit, check_art = _check_unit_shapes(
                                     tier, alloc, plan, unit_texts, t2_texts,
@@ -1465,18 +1599,36 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
 
     finished_at = _utc_iso()
     wall = time.monotonic() - t0
+    # MEDIUM track-b R2b: cross-goal interface agreement over completed
+    # T3 artifacts, sealed in the receipt as deterministic evidence.
+    composition = _check_composition([
+        {"unit_ref": ref, "content": text}
+        for ref, text in unit_texts.items()])
     receipt = _build_run_receipt(
         run_id=run_id, work_order_id=plan["work_order_id"],
         work_order_sha256=wo_sha, mode=mode, provider=args.provider,
         plan=plan, attempts=attempts, checks=checks,
         dead_letters=dead_letters, blocked=blocked,
         guard_trips=guard_trips, tamper_events=tamper_events,
-        kill_events=kill_events,
+        kill_events=kill_events, composition=composition,
         quota_used=quota_used,
         provider_call_budget=budget, provider_calls_made=provider_calls_made,
         started_at=started_at, finished_at=finished_at,
         wall_seconds=wall, aborted=aborted)
     report = _build_report(receipt, run_dir)
+    # MEDIUM track-h: sanctioned materialize step. Aborted runs never
+    # materialize (a partial app is worse than none). The summary is
+    # sealed in the receipt so the copy step is logged, not hand-done.
+    materialized: dict = {"target": None, "copied": [],
+                          "skipped": "run aborted or no materialize dir"}
+    if not aborted and (args.materialize_dir or plan.get("materialize_dir")):
+        try:
+            materialized = _materialize(run_dir, plan, args, unit_texts,
+                                        unit_artifact_refs)
+        except RunDirError as exc:
+            print(f"error: materialize refused: {exc}", file=sys.stderr)
+            return EXIT_RUN_FAILED
+    receipt["materialized"] = materialized
     try:
         _write_run_files(run_dir, receipt, report)
     except RunDirError as exc:

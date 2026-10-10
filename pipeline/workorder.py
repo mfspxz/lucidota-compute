@@ -146,7 +146,7 @@ REQUIRED_FIELDS: Dict[str, Tuple[str, ...]] = {
 
 ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
     "typed-work-order": REQUIRED_FIELDS["typed-work-order"]
-    + ("max_provider_calls",),
+    + ("max_provider_calls", "materialize_dir"),
     "goal": REQUIRED_FIELDS["goal"] + ("deterministic", "artifact_file"),
 }
 
@@ -188,6 +188,7 @@ _RE_RULE_LINE = re.compile(r"^\s*-\s+(.*)$")
 _RE_TRAILER_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:")
 _RE_HEADER_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.\-]*:$")
 _RE_MAX_CALLS = re.compile(r"^Max-Provider-Calls:\s*(\S+)\s*$")
+_RE_MATERIALIZE_DIR = re.compile(r"^Materialize-Dir:\s*(\S.*?)\s*$")
 _RE_TYPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RE_WO_ID = re.compile(r"^wo-[0-9a-f]{12}$")
 _RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -292,6 +293,10 @@ class TypedWorkOrder:
     # driver refuses new provider dispatches once this many calls have
     # been made. None = unbounded.
     max_provider_calls: Optional[int] = None
+    # Optional materialization target (MEDIUM track-h): relative dir
+    # (no '..') where completed artifacts are copied after a clean run.
+    # None = no materialization.
+    materialize_dir: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -304,6 +309,7 @@ class TypedWorkOrder:
             "created_by": self.created_by,
             "created_at": self.created_at,
             "max_provider_calls": self.max_provider_calls,
+            "materialize_dir": self.materialize_dir,
         }
 
     def canonical_json(self) -> str:
@@ -431,6 +437,7 @@ def parse_workorder(
     idx += 1
     seen_rules = False
     max_provider_calls: Optional[int] = None
+    materialize_dir: Optional[str] = None
     while idx < len(lines):
         line = lines[idx]
         stripped = line.strip()
@@ -464,6 +471,24 @@ def parse_workorder(
                             "integer required")
                     else:
                         max_provider_calls = v
+            idx += 1
+            continue
+        mm = _RE_MATERIALIZE_DIR.match(stripped)
+        if mm:
+            # Work-order-level materialization target (MEDIUM track-h):
+            # where completed artifacts get copied after a clean run.
+            # Structural, never inferred from prose.
+            if materialize_dir is not None:
+                errors.append(
+                    "workorder: duplicate 'Materialize-Dir:' directive")
+            else:
+                raw = mm.group(1).strip()
+                if not raw or raw.startswith("/") or ".." in raw.split("/"):
+                    errors.append(
+                        "workorder: Materialize-Dir: must be a relative "
+                        f"path without '..' (got {_clip_echo(raw)!r})")
+                else:
+                    materialize_dir = raw
             idx += 1
             continue
         if stripped and _RE_HEADER_LIKE.match(stripped):
@@ -705,6 +730,7 @@ def parse_workorder(
         created_by=created_by,
         created_at=created_at or datetime.now(timezone.utc).isoformat(),
         max_provider_calls=max_provider_calls,
+        materialize_dir=materialize_dir,
     )
     return pw, []
 
@@ -852,6 +878,12 @@ def _validate_typed_work_order(record: Dict[str, Any], errors: List[str]) -> Non
     if mpc is not None and (not _is_i64(mpc) or mpc < 1):
         errors.append(
             "workorder: max_provider_calls must be a positive integer or null")
+    mdir = record.get("materialize_dir")
+    if mdir is not None and (not isinstance(mdir, str) or not mdir.strip()
+                             or mdir.startswith("/")
+                             or ".." in mdir.split("/")):
+        errors.append(
+            "workorder: materialize_dir must be a relative path without '..'")
 
     goals = record["goals"]
     if not isinstance(goals, list) or not goals:

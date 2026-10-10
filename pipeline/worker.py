@@ -454,6 +454,11 @@ def t1_envelope(kit: dict, prompt_text: str,
             "constraints_ref": scope.get("constraints_ref"),
             "tier2_result_refs": list(scope.get("tier2_result_refs") or []),
             "evidence_refs": list(scope.get("evidence_refs") or []),
+            # HIGH track-h T1 grounding: the actual T3 artifact texts,
+            # injected by the driver before dispatch. The T1 worker must
+            # see the evidence it integrates -- digests alone let it
+            # fabricate (7 cycles, 0 proper summaries).
+            "t3_artifact_texts": dict(scope.get("t3_artifact_texts") or {}),
             "completion_condition": kit.get("completion_condition"),
         },
     }

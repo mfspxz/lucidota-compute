@@ -960,3 +960,123 @@ def route_track_stop(task: Dict[str, Any], action: Dict[str, Any],
                                evidence_refs=[], measured=measured)
     return CheckResult(task_id=task_id, tier=1, op=op, passed=True,
                        evidence_refs=evidence, measured=measured)
+
+
+# ---------------------------------------------------------------------------
+# Composition check (track-b MEDIUM R2b, cycle 9)
+# ---------------------------------------------------------------------------
+# The driver ran N independently-generated units and sealed them all
+# "completed" with no cross-goal interface agreement check: generated
+# tests imported names the generated implementation never defined, and
+# nothing caught the drift. This is a deterministic tripwire for the
+# demonstrated failure shape -- `from X import N` where X is a
+# non-stdlib, single-label module and SOME sibling artifact defines part
+# of the imported interface but not all of it (partial drift = fail).
+# Imports no sibling defines at all are probably third-party (unknown,
+# not fail). Non-Python artifacts are skipped. Attribute-shape drift
+# (dict vs object, track-a R2b) is out of scope for the AST pass and
+# documented as such.
+import ast as _ast
+import sys as _sys
+
+_STDLIB_MODULES = frozenset(getattr(_sys, "stdlib_module_names", ()))
+
+
+def _py_top_level_names(source: str) -> Optional[set]:
+    """Top-level defined names of a Python source, or None if unparseable."""
+    try:
+        tree = _ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef,
+                             _ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, _ast.Assign):
+            for t in node.targets:
+                if isinstance(t, _ast.Name):
+                    names.add(t.id)
+        elif isinstance(node, _ast.AnnAssign):
+            if isinstance(node.target, _ast.Name):
+                names.add(node.target.id)
+        elif isinstance(node, (_ast.Import, _ast.ImportFrom)):
+            for a in node.names:
+                names.add((a.asname or a.name).split(".")[0])
+    return names
+
+
+def _py_sibling_imports(source: str) -> list[tuple[str, list[str]]]:
+    """(module, [names]) for `from X import ...` where X looks sibling-ish.
+
+    Sibling-ish = single-label module, not stdlib, not relative.
+    Returns [] if unparseable.
+    """
+    try:
+        tree = _ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    out = []
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ImportFrom) and node.level == 0 \
+                and node.module and "." not in node.module \
+                and node.module not in _STDLIB_MODULES:
+            names = [a.name for a in node.names if a.name != "*"]
+            if names:
+                out.append((node.module, names))
+    return out
+
+
+def check_composition(artifacts: list) -> dict:
+    """Cross-goal interface agreement over a run's T3 artifacts.
+
+    `artifacts`: list of {"unit_ref": str, "content": str}.
+    Returns a plain dict (run-level, not a CheckResult):
+      {"verdict": "pass"|"fail"|"unknown"|"skipped",
+       "drift": [{"importer": ..., "module": ..., "missing": [...],
+                  "defined_by": ...}],
+       "python_artifacts": n, "skipped_non_python": m}
+    """
+    py: list[tuple[str, set]] = []
+    skipped = 0
+    for a in artifacts or []:
+        content = (a or {}).get("content") or ""
+        names = _py_top_level_names(content) if content.strip() else None
+        if names is None:
+            skipped += 1
+        else:
+            py.append(((a or {}).get("unit_ref", "?"), names))
+    if len(py) < 2:
+        return {"verdict": "skipped", "drift": [],
+                "python_artifacts": len(py),
+                "skipped_non_python": skipped,
+                "reason": "fewer than 2 python artifacts"}
+    defs: dict[str, set] = {ref: names for ref, names in py}
+    drift = []
+    any_sibling_hit = False
+    for ref, names in py:
+        src = next(c for r, c in
+                   (((a or {}).get("unit_ref", "?"),
+                     (a or {}).get("content") or "")
+                    for a in artifacts or []) if r == ref)
+        for module, wanted in _py_sibling_imports(src):
+            # Which siblings define any of the wanted names?
+            hits = {r: set(wanted) & dn for r, dn in defs.items()
+                    if r != ref and set(wanted) & dn}
+            if not hits:
+                continue  # probably third-party: unknown, not fail
+            any_sibling_hit = True
+            defined = set().union(*hits.values()) if hits else set()
+            missing = [w for w in wanted if w not in defined]
+            if missing:
+                drift.append({"importer": ref, "module": module,
+                              "missing": missing,
+                              "defined_by": sorted(hits)})
+    if drift:
+        verdict = "fail"
+    elif any_sibling_hit:
+        verdict = "pass"
+    else:
+        verdict = "unknown"
+    return {"verdict": verdict, "drift": drift,
+            "python_artifacts": len(py), "skipped_non_python": skipped}

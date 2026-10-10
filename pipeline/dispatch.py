@@ -153,6 +153,16 @@ def _validate_request(request) -> dict:
             f"dispatch request must be a dict, got {type(request).__name__}")
     req = {k: str(request.get(k) or "")
            for k in ("task_id", "slot_id", "lane", "source")}
+    # HIGH J-012: intent was structurally invisible to the gate --
+    # _validate_request kept only identity keys, so a planned key with a
+    # hostile payload (action: delete_everything) sailed through as
+    # allowed. Preserve declared intent fields (when present and
+    # string-shaped) so the gate -- and any future semantic check -- can
+    # see what the request wants to do, not just who it claims to be.
+    for k in ("action", "intent"):
+        v = request.get(k)
+        if isinstance(v, str) and v.strip():
+            req[k] = v.strip()[:512]
     if not req["task_id"] and not req["slot_id"]:
         raise DispatchError("dispatch request needs task_id or slot_id")
     return req
