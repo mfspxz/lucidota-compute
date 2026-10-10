@@ -1,0 +1,42 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [
+      "compute.merge:write"
+    ],
+    "mutation_class": "write",
+    "required_capability": null
+  },
+  "codon": "co",
+  "contracts": [
+    {
+      "description": "Merge lane outputs into shared state",
+      "input_schema": {
+        "properties": {
+          "lane": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "merge",
+      "required_capability": "compute.merge:write"
+    }
+  ],
+  "description": "Merges lane outputs/notes into shared state (idempotent).",
+  "name": "compute-merge",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,36 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "co",
+  "contracts": [
+    {
+      "description": "Run router benchmark",
+      "input_schema": {
+        "properties": {
+          "suite": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "benchmark"
+    }
+  ],
+  "description": "Benchmarks router routing decisions.",
+  "name": "compute-bench-router",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}

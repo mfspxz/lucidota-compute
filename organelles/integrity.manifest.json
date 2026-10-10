@@ -1,0 +1,39 @@
+{
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "co",
+  "contracts": [
+    {
+      "description": "Verify artifact integrity",
+      "input_schema": {
+        "properties": {
+          "expected": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "verify_integrity"
+    }
+  ],
+  "description": "Deterministic integrity verification of artifacts/receipts.",
+  "name": "compute-integrity",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}

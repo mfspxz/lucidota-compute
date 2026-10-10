@@ -1,0 +1,42 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [
+      "compute.gemini-gate-review:external"
+    ],
+    "mutation_class": "external_effect",
+    "required_capability": null
+  },
+  "codon": "co",
+  "contracts": [
+    {
+      "description": "Run a Gemini gate review",
+      "input_schema": {
+        "properties": {
+          "artifact": {
+            "type": "string"
+          },
+          "rubric": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation_class": "external_effect",
+      "op": "review",
+      "required_capability": "compute.gemini-gate-review:external"
+    }
+  ],
+  "description": "Critique/gate review via Gemini (external provider call).",
+  "name": "compute-gemini-gate-review",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,42 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [
+      "compute.dispatch:write"
+    ],
+    "mutation_class": "write",
+    "required_capability": null
+  },
+  "codon": "co",
+  "contracts": [
+    {
+      "description": "Dispatch a work unit to a claimant",
+      "input_schema": {
+        "properties": {
+          "claimant": {
+            "type": "string"
+          },
+          "unit_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "dispatch",
+      "required_capability": "compute.dispatch:write"
+    }
+  ],
+  "description": "Dispatches work units to claimants/workers and records dispatches.",
+  "name": "compute-dispatch",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}
