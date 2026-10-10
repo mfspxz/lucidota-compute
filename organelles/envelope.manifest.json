@@ -1,0 +1,86 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [
+      "compute.envelope:wrap"
+    ],
+    "mutation_class": "write",
+    "required_capability": null
+  },
+  "codon": "ce",
+  "contracts": [
+    {
+      "description": "Mint an envelope (authority-signed via $PL_SIG_KEY)",
+      "input_schema": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "claim_id": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "object"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor",
+          "claim_id",
+          "status",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "wrap",
+      "required_capability": "compute.envelope:wrap"
+    },
+    {
+      "description": "Verify one envelope (sig + integrity)",
+      "input_schema": {
+        "properties": {
+          "envelope": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "envelope"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "verify"
+    },
+    {
+      "description": "Verify an envelope chain",
+      "input_schema": {
+        "properties": {
+          "envelopes": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "envelopes"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "verify_chain"
+    }
+  ],
+  "description": "lucidota-receipt/1 envelope: wrap/verify/verify_chain (Python glue port of rs).",
+  "name": "compute-envelope",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}

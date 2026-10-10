@@ -5,24 +5,20 @@
     "mutation_class": "read_only",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cf",
   "contracts": [
     {
-      "description": "Run router benchmark",
+      "description": "Run suites + gates, return the verdict report",
       "input_schema": {
-        "properties": {
-          "suite": {
-            "type": "string"
-          }
-        },
+        "properties": {},
         "type": "object"
       },
       "mutation_class": "read_only",
-      "op": "benchmark"
+      "op": "verify_claim"
     }
   ],
-  "description": "Benchmarks router routing decisions.",
-  "name": "compute-bench-router",
+  "description": "Independent verifier: re-derives the 11 gate requirements, never judges via court.",
+  "name": "compute-verifier",
   "receipt_policy": {
     "algorithm": "sha256",
     "chain": true,

@@ -1,30 +1,45 @@
 {
   "authority": {
     "declared_valence": "candidate",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
+    "granted_capabilities": [
+      "compute.governor:write"
+    ],
+    "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cg",
   "contracts": [
     {
-      "description": "Evaluate a proposed action against governor policy",
+      "description": "Govern one task allocation",
       "input_schema": {
         "properties": {
-          "action": {
+          "proposer": {
             "type": "string"
           },
-          "ctx": {
-            "type": "string"
+          "task": {
+            "type": "object"
           }
         },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "govern",
+      "required_capability": "compute.governor:write"
+    },
+    {
+      "description": "Self-audit for under/over-delegation",
+      "input_schema": {
+        "properties": {},
         "type": "object"
       },
       "mutation_class": "read_only",
-      "op": "govern"
+      "op": "audit"
     }
   ],
-  "description": "Enforces governor limits/policy over dispatch and spend.",
+  "description": "Allocation enforcement: proposer preference is advisory, never a bypass.",
   "name": "compute-governor",
   "receipt_policy": {
     "algorithm": "sha256",

@@ -8,23 +8,26 @@
   "codon": "co",
   "contracts": [
     {
-      "description": "Route a work unit to a provider/lane",
+      "description": "Make a deterministic routing decision",
       "input_schema": {
         "properties": {
-          "context": {
-            "type": "string"
+          "policy": {
+            "type": "object"
           },
-          "unit": {
-            "type": "string"
+          "task": {
+            "type": "object"
           }
         },
+        "required": [
+          "task"
+        ],
         "type": "object"
       },
       "mutation_class": "read_only",
-      "op": "route"
+      "op": "decide"
     }
   ],
-  "description": "Routes a claim/work unit to the right provider/lane per router policy.",
+  "description": "Deterministic compute router: DECISION = F(task, registry, resources, policy, evidence, queue, time).",
   "name": "compute-router",
   "receipt_policy": {
     "algorithm": "sha256",

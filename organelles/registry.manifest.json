@@ -1,0 +1,67 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [
+      "compute.registry:write"
+    ],
+    "mutation_class": "write",
+    "required_capability": null
+  },
+  "codon": "cr",
+  "contracts": [
+    {
+      "description": "Register a compute source with measured capabilities",
+      "input_schema": {
+        "properties": {
+          "source": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "register",
+      "required_capability": "compute.registry:write"
+    },
+    {
+      "description": "List registered sources",
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "list"
+    },
+    {
+      "description": "Hard-constraint filter: feasible candidates before optimizing",
+      "input_schema": {
+        "properties": {
+          "task": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "feasible"
+    }
+  ],
+  "description": "Sealed provider registry + hard-constraint feasibility filtering.",
+  "name": "compute-registry",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "unix_socket"
+  ],
+  "version": "1.0.0"
+}

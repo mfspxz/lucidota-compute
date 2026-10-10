@@ -2,23 +2,30 @@
 """compute organelle surface adapter (Tier B).
 
 Thin unix-socket JSON-lines adapter between the organelle-host and this repo's
-real entrypoints. Computation stays in its own language; authority, receipts,
+real capability units. Computation stays in its language; authority, receipts,
 kill, and resource envelope are enforced by the host.
+
+Modes (per op — mechanical, no business logic):
+  call    import <module> from the repo root and call <func>(**input).
+          Dataclass params (Execution/ComputeSource/TaskFeatures/
+          RoutingDecision) are built as <Class>(**dict) — top-level only;
+          nested structures stay dicts (fail-closed TypeError on mismatch).
+  pymod   run `python3 -m pipeline.driver` with the op's forced mode flags
+          (cwd forced to the repo root for `from pipeline import ...`).
+  subproc run `python3 merge.py <subcommand>` (merge.py's real CLI shape).
 
 Default socket path: $XDG_RUNTIME_DIR/organelle-host.sock
 (env ORGANELLE_SOCK or --sock overrides).
 
-Wire protocol (newline-delimited JSON):
-  request:  {{"id":N,"caller":"...","capabilities":[],"codon":"<2-char>","op":"<op>","input":{{...}}}}
-  response: {{"id":N,"ok":bool,"output":{{...}}|null}}
+Wire replies mirror surface-unix WireResponse:
+  {"id":N,"ok":bool,"output":...|null,"error":null|{"verdict":..,"reason":..},
+   "receipt":"adapter-interim:sha256:<hex>"}
+The receipt is content-addressed over the response; the host replaces it
+with a chain receipt at registration.
 
-Op -> entrypoint mapping is mechanical: input keys become --kebab-case flags
-(bool True -> bare flag; list -> repeated flag; other values -> --key=value,
-dicts JSON-encoded). Dir-mode units have no single entrypoint and return a
-structured error naming the repo harness. No business logic lives here.
-
-Special ops (handled internally, never subprocessed):
-  suspend -> ok with checkpoint note (state is ephemeral)
+Special ops (handled internally, never dispatched):
+  suspend -> ok with checkpoint note (in-process calls are bounded; the
+             pipeline driver checkpoints itself)
   kill    -> final receipt then the adapter exits
 
 Usage:
@@ -26,51 +33,149 @@ Usage:
   echo '<json request>' | adapter.py --once [--sock PATH]
 """
 
-import argparse, json, os, re, signal, socket, subprocess, sys
+import argparse
+import dataclasses
+import importlib
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
 SOCK_DEFAULT = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "organelle-host.sock")
-TIMEOUT_SECS = 600  # matches execution.json resource_envelope.wall_time_secs
+TIMEOUT_SECS = 900  # matches execution.json resource_envelope.wall_time_secs
 
-# (codon, op) -> (mode, entry). mode: py | sh | bin | delegate | py-template | dir
+# (codon, op) -> (mode, module_or_script, func_or_subcommand, {param: dataclass})
 DISPATCH = {
-    ('co', 'adjudicate'): ('py', 'court.py'),
-    ('co', 'benchmark'): ('py', 'bench_router.py'),
-    ('co', 'burn'): ('py', 'burn.py'),
-    ('co', 'dispatch'): ('py', 'dispatch.py'),
-    ('co', 'generate'): ('py', 'boundary_tests_gen.py'),
-    ('co', 'govern'): ('py', 'governor.py'),
-    ('co', 'merge'): ('py', 'merge.py'),
-    ('co', 'record'): ('py', 'ledger.py'),
-    ('co', 'recover'): ('py', 'recovery.py'),
-    ('co', 'review'): ('py', 'gemini_gate_review.py'),
-    ('co', 'route'): ('py', 'router.py'),
-    ('co', 'run_e2e'): ('py', 'canon_court_e2e.py'),
-    ('co', 'verify'): ('py', 'ledger.py'),
-    ('co', 'verify_claim'): ('py', 'independent_verifier.py'),
-    ('co', 'verify_integrity'): ('py', 'integrity.py'),
+    ('cp', 'dry_run'): ('pymod', 'pipeline.driver', None, None),
+    ('cp', 'shadow_run'): ('pymod', 'pipeline.driver', None, None),
+    ('cp', 'live_run'): ('pymod', 'pipeline.driver', None, None),
+    ('cd', 'create_dispatch'): ('call', 'dispatch', 'create_dispatch', {'decision': 'contracts.RoutingDecision'}),
+    ('cd', 'complete_dispatch'): ('call', 'dispatch', 'complete_dispatch', None),
+    ('cd', 'reconcile'): ('call', 'dispatch', 'reconcile', None),
+    ('cr', 'register'): ('call', 'registry', 'register', {'source': 'contracts.ComputeSource'}),
+    ('cr', 'list'): ('call', 'registry', 'load', None),
+    ('cr', 'feasible'): ('call', 'registry', 'feasible', {'task': 'contracts.TaskFeatures'}),
+    ('cb', 'cycle'): ('call', 'burn', 'run_pipeline_cycle', None),
+    ('cb', 'status'): ('statusfile', 'burn.STATUS.json', None, None),
+    ('cl', 'record'): ('call', 'ledger', 'record', {'execution': 'contracts.Execution'}),
+    ('cl', 'verify_envelopes'): ('call', 'ledger', 'verify_envelopes', None),
+    ('ce', 'wrap'): ('call', 'envelope', 'wrap', None),
+    ('ce', 'verify'): ('call', 'envelope', 'verify', None),
+    ('ce', 'verify_chain'): ('call', 'envelope', 'verify_chain', None),
+    ('cc', 'derive_status'): ('call', 'court', 'derive_status', None),
+    ('cc', 'request_completion_review'): ('call', 'court', 'request_completion_review', None),
+    ('co', 'decide'): ('call', 'router', 'decide', {'task': 'contracts.TaskFeatures'}),
+    ('cg', 'govern'): ('call', 'governor', 'govern', {'task': 'contracts.TaskFeatures'}),
+    ('cg', 'audit'): ('call', 'governor', 'audit', None),
+    ('ci', 'seal'): ('call', 'integrity', 'seal', None),
+    ('ci', 'verify_seal'): ('call', 'integrity', 'verify_seal', None),
+    ('cv', 'recover_chained_log'): ('call', 'recovery', 'recover_chained_log', None),
+    ('cv', 'recover_dispatches'): ('call', 'recovery', 'recover_dispatches', None),
+    ('cm', 'check'): ('subproc', 'merge.py', 'check', None),
+    ('cm', 'merge'): ('subproc', 'merge.py', 'merge', None),
+    ('cm', 'owners'): ('subproc', 'merge.py', 'owners', None),
+    ('cf', 'verify_claim'): ('call', 'independent_verifier', 'run', None),
+    ('ca', 'execute'): ('call', 'adapters.{adapter}', 'execute', None),
 }
+
+# op -> forced leading args for pymod/subproc modes (the entry's real seam)
+FORCED_ARGS = {
+    ('cp', 'dry_run'): ['--dry-run'],
+    ('cp', 'shadow_run'): ['--shadow'],
+    ('cp', 'live_run'): ['--live'],
+    ('cm', 'check'): ['check'],
+    ('cm', 'merge'): ['merge'],
+    ('cm', 'owners'): ['owners'],
+}
+
+# op -> input keys rendered as POSITIONAL args (in order); rest -> --kebab flags
+POSITIONAL = {
+    ('cp', 'dry_run'): ['work_order'],
+    ('cp', 'shadow_run'): ['work_order'],
+    ('cp', 'live_run'): ['work_order'],
+    ('cm', 'check'): ['branch'],
+    ('cm', 'merge'): ['branch'],
+}
+
+
+def _receipt_id(payload):
+    import hashlib
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return "adapter-interim:sha256:" + hashlib.sha256(canon).hexdigest()
+
+
+def _resp(rid, ok, output=None, error=None):
+    r = {"id": rid, "ok": ok, "output": output, "error": error,
+         "receipt": _receipt_id({"ok": ok, "output": output, "error": error})}
+    return r
+
+
+def _jsonable(o):
+    if dataclasses.is_dataclass(o):
+        return _jsonable(dataclasses.asdict(o))
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(x) for x in o]
+    if isinstance(o, dict):
+        return {str(k): _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (str, int, float, bool)) or o is None:
+        return o
+    return str(o)
+
+
+# input params that name files: relative values resolve against REPO_ROOT
+# (manifests document paths as repo-root-relative).
+PATH_PARAMS = {"path", "file", "artifact_path", "work_order", "ledger"}
+
+
+def _resolve_paths(op_input):
+    out = dict(op_input)
+    for k in PATH_PARAMS:
+        v = out.get(k)
+        if isinstance(v, str) and v and not os.path.isabs(v):
+            out[k] = os.path.normpath(os.path.join(REPO_ROOT, v))
+    return out
+
+
+def _coerce(coerce_map, op_input):
+    """Build dataclass params as <Class>(**dict); everything else passes through."""
+    kwargs = dict(op_input)
+    for param, dotted in (coerce_map or {}).items():
+        if param not in kwargs or not isinstance(kwargs[param], dict):
+            continue
+        mod_name, cls_name = dotted.rsplit(".", 1)
+        cls = getattr(importlib.import_module(mod_name), cls_name)
+        kwargs[param] = cls(**kwargs[param])
+    return kwargs
+
 
 def kebab(k):
     return "--" + re.sub(r"_", "-", k)
 
-def build_argv(mode, entry, op_input):
-    if mode == "py-template":
-        entry = entry.format(**{k: str(v) for k, v in op_input.items()})
+
+def handle_call(module_tmpl, func, coerce_map, op_input):
+    module = module_tmpl.format(**{k: str(v) for k, v in op_input.items()})
+    # template keys are selectors, not function args
+    args = {k: v for k, v in op_input.items()
+            if "{" + k + "}" not in module_tmpl}
+    mod = importlib.import_module(module)
+    fn = getattr(mod, func)
+    return _jsonable(fn(**_coerce(coerce_map, _resolve_paths(args))))
+
+
+def handle_subproc(entry, key, op_input):
+    positionals = [str(op_input[k]) for k in POSITIONAL.get(key, []) if k in op_input]
+    rest = {k: v for k, v in op_input.items() if k not in POSITIONAL.get(key, [])}
     target = os.path.normpath(os.path.join(REPO_ROOT, entry))
-    if mode in ("py", "py-template", "delegate"):
-        argv = [sys.executable, target]
-    elif mode == "sh":
-        argv = ["bash", target]
-    elif mode == "bin":
-        argv = [target]
-    else:
-        raise ValueError("unrunnable mode: %s" % mode)
-    for k, v in op_input.items():
-        if mode == "py-template" and ("{" + k + "}") in entry:
-            continue
+    argv = [sys.executable, target] + FORCED_ARGS.get(key, []) + positionals
+    for k, v in rest.items():
         if isinstance(v, bool):
-            if v: argv.append(kebab(k))
+            if v:
+                argv.append(kebab(k))
         elif isinstance(v, list):
             for item in v:
                 argv += [kebab(k), str(item)]
@@ -80,53 +185,92 @@ def build_argv(mode, entry, op_input):
             continue
         else:
             argv += [kebab(k), str(v)]
-    return argv
+    p = subprocess.run(argv, capture_output=True, text=True,
+                       timeout=TIMEOUT_SECS, cwd=REPO_ROOT)
+    out = {"stdout": p.stdout[-8000:], "stderr": p.stderr[-4000:],
+           "exit_code": p.returncode}
+    if p.returncode != 0:
+        raise RuntimeError("entrypoint exit %d" % p.returncode)
+    return out
+
+
+def handle_pymod(module, key, op_input):
+    positionals = [str(op_input[k]) for k in POSITIONAL.get(key, []) if k in op_input]
+    rest = {k: v for k, v in op_input.items() if k not in POSITIONAL.get(key, [])}
+    argv = [sys.executable, "-m", module] + FORCED_ARGS.get(key, []) + positionals
+    for k, v in rest.items():
+        if v is None:
+            continue
+        argv += [kebab(k), str(v)]
+    p = subprocess.run(argv, capture_output=True, text=True,
+                       timeout=TIMEOUT_SECS, cwd=REPO_ROOT)
+    out = {"stdout": p.stdout[-8000:], "stderr": p.stderr[-4000:],
+           "exit_code": p.returncode}
+    if p.returncode != 0:
+        raise RuntimeError("entrypoint exit %d" % p.returncode)
+    return out
+
+
+def handle_statusfile(relpath, op_input):
+    p = os.path.normpath(os.path.join(REPO_ROOT, relpath))
+    with open(p) as f:
+        return {"status_file": relpath, "content": json.load(f)}
+
 
 def handle(req):
     rid = req.get("id")
     codon, op, op_input = req.get("codon"), req.get("op"), req.get("input") or {}
     if not isinstance(rid, int) or not codon or not op or not isinstance(op_input, dict):
-        return {"id": rid, "ok": False, "output": {"error": "malformed request"}}
+        return _resp(rid, False, error={"verdict": "rejected", "reason": "malformed request"})
     if op == "suspend":
-        return {"id": rid, "ok": True,
-                "output": {"checkpoint": "ephemeral",
-                           "note": "in-flight op drained; adapter state is ephemeral"}}
+        return _resp(rid, True,
+                     output={"checkpoint": "ephemeral",
+                             "note": "in-flight op drained; adapter state is ephemeral"})
     if op == "kill":
-        return {"id": rid, "ok": True,
-                "output": {"final": True, "note": "final receipt; adapter exiting"}}
+        return _resp(rid, True,
+                     output={"final": True, "note": "final receipt; adapter exiting"})
     key = (codon, op)
     if key not in DISPATCH:
-        return {"id": rid, "ok": False, "output": {"error": "unknown op %s/%s" % (codon, op)}}
-    mode, entry = DISPATCH[key]
-    if mode == "dir":
-        return {"id": rid, "ok": False,
-                "output": {"error": "dir-mode unit: no single entrypoint; invoke via the repo harness",
-                           "unit_dir": entry}}
+        return _resp(rid, False, error={"verdict": "rejected",
+                                       "reason": "unknown op %s/%s" % (codon, op)})
+    mode, target, func, coerce_map = DISPATCH[key]
     try:
-        argv = build_argv(mode, entry, op_input)
-    except Exception as e:
-        return {"id": rid, "ok": False, "output": {"error": "argv build failed: %s" % e}}
-    try:
-        p = subprocess.run(argv, capture_output=True, text=True,
-                           timeout=TIMEOUT_SECS, cwd=REPO_ROOT)
-        out = {"stdout": p.stdout[-8000:], "stderr": p.stderr[-4000:], "exit_code": p.returncode}
-        return {"id": rid, "ok": p.returncode == 0, "output": out}
+        if mode == "call":
+            output = handle_call(target, func, coerce_map, op_input)
+        elif mode == "pymod":
+            output = handle_pymod(target, key, op_input)
+        elif mode == "subproc":
+            output = handle_subproc(target, key, op_input)
+        elif mode == "statusfile":
+            output = handle_statusfile(target, op_input)
+        else:
+            return _resp(rid, False, error={"verdict": "rejected",
+                                           "reason": "unknown mode %s" % mode})
+        return _resp(rid, True, output=output)
     except subprocess.TimeoutExpired:
-        return {"id": rid, "ok": False,
-                "output": {"error": "timeout after %ss (suspend-first: host retries)" % TIMEOUT_SECS}}
+        return _resp(rid, False, error={"verdict": "timeout",
+                                       "reason": "timeout after %ss (suspend-first: host retries)" % TIMEOUT_SECS})
     except Exception as e:
-        return {"id": rid, "ok": False, "output": {"error": "spawn failed: %s" % e}}
+        return _resp(rid, False, error={"verdict": "error",
+                                       "reason": "%s: %s" % (type(e).__name__, e)})
+
 
 def serve(sock_path):
     if os.path.exists(sock_path):
-        try: os.unlink(sock_path)
-        except OSError: pass
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path); srv.listen(16)
+    srv.bind(sock_path)
+    srv.listen(16)
     shutdown = {"flag": False}
+
     def _stop(signum, frame):
         shutdown["flag"] = True
-    signal.signal(signal.SIGTERM, _stop); signal.signal(signal.SIGINT, _stop)
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
     srv.settimeout(1.0)
     while not shutdown["flag"]:
         try:
@@ -137,23 +281,30 @@ def serve(sock_path):
             buf = b""
             while True:
                 chunk = conn.recv(65536)
-                if not chunk: break
+                if not chunk:
+                    break
                 buf += chunk
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
-                    if not line.strip(): continue
+                    if not line.strip():
+                        continue
                     try:
                         resp = handle(json.loads(line))
                     except Exception as e:
-                        resp = {"id": None, "ok": False, "output": {"error": "bad json: %s" % e}}
+                        resp = _resp(None, False, error={"verdict": "rejected",
+                                                        "reason": "bad json: %s" % e})
                     conn.sendall((json.dumps(resp) + "\n").encode())
-                    if resp.get("output", {}).get("final"):
+                    if (resp.get("output") or {}).get("final"):
                         shutdown["flag"] = True
                         break
-                if shutdown["flag"]: break
+                if shutdown["flag"]:
+                    break
     srv.close()
-    try: os.unlink(sock_path)
-    except OSError: pass
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+
 
 def main():
     ap = argparse.ArgumentParser(description="Tier-B organelle surface adapter")
@@ -165,10 +316,12 @@ def main():
         try:
             resp = handle(json.loads(line))
         except Exception as e:
-            resp = {"id": None, "ok": False, "output": {"error": "bad json: %s" % e}}
+            resp = _resp(None, False, error={"verdict": "rejected",
+                                            "reason": "bad json: %s" % e})
         print(json.dumps(resp), flush=True)
         return
     serve(args.sock)
+
 
 if __name__ == "__main__":
     main()

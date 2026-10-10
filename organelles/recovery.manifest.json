@@ -7,27 +7,37 @@
     "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cv",
   "contracts": [
     {
-      "description": "Run a recovery routine",
+      "description": "Repair a torn hash-chained JSONL (longest verifying prefix)",
       "input_schema": {
         "properties": {
-          "mode": {
-            "type": "string"
-          },
-          "target": {
+          "path": {
             "type": "string"
           }
         },
+        "required": [
+          "path"
+        ],
         "type": "object"
       },
       "mutation_class": "write",
-      "op": "recover",
+      "op": "recover_chained_log",
+      "required_capability": "compute.recovery:write"
+    },
+    {
+      "description": "Recover dispatch state after a crash",
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "recover_dispatches",
       "required_capability": "compute.recovery:write"
     }
   ],
-  "description": "Recovery/restore routines for compute state.",
+  "description": "Crash-recovery procedures: torn-write repair for hash-chained logs.",
   "name": "compute-recovery",
   "receipt_policy": {
     "algorithm": "sha256",

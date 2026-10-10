@@ -1,36 +1,56 @@
 {
   "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
+    "declared_valence": "candidate",
+    "granted_capabilities": [
+      "compute.integrity:write"
+    ],
+    "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "ci",
   "contracts": [
     {
-      "description": "Verify artifact integrity",
+      "description": "Seal a trust file (<path>.sha256 + <path>.seal.json manifest)",
       "input_schema": {
         "properties": {
-          "expected": {
-            "type": "string"
-          },
           "path": {
             "type": "string"
           }
         },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "seal",
+      "required_capability": "compute.integrity:write"
+    },
+    {
+      "description": "Verify a file seal",
+      "input_schema": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
         "type": "object"
       },
       "mutation_class": "read_only",
-      "op": "verify_integrity"
+      "op": "verify_seal"
     }
   ],
-  "description": "Deterministic integrity verification of artifacts/receipts.",
+  "description": "File sealing + chain verification (Tier-B surface of ref-hash-seal).",
   "name": "compute-integrity",
   "receipt_policy": {
     "algorithm": "sha256",
     "chain": true,
     "content_addressed": true
   },
+  "reference_adoption": "ref-hash-seal(seal/verify_seal)",
   "schema_version": "1",
   "transports": [
     "unix_socket"

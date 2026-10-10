@@ -2,38 +2,42 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.gemini-gate-review:external"
+      "compute.adapters:execute"
     ],
     "mutation_class": "external_effect",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "ca",
   "contracts": [
     {
-      "description": "Run a Gemini gate review",
+      "description": "Execute via one provider adapter (measured capabilities only)",
       "input_schema": {
         "properties": {
-          "artifact": {
+          "adapter": {
             "type": "string"
           },
-          "rubric": {
-            "type": "string"
+          "params": {
+            "type": "object"
           }
         },
+        "required": [
+          "adapter"
+        ],
         "type": "object"
       },
       "mutation_class": "external_effect",
-      "op": "review",
-      "required_capability": "compute.gemini-gate-review:external"
+      "op": "execute",
+      "required_capability": "compute.adapters:execute"
     }
   ],
-  "description": "Critique/gate review via Gemini (external provider call).",
-  "name": "compute-gemini-gate-review",
+  "description": "Provider adapters as model-call endpoints (Tier-B surface of ref-model-call).",
+  "name": "compute-adapters",
   "receipt_policy": {
     "algorithm": "sha256",
     "chain": true,
     "content_addressed": true
   },
+  "reference_adoption": "ref-model-call(execute)",
   "schema_version": "1",
   "transports": [
     "unix_socket"

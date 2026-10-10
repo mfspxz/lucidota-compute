@@ -2,35 +2,38 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.burn:external"
+      "compute.burn:run"
     ],
-    "mutation_class": "external_effect",
+    "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cb",
   "contracts": [
     {
-      "description": "Run a burn campaign",
+      "description": "Run one bounded pipeline cycle",
       "input_schema": {
         "properties": {
-          "budget": {
-            "type": "string"
-          },
-          "model": {
-            "type": "string"
-          },
-          "provider": {
+          "work_order": {
             "type": "string"
           }
         },
         "type": "object"
       },
-      "mutation_class": "external_effect",
-      "op": "burn",
-      "required_capability": "compute.burn:external"
+      "mutation_class": "write",
+      "op": "cycle",
+      "required_capability": "compute.burn:run"
+    },
+    {
+      "description": "Read burn.STATUS.json",
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "status"
     }
   ],
-  "description": "Runs provider burn/probe campaigns against AI provider APIs.",
+  "description": "Burn engine: bounded pipeline cycles under measured provider ceilings + status.",
   "name": "compute-burn",
   "receipt_policy": {
     "algorithm": "sha256",

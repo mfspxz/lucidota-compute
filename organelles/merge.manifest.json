@@ -7,27 +7,52 @@
     "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cm",
   "contracts": [
     {
-      "description": "Merge lane outputs into shared state",
+      "description": "Run all gates, merge nothing",
       "input_schema": {
         "properties": {
-          "lane": {
-            "type": "string"
-          },
-          "payload": {
+          "branch": {
             "type": "string"
           }
         },
+        "required": [
+          "branch"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "check"
+    },
+    {
+      "description": "Run gates, then merge --no-ff",
+      "input_schema": {
+        "properties": {
+          "branch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "branch"
+        ],
         "type": "object"
       },
       "mutation_class": "write",
       "op": "merge",
       "required_capability": "compute.merge:write"
+    },
+    {
+      "description": "Print the ownership map",
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "owners"
     }
   ],
-  "description": "Merges lane outputs/notes into shared state (idempotent).",
+  "description": "Test-gated git merge pipeline: merges NOTHING unless every gate passes.",
   "name": "compute-merge",
   "receipt_policy": {
     "algorithm": "sha256",

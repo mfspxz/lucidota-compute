@@ -1,4 +1,10 @@
 {
+  "adapter_modes": {
+    "call": "import module, call function in-process (mechanical dataclass coercion); repo-root-relative paths resolved",
+    "pymod": "python3 -m pipeline.driver with forced mode flags (cwd=repo root)",
+    "statusfile": "read a JSON status file (burn.STATUS.json)",
+    "subproc": "python3 merge.py <subcommand> (merge.py's real CLI)"
+  },
   "device": {
     "policy": "none"
   },
@@ -12,7 +18,7 @@
       "~/workspace/organelles"
     ]
   },
-  "generated": "organelle-migration wave 5",
+  "generated": "organelle-migration wave 5 (corrected doctrine: real stages, distinct codons, MAPPING.md)",
   "kill_semantics": {
     "final_receipt": true,
     "kill": "SIGTERM to child entrypoints, then exit; kill always emits a final receipt",
@@ -32,8 +38,13 @@
     "note": "adapter spawns repo entrypoints as subprocesses; no other process spawning",
     "policy": "subprocess-only"
   },
+  "reference_adoptions": {
+    "compute-adapters.execute": "ref-model-call (mc)",
+    "compute-integrity.seal/verify_seal": "ref-hash-seal (hs)",
+    "compute-ledger.record": "ref-ledger-append (la)"
+  },
   "repo": "compute",
-  "repo_head": "cd732589126b6a102bfa4ba2d40123568baf06e8",
+  "repo_head": "07d13028cc8fd904e2f832866dbbf7288a3c8eda",
   "resource_envelope": {
     "cpu_cores": 2,
     "io_mb": 512,
@@ -46,5 +57,65 @@
     "note": "capability names only in manifests; secret values never in env, logs, receipts, or manifests",
     "policy": "vault-ref-only"
   },
-  "tier": "B"
+  "tier": "B",
+  "units": {
+    "compute-adapters": {
+      "codon": "ca",
+      "note": "external provider egress; capability-gated",
+      "wall_time_secs": 600
+    },
+    "compute-burn": {
+      "codon": "cb",
+      "note": "cycle = one bounded pipeline cycle; the engine loop itself is not an op",
+      "wall_time_secs": 900
+    },
+    "compute-court": {
+      "codon": "cc",
+      "wall_time_secs": 300
+    },
+    "compute-dispatch": {
+      "codon": "cd",
+      "wall_time_secs": 300
+    },
+    "compute-envelope": {
+      "codon": "ce",
+      "wall_time_secs": 120
+    },
+    "compute-governor": {
+      "codon": "cg",
+      "wall_time_secs": 300
+    },
+    "compute-integrity": {
+      "codon": "ci",
+      "wall_time_secs": 120
+    },
+    "compute-ledger": {
+      "codon": "cl",
+      "wall_time_secs": 300
+    },
+    "compute-merge": {
+      "codon": "cm",
+      "wall_time_secs": 600
+    },
+    "compute-pipeline": {
+      "codon": "cp",
+      "wall_time_secs": 900
+    },
+    "compute-recovery": {
+      "codon": "cv",
+      "wall_time_secs": 300
+    },
+    "compute-registry": {
+      "codon": "cr",
+      "wall_time_secs": 120
+    },
+    "compute-router": {
+      "codon": "co",
+      "wall_time_secs": 120
+    },
+    "compute-verifier": {
+      "codon": "cf",
+      "wall_time_secs": 900
+    }
+  }
 }

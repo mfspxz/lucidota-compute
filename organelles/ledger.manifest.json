@@ -7,22 +7,19 @@
     "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cl",
   "contracts": [
     {
-      "description": "Append a ledger entry",
+      "description": "Record an execution (identity-gated; emits lucidota-receipt/1 envelope)",
       "input_schema": {
         "properties": {
-          "action": {
-            "type": "string"
-          },
-          "actor": {
-            "type": "string"
-          },
-          "payload": {
-            "type": "string"
+          "execution": {
+            "type": "object"
           }
         },
+        "required": [
+          "execution"
+        ],
         "type": "object"
       },
       "mutation_class": "write",
@@ -30,26 +27,27 @@
       "required_capability": "compute.ledger:write"
     },
     {
-      "description": "Verify ledger chain integrity",
+      "description": "Two-tier envelope verification over envelopes.jsonl",
       "input_schema": {
         "properties": {
-          "since": {
+          "path": {
             "type": "string"
           }
         },
         "type": "object"
       },
       "mutation_class": "read_only",
-      "op": "verify"
+      "op": "verify_envelopes"
     }
   ],
-  "description": "Append-only hash-chained ledger: record/verify entries.",
+  "description": "Universal append-only execution ledger (Tier-B surface of ref-ledger-append).",
   "name": "compute-ledger",
   "receipt_policy": {
     "algorithm": "sha256",
     "chain": true,
     "content_addressed": true
   },
+  "reference_adoption": "ref-ledger-append(record)",
   "schema_version": "1",
   "transports": [
     "unix_socket"

@@ -1,30 +1,57 @@
 {
   "authority": {
     "declared_valence": "candidate",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
+    "granted_capabilities": [
+      "compute.court:write"
+    ],
+    "mutation_class": "write",
     "required_capability": null
   },
-  "codon": "co",
+  "codon": "cc",
   "contracts": [
     {
-      "description": "Adjudicate a claim and return a verdict",
+      "description": "Derive claim status from evidence (ESTABLISHED|NOT_ESTABLISHED|DISPROVEN|UNKNOWN)",
       "input_schema": {
         "properties": {
-          "claim": {
+          "claim_id": {
             "type": "string"
           },
           "evidence": {
-            "type": "string"
+            "type": "object"
           }
         },
+        "required": [
+          "claim_id",
+          "evidence"
+        ],
         "type": "object"
       },
       "mutation_class": "read_only",
-      "op": "adjudicate"
+      "op": "derive_status"
+    },
+    {
+      "description": "File a completion-review request",
+      "input_schema": {
+        "properties": {
+          "claim_id": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "claim_id",
+          "evidence"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "request_completion_review",
+      "required_capability": "compute.court:write"
     }
   ],
-  "description": "Adjudicates claims to a verdict (established/rejected/unknown).",
+  "description": "Constitutional DONE gate: trinary verdicts derived from evidence.",
   "name": "compute-court",
   "receipt_policy": {
     "algorithm": "sha256",
