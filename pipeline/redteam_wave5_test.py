@@ -396,14 +396,20 @@ def test_rt5_thread_race_no_double_spend(tmp_path):
     max_held = [0]
     lock = threading.Lock()
 
-    def hammer():
-        r = c.reserve(pool, {"task_id": "t", "attempt_id": "a", "units": 1})
+    def hammer(i):
+        # Distinct task_id per thread: the no-double-spend property is
+        # about concurrent claims against the pool limit, not about one
+        # claimant taking the whole pool (the W7-B fairness cap, batch 5
+        # cycle 13, intentionally refuses >10 reserves per task per 600s).
+        r = c.reserve(pool, {"task_id": f"t-{i}", "attempt_id": "a",
+                             "units": 1})
         with lock:
             if not r.get("refused"):
                 ok_count[0] += 1
             max_held[0] = max(max_held[0], c.pools[pool]["held"])
 
-    threads = [threading.Thread(target=hammer) for _ in range(64)]
+    threads = [threading.Thread(target=hammer, args=(i,))
+               for i in range(64)]
     for t in threads:
         t.start()
     for t in threads:

@@ -263,7 +263,10 @@ def test_c16_driver_retry_seals(tmp_path, monkeypatch):
     assert rc == 0
     # HIGH J-002: the retry honored the computed backoff (RETRYABLE
     # attempt 1 -> 30s) instead of hot-looping.
-    assert sleeps == [30], sleeps
+    # MEDIUM J-001-residual (batch 5, cycle 13): the backoff now sleeps
+    # in 1s increments re-reading PIPELINE_KILL, so the same 30s window
+    # is 30 recorded 1.0s steps (kill would cut it short).
+    assert sleeps == [1.0] * 30, sleeps
     receipt = (rd / "run-receipt.json")
     assert receipt.exists()
     run = json.loads(receipt.read_text(encoding="utf-8"))

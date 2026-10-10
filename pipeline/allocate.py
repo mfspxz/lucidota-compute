@@ -58,6 +58,14 @@ POOL_SCHEMA = "lucidota-sched/1#quota-pool"
 TIERS = (1, 2, 3)  # N=3 fixed; no fourth tier. Tier 1 is the TOP.
 RESERVATION_TTL_S = 120
 
+#: LOW W7-B 2026-10-10: per-claimant fairness. At most FAIR_MAX_RESERVES
+#: reserves per (pool_id, task_id) per FAIR_WINDOW_S; excess is refused
+#: with FAIRNESS_LIMIT. Sized far above legitimate use: the driver's
+#: retry loop is bounded by max_attempts per unit (default 3), while the
+#: demonstrated attack loop reserves 1/min indefinitely.
+FAIR_WINDOW_S = 600.0
+FAIR_MAX_RESERVES = 10
+
 I64_MIN = -(2 ** 63)
 I64_MAX = 2 ** 63 - 1
 
@@ -65,7 +73,9 @@ I64_MAX = 2 ** 63 - 1
 #: concurrency). Symbolic only -- never a number, never used in arithmetic.
 UNMEASURED = "UNMEASURED"
 
-#: Governor reason codes (verbatim from compute/governor.py REASON_CODES).
+#: Governor reason codes (verbatim from compute/governor.py REASON_CODES),
+#: plus FAIRNESS_LIMIT (pipeline-local, not governor-verbatim: per-claimant
+#: reserve rate cap, LOW W7-B 2026-10-10).
 REASON_CODES = (
     "HARD_CONSTRAINT",
     "BUDGET_EXCEEDED",
@@ -77,6 +87,7 @@ REASON_CODES = (
     "UNAVAILABLE",
     "STRATEGIC_RESOURCE_RESERVED",
     "NO_MEASURED_EVIDENCE",
+    "FAIRNESS_LIMIT",
     "UNMAPPED_REASON",
 )
 
@@ -311,6 +322,12 @@ class QuotaCoordinator:
         self._lock = threading.Lock()
         self._log_path = Path(log_path) if log_path else _DEFAULT_LOG
         self._now_fn = now_fn
+        # LOW W7-B 2026-10-10: per-claimant fairness ledger.
+        # (pool_id, task_id) -> [reserve epoch timestamps, pruned to the
+        # fairness window]. J-014's TTL sweep kills fire-and-forget
+        # bricking, but a release+re-reserve loop (1/min measured) can
+        # still deny a legitimate claimant under contention.
+        self._fair_log: dict[tuple[str, str], list[float]] = {}
         #: Anomalies observed by the last replay_log() into this coordinator
         #: (corrupt lines skipped, unknown events, unknown pools, missing
         #: log). Fresh coordinators have none. Replay never fails silently:
@@ -416,6 +433,32 @@ class QuotaCoordinator:
                     f"held={pool['held']}+units={units} exceeds limit={pool['limit']}",
                     now,
                 )
+            # LOW W7-B 2026-10-10: per-claimant fairness. The TTL sweep
+            # (J-014) kills fire-and-forget bricking, but a
+            # release+re-reserve loop (1/min measured, 4/4 denial under
+            # contention) still works. Cap reserves per (pool, task_id)
+            # per window; the attacker's 11th reserve in 600s gets a
+            # named FAIRNESS_LIMIT refusal instead of the pool.
+            fair_key = (pool_id, str(req.get("task_id", "")))
+            fair_now = now.timestamp()
+            seen = [t for t in self._fair_log.get(fair_key, [])
+                    if fair_now - t <= FAIR_WINDOW_S]
+            if len(seen) >= FAIR_MAX_RESERVES:
+                return self._refuse(
+                    pool_id, req, "FAIRNESS_LIMIT",
+                    f"task {req.get('task_id', '')!r} exceeded "
+                    f"{FAIR_MAX_RESERVES} reserves per "
+                    f"{int(FAIR_WINDOW_S)}s (fair share)",
+                    now,
+                )
+            seen.append(fair_now)
+            self._fair_log[fair_key] = seen
+            if len(self._fair_log) > 1024:
+                # Cheap global prune: drop keys with no in-window
+                # reserves so the ledger cannot grow without bound.
+                self._fair_log = {
+                    k: v for k, v in self._fair_log.items()
+                    if any(fair_now - t <= FAIR_WINDOW_S for t in v)}
             reservation = {
                 "schema": RESERVATION_SCHEMA,
                 "reservation_id": _new_id("rsv"),

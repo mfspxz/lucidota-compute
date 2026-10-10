@@ -87,6 +87,11 @@ except ImportError:  # top-level import (tests run inside pipeline/)
         pin as _pin_prompt,
     )
 
+try:  # package import (pipeline.worker)
+    from .flags import killed as _kill_observed
+except ImportError:  # top-level import (tests run inside pipeline/)
+    from flags import killed as _kill_observed
+
 
 # ---------------------------------------------------------------------------
 # Canonical identity
@@ -763,6 +768,26 @@ def run_unit(envelope: dict, allocation: dict, adapter,
     #   - KeyboardInterrupt still aborts the run (operator intent), but
     #     only after the attempt is recorded failed and fail_dispatch
     #     runs, so the interrupt cannot leave a zombie "executing".
+    # HIGH J-001-residual (wave6 re-attack 2026-10-10): the kill checks at
+    # the dispatch loop top and at dispatch_plan entry leave a ~2.1s
+    # window (envelope resolution, artifact path, dispatch ledger) with
+    # no re-check -- a kill set in that window was ignored and the unit
+    # ran to completion. Re-check immediately before adapter.execute():
+    # the brake is honored at the last possible instant. The open
+    # dispatch is failed closed first so no zombie "executing" survives,
+    # then the driver's KillObserved abort path owns the run (the
+    # deferred import avoids a module cycle: driver_dispatch imports
+    # worker at its top).
+    if _kill_observed():
+        disp.fail_dispatch(dispatch_id, "kill_observed_pre_execute")
+        try:
+            from pipeline.driver_dispatch import (
+                KillObserved as _KillObserved)
+        except ImportError:
+            from driver_dispatch import KillObserved as _KillObserved
+        raise _KillObserved(
+            "PIPELINE_KILL observed immediately before adapter.execute() "
+            "(J-001 pre-execute re-check)")
     try:
         result = adapter.execute(envelope)
     except KeyboardInterrupt:

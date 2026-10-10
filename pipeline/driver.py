@@ -1140,6 +1140,27 @@ def _dependents(allocs: list, plan: dict) -> dict:
     return deps
 
 
+def _sleep_kill_aware(sleep_fn, total_s: float, step_s: float = 1.0) -> bool:
+    """Sleep up to total_s seconds in step_s increments, aborting early
+    when PIPELINE_KILL is observed (MEDIUM J-001-residual, wave7
+    2026-10-10: a kill set during the honored retry backoff waited out
+    the full window -- measured 29.02s on a 30s backoff).
+
+    Returns True when the full window elapsed, False when cut short by
+    kill. Either way the caller's loop-top kill check owns the abort
+    decision on the next iteration. sleep_fn is injectable (tests pass
+    a recorder); the flag is re-read at call time every step.
+    """
+    remaining = total_s
+    while remaining > 0:
+        if flags.killed():
+            return False
+        step = min(remaining, step_s)
+        sleep_fn(step)
+        remaining -= step
+    return True
+
+
 def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
              wo_bytes: bytes, adapter=None, quota_guard=None,
              dispatch_client=None, sleep_fn=None) -> int:
@@ -1531,9 +1552,15 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                     # the driver used to ignore it (0.104s vs mandated
                     # 30s), hot-looping rate-limited providers into 429s.
                     # Honor it before requeueing.
+                    # MEDIUM J-001-residual (wave7 2026-10-10): the brake
+                    # was loop-top only, so a kill set during the backoff
+                    # waited out the full window (29.02s measured). Sleep
+                    # in 1s increments re-reading the flag; cut short on
+                    # kill. The unit is still requeued and the loop-top
+                    # check aborts it as aborted_by_kill next iteration.
                     backoff_s = outcome.get("backoff_s") or 0
                     if backoff_s > 0:
-                        _sleep(backoff_s)
+                        _sleep_kill_aware(_sleep, backoff_s)
                     remaining.append(alloc)  # tail, never head-of-line
                     break
                 if action == "ok":
