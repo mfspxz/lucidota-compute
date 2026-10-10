@@ -20,6 +20,7 @@ the snapshot.
 """
 
 from .code_snapshot import (
+    _audit_live_modules,
     _code_ref_files,
     _diff_code_ref_digests,
     _snapshot_import_time_digests,
@@ -39,6 +40,7 @@ _IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
 
 __all__ = [
     "_IMPORT_TIME_DIGESTS",
+    "_audit_live_modules",
     "_code_ref_files",
     "_diff_code_ref_digests",
     "_snapshot_import_time_digests",

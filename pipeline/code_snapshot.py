@@ -24,8 +24,14 @@ self-flagged.
 
 from __future__ import annotations
 
+import enum
+import functools
 import hashlib
-from pathlib import Path
+import importlib.util
+import re
+import sys
+import types
+from pathlib import Path, PurePath
 
 
 def _code_ref_files(pdir: Path) -> list:
@@ -92,3 +98,334 @@ def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
         if rel not in seal_digests:
             drift.append(f"removed:{rel}")
     return sorted(drift)
+
+
+# ---------------------------------------------------------------------------
+# Live module-object audit (MEDIUM wave20 2026-10-10, batch17-cycle48)
+# ---------------------------------------------------------------------------
+#
+# The import-time snapshot binds DISK bytes, but Python executes MODULE
+# OBJECTS from sys.modules. Wave-20 T1a pre-seeded
+# sys.modules["pipeline.checks"] with an in-memory-neutered module loaded
+# from pristine bytes (spec_from_file_location + attribute assignment):
+# the disk attestation sealed false-clean while neutered code operated.
+# This audit binds the executed objects at seal time, two layers:
+#
+#   1. origin binding: the live object's __spec__.origin must resolve to
+#      the measured file (catches substitution from another path, e.g.
+#      a tampered copy under /tmp planted under a measured name).
+#   2. state binding: a canonical digest of the live namespace must match
+#      a fresh exec of the measured disk bytes. Functions/classes by code
+#      fingerprint (bytecode + consts + names -- co_filename and line
+#      numbers excluded, they are load-path artifacts, not behavior),
+#      regexes by (pattern, flags), plain data by canonical repr.
+#      Catches in-memory mutation like the wave-20 neutering, where the
+#      origin is the pristine path and only the object differs.
+#
+# Modules are found two ways. Forward: pipeline/<stem>.py is expected in
+# sys.modules under its canonical name. Reverse: ANY sys.modules entry
+# whose __spec__.origin resolves to a measured file is audited (covers
+# path-loaded aliases like worker.py's _supervision_dispatch, and bare
+# `import checks` entry points where the package init never ran).
+#
+# Honesty rules: values that cannot be canonically compared (locks,
+# runtime singletons, imported modules, foreign objects) are recorded
+# as opaque -- honest unknown, never drift. A name opaque on exactly
+# one side (e.g. allocate._default_coordinator, None at import and a
+# live QuotaCoordinator at seal) is opaque, not drift: the alternative
+# is a false positive on every real run. Fresh execs run under a
+# sys.modules save/restore guard because executed module-level code may
+# itself touch sys.modules (worker.py re-execs compute/dispatch.py at
+# import). The audit never raises: an internal failure is recorded as
+# drift (fail closed), never as a clean attestation.
+#
+# Residuals: a name that is opaque on both sides is not compared (an
+# attacker could hide state there -- but the behavior-determining
+# surface of these modules is functions and plain-data tables, which
+# are compared); co_firstlineno is excluded from the fingerprint.
+
+_CANON_MAX_DEPTH = 6
+
+
+def _code_fingerprint(code) -> str:
+    """Behavior fingerprint of a code object.
+
+    Bytecode + constants (recursively) + names. Excludes co_filename
+    and line-number tables: they identify where the code was loaded
+    from, not what it does -- the origin check binds the path
+    separately, and a load from a symlinked vs resolved path must not
+    read as tampering.
+    """
+    consts = []
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            consts.append(("code", _code_fingerprint(const)))
+        else:
+            try:
+                consts.append(("const", repr(const)))
+            except Exception:
+                consts.append(("const", "<unrepr-able>"))
+    payload = (
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_nlocals,
+        code.co_stacksize,
+        code.co_flags,
+        code.co_code,
+        tuple(consts),
+        code.co_names,
+        code.co_varnames,
+        code.co_freevars,
+        code.co_cellvars,
+    )
+    return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
+
+
+def _canon_value(value, depth=0):
+    """Canonical (text, opaque) for one module-namespace value.
+
+    opaque=True: not honestly comparable -- recorded, never drift.
+    """
+    if depth > _CANON_MAX_DEPTH:
+        return ("<maxdepth>", True)
+    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+        return (repr(value), False)
+    if isinstance(value, re.Pattern):
+        return ("re:%r:%d" % (value.pattern, value.flags), False)
+    if isinstance(value, PurePath):
+        return ("path:%s" % str(value), False)
+    if isinstance(value, types.FunctionType):
+        fn = value
+        seen = 0
+        while hasattr(fn, "__wrapped__") and seen < 8:
+            fn = fn.__wrapped__
+            seen += 1
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            return ("<no-code>", True)
+        try:
+            return ("code:" + _code_fingerprint(code), False)
+        except Exception:
+            return ("<unfingerprintable>", True)
+    if isinstance(value, functools.partial):
+        fc, fo = _canon_value(value.func, depth + 1)
+        ac, ao = _canon_value(value.args or (), depth + 1)
+        kc, ko = _canon_value(value.keywords or {}, depth + 1)
+        return ("partial(%s,%s,%s)" % (fc, ac, kc), fo or ao or ko)
+    if isinstance(value, type):
+        parts = []
+        opaque = False
+        for attr in sorted(vars(value)):
+            if attr.startswith("__") and attr.endswith("__"):
+                continue
+            sub = vars(value)[attr]
+            sub = getattr(sub, "__func__", sub)  # staticmethod/classmethod
+            text, sub_opaque = _canon_value(sub, depth + 1)
+            opaque = opaque or sub_opaque
+            parts.append("%s=%s" % (attr, text))
+        return ("class:{" + ",".join(parts) + "}", opaque)
+    if isinstance(value, enum.Enum):
+        text, sub_opaque = _canon_value(value.value, depth + 1)
+        return ("enum(%s)" % text, sub_opaque)
+    if isinstance(value, (tuple, list)):
+        items = []
+        opaque = False
+        for item in value:
+            text, sub_opaque = _canon_value(item, depth + 1)
+            opaque = opaque or sub_opaque
+            items.append(text)
+        bracket = ("[", "]") if isinstance(value, list) else ("(", ")")
+        return (bracket[0] + ",".join(items) + bracket[1], opaque)
+    if isinstance(value, dict):
+        items = []
+        opaque = False
+        for k, v in value.items():
+            kt, ko = _canon_value(k, depth + 1)
+            vt, vo = _canon_value(v, depth + 1)
+            opaque = opaque or ko or vo
+            items.append(kt + ":" + vt)
+        return ("{" + ",".join(items) + "}", opaque)
+    if isinstance(value, (set, frozenset)):
+        items = []
+        opaque = False
+        for item in value:
+            text, sub_opaque = _canon_value(item, depth + 1)
+            opaque = opaque or sub_opaque
+            items.append(text)
+        return ("set(" + ",".join(sorted(items)) + ")", opaque)
+    return ("<opaque:%s>" % type(value).__name__, True)
+
+
+def _module_state_digest(mod):
+    """(digest, opaque_names) for a live module's namespace.
+
+    Skips dunder attributes and imported modules. digest maps
+    name -> canonical text for comparable values; opaque_names lists
+    the rest (honest unknown, never drift).
+    """
+    digest = {}
+    opaque = []
+    namespace = getattr(mod, "__dict__", None) or {}
+    for name in sorted(namespace):
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        value = namespace[name]
+        if isinstance(value, types.ModuleType):
+            continue
+        text, is_opaque = _canon_value(value)
+        if is_opaque:
+            opaque.append(name)
+        else:
+            digest[name] = text
+    return digest, opaque
+
+
+def _module_origin(mod):
+    """Resolved __spec__.origin of a module, or None when unbound."""
+    try:
+        spec = getattr(mod, "__spec__", None)
+        origin = getattr(spec, "origin", None)
+        if not origin or origin in ("built-in", "frozen"):
+            return None
+        return str(Path(origin).resolve())
+    except Exception:
+        return None
+
+
+def _fresh_module_namespace(path, modname):
+    """Exec the file at path in a fresh namespace named modname.
+
+    Does not touch sys.modules itself; callers must use
+    _exec_baseline_guarded because executed module-level code may.
+    """
+    spec = importlib.util.spec_from_file_location(modname, str(path))
+    if spec is None or spec.loader is None:
+        raise ValueError("no loader for %s" % path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _exec_baseline_guarded(path, modname):
+    """Fresh-exec baseline with sys.modules save/restore.
+
+    Executed module-level code can mutate sys.modules (worker.py
+    re-execs compute/dispatch.py at import under a private name); the
+    audit must not leave that mutation behind.
+    """
+    before = dict(sys.modules)
+    try:
+        return _fresh_module_namespace(path, modname)
+    finally:
+        for key in [k for k in sys.modules if k not in before]:
+            try:
+                del sys.modules[key]
+            except KeyError:
+                pass
+        for key, val in before.items():
+            if sys.modules.get(key) is not val:
+                sys.modules[key] = val
+
+
+def _audit_live_modules(pdir=None, seal_digests=None):
+    """Audit live sys.modules objects against measured disk files.
+
+    Returns {"drift": [...], "audited": [...], "not_loaded": [...],
+    "opaque": {module: [names]}, "notes": [...]}. drift entries look
+    like "origin-mismatch:pipeline.checks ...",
+    "object-drift:pipeline.checks._CONFUSABLE_SKELETON",
+    "object-added:...", "object-removed:...",
+    "baseline-exec-failed:...". Never raises.
+    """
+    result = {"drift": [], "audited": [], "not_loaded": [],
+              "opaque": {}, "notes": []}
+    try:
+        pdir = Path(pdir).resolve() if pdir is not None \
+            else Path(__file__).resolve().parent
+        measured = {}
+        for rel, f in _code_ref_files(pdir):
+            try:
+                measured[str(Path(f).resolve())] = rel
+            except OSError:
+                continue
+        # Forward: pipeline/<stem>.py expected under its canonical name.
+        # Test modules are never executed by a run; pytest's assertion
+        # rewriting changes their bytecode, so they are excluded from
+        # the object audit (their disk bytes are still snapshotted).
+        def _is_test_rel(rel):
+            base = rel.rsplit("/", 1)[-1]
+            stem = base[:-3] if base.endswith(".py") else base
+            return stem.startswith("test_") or stem.endswith("_test")
+
+        targets = {}
+        for pathstr, rel in measured.items():
+            if rel.startswith("pipeline/") and rel.endswith(".py"):
+                if _is_test_rel(rel):
+                    continue
+                stem = rel[len("pipeline/"):-len(".py")]
+                targets["pipeline." + stem] = pathstr
+        # Reverse: any loaded module whose origin is a measured file
+        # (path-loaded aliases, bare-import entry points) -- same test
+        # exclusion.
+        for name, mod in list(sys.modules.items()):
+            if name in targets:
+                continue
+            origin = _module_origin(mod)
+            if origin and origin in measured and not _is_test_rel(measured[origin]):
+                targets[name] = origin
+        for name in sorted(targets):
+            expected = targets[name]
+            mod = sys.modules.get(name)
+            if mod is None:
+                result["not_loaded"].append(name)
+                continue
+            origin = _module_origin(mod)
+            if origin is None:
+                result["notes"].append("no-origin:" + name)
+            elif origin != expected:
+                result["drift"].append(
+                    "origin-mismatch:%s loaded-from=%s measured=%s"
+                    % (name, origin, expected))
+                continue
+            # Canonical fresh name for pipeline/ files so relative
+            # imports resolve even on bare-import entry points.
+            rel = measured[expected]
+            fresh_name = name
+            if rel.startswith("pipeline/") and rel.endswith(".py"):
+                fresh_name = "pipeline." + rel[len("pipeline/"):-len(".py")]
+            try:
+                fresh = _exec_baseline_guarded(expected, fresh_name)
+            except Exception as exc:
+                result["drift"].append(
+                    "baseline-exec-failed:%s (%s: %s)"
+                    % (name, type(exc).__name__, exc))
+                continue
+            live_digest, live_opaque = _module_state_digest(mod)
+            fresh_digest, fresh_opaque = _module_state_digest(fresh)
+            opaque_names = set(live_opaque) | set(fresh_opaque)
+            if opaque_names:
+                result["opaque"][name] = sorted(opaque_names)
+            live_cmp = {k: v for k, v in live_digest.items()
+                        if k not in opaque_names}
+            fresh_cmp = {k: v for k, v in fresh_digest.items()
+                         if k not in opaque_names}
+            for attr in sorted(set(fresh_cmp) | set(live_cmp)):
+                if attr not in fresh_cmp:
+                    result["drift"].append(
+                        "object-added:%s.%s" % (name, attr))
+                elif attr not in live_cmp:
+                    result["drift"].append(
+                        "object-removed:%s.%s" % (name, attr))
+                elif live_cmp[attr] != fresh_cmp[attr]:
+                    result["drift"].append(
+                        "object-drift:%s.%s" % (name, attr))
+            result["audited"].append(name)
+    except Exception as exc:  # fail-closed containment, never false-clean
+        result["drift"].append("audit-error:%s: %s"
+                              % (type(exc).__name__, exc))
+    result["drift"] = sorted(set(result["drift"]))[:64]
+    result["audited"] = sorted(set(result["audited"]))
+    result["not_loaded"] = sorted(set(result["not_loaded"]))
+    result["notes"] = sorted(set(result["notes"]))
+    return result

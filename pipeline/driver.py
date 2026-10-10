@@ -76,12 +76,14 @@ except ImportError:  # non-POSIX: no flock; claim refuses (fail closed)
 try:
     from pipeline import (
         _IMPORT_TIME_DIGESTS,
+        _audit_live_modules,
         _code_ref_files,
         _diff_code_ref_digests,
         _snapshot_import_time_digests,
     )
 except ImportError:
     from code_snapshot import (
+        _audit_live_modules,
         _code_ref_files,
         _diff_code_ref_digests,
         _snapshot_import_time_digests,
@@ -834,6 +836,10 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "kind": cref.get("kind"),
         "drifted": bool(receipt.get("code_ref_drifted", False)),
         "drift": list(cref.get("code_ref_drift") or []),
+        # MEDIUM wave20 (batch17-cycle48): live module-object drift is
+        # report-level too -- same promotion treatment as disk drift.
+        "object_drift": list(cref.get("module_object_drift") or []),
+        "attests": cref.get("attests"),
     }
     # MEDIUM wave19 J-021 (batch 16, cycle 47): the T1 coherence label
     # verification_basis="consistency-only" was sealed in the receipt's
@@ -993,6 +999,10 @@ def format_report(report: dict) -> str:
         lines.append(
             f"CODE REF DRIFT DETECTED: {cr.get('drift', [])} -- "
             f"run sealed as failed, nothing materialized")
+        if cr.get("object_drift"):
+            lines.append(
+                f"LIVE-OBJECT DRIFT: {cr.get('object_drift', [])} -- "
+                f"executed module objects differ from measured bytes")
     # MEDIUM wave19 J-021 (batch 16, cycle 47): the T1 basis travels with
     # the T1 counts -- a bare "T1 pass" must never read as
     # truth-verification again.
@@ -1583,6 +1593,22 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     non-empty = the violation, sealed as evidence; None = import-time
     state unknown because pdir is not the import tree).
 
+    MEDIUM sys.modules pre-seeding (wave20 2026-10-10): the snapshot
+    binds DISK bytes but Python executes MODULE OBJECTS -- pre-seeding
+    sys.modules["pipeline.X"] with an in-memory-neutered module loaded
+    from pristine bytes sealed a false-clean disk attestation while
+    neutered code operated. The receipt now also seals
+    module_object_drift (itemized origin-mismatch / object-drift /
+    object-added / object-removed / baseline-exec-failed entries from
+    the seal-time live-module audit; non-empty fails the run like disk
+    drift; None = audit unknown because pdir is not the import tree)
+    and an explicit "attests" statement: disk bytes at import and seal
+    PLUS the live sys.modules objects bound to those files at seal.
+    module_object_audit carries the per-module detail (audited /
+    not_loaded / opaque / notes). run_exec refreshes the audit just
+    before sealing (_refresh_seal_time_audit) so mid-run in-memory
+    tampering seals detected, not just pre-seeding.
+
     Runtime config that changes security properties without changing
     bytes is recorded alongside (not hashed): the adapter/provider
     selection and whether PIPELINE_SEAL_KEY was present (keyed HMAC
@@ -1818,7 +1844,69 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
         code_ref_drift = _diff_code_ref_digests(seal_digests, snap["digests"])
     ref["import_time_tree_sha256"] = import_tree_sha256
     ref["code_ref_drift"] = code_ref_drift
+    # MEDIUM sys.modules pre-seeding (wave20 2026-10-10, batch17-cycle48):
+    # the import-time snapshot binds DISK bytes, but Python executes
+    # MODULE OBJECTS -- pre-seeding sys.modules["pipeline.X"] with an
+    # in-memory-neutered module (loaded from pristine bytes) sealed a
+    # false-clean disk attestation while neutered code operated. At
+    # seal time, bind the executed objects: origin binding
+    # (__spec__.origin resolves to the measured file) plus a canonical
+    # live-state digest vs a fresh exec of the disk bytes. Divergence
+    # seals as module_object_drift and fails the run exactly like disk
+    # drift. Same honesty rule: when pdir is not the import tree the
+    # audit is unknown (None), not clean.
+    module_object_drift: list | None = None
+    module_object_audit: dict | None = None
+    if snap and snap.get("pdir") == str(pdir.resolve()):
+        audit = _audit_live_modules(pdir, seal_digests)
+        module_object_drift = audit["drift"]
+        module_object_audit = {k: v for k, v in audit.items()
+                               if k != "drift"}
+    ref["module_object_drift"] = module_object_drift
+    ref["module_object_audit"] = module_object_audit
+    # Honest attestation statement (wave20 2026-10-10): the receipt
+    # attests the measured files' bytes on disk at import and at seal,
+    # AND the live sys.modules objects bound to those files at seal.
+    # It does not attest bare "code that ran" without the object audit.
+    if module_object_audit is None:
+        ref["attests"] = ("measured files' bytes on disk at import and "
+                          "at seal (live module objects not audited: "
+                          "different tree)")
+    else:
+        ref["attests"] = ("measured files' bytes on disk at import and "
+                          "at seal, and the live sys.modules objects "
+                          "bound to those files at seal (origin binding "
+                          "+ canonical state digest vs fresh exec of "
+                          "disk bytes)")
     return ref
+
+
+def _refresh_seal_time_audit(pipeline_code_ref, pdir=None):
+    """Re-bind live module objects at seal time (MEDIUM wave20,
+    batch17-cycle48).
+
+    _pipeline_code_ref runs at run start; in-memory tampering DURING
+    the run (a mid-run monkeypatch of a measured module) would
+    otherwise seal undetected -- the receipt would attest objects
+    that no longer match what the run's tail executed. Refresh the
+    audit fields just before the receipt is built so the attestation
+    covers the objects that actually sealed the run. Same honesty
+    rule: unknown (None) when pdir is not the import tree.
+    """
+    if not isinstance(pipeline_code_ref, dict):
+        return
+    pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
+    snap = _IMPORT_TIME_DIGESTS
+    if not (snap and snap.get("pdir") == str(pdir.resolve())):
+        return
+    audit = _audit_live_modules(pdir)
+    pipeline_code_ref["module_object_drift"] = audit["drift"]
+    pipeline_code_ref["module_object_audit"] = {
+        k: v for k, v in audit.items() if k != "drift"}
+    pipeline_code_ref["attests"] = (
+        "measured files' bytes on disk at import and at seal, and the "
+        "live sys.modules objects bound to those files at seal (origin "
+        "binding + canonical state digest vs fresh exec of disk bytes)")
 
 
 def _rpm_state_sha256(pdir=None) -> str | None:
@@ -2360,6 +2448,12 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # composition fails the run -- see the receipt comment at
     # "composition_failed". The broken app is not shippable.
     composition_failed = (composition or {}).get("verdict") == "fail"
+    # MEDIUM wave20 sys.modules pre-seeding (batch17-cycle48): re-bind
+    # the live module objects at SEAL time -- _pipeline_code_ref ran at
+    # run start, and in-memory tampering during the run would otherwise
+    # seal undetected. Non-empty object drift fails the run exactly
+    # like disk drift.
+    _refresh_seal_time_audit(pipeline_code_ref)
     # MEDIUM wave16 code_ref_drift (batch 13, cycle 38): non-empty drift
     # fails the run -- the code that sealed this receipt differs from the
     # code that was imported. Same treatment as the composition gate:
@@ -2367,6 +2461,12 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # exit, materialization blocked. code_ref_drift None = honest
     # unknown (different tree), not drift -- only a non-empty list fails.
     code_ref_drifted = bool((pipeline_code_ref or {}).get("code_ref_drift"))
+    # MEDIUM wave20 sys.modules pre-seeding (batch17-cycle48): live
+    # module-object drift fails the run exactly like disk drift -- the
+    # executed code differs from the attested bytes. One gate, existing
+    # machinery; the itemized lists stay separate for diagnosis.
+    code_ref_drifted = code_ref_drifted or bool(
+        (pipeline_code_ref or {}).get("module_object_drift"))
     # LOW rpm-state staleness (wave13 2026-10-10): the token bucket is
     # live -- seal the end-of-run hash alongside the start hash so the
     # receipt does not attest a state that no longer holds.
@@ -2425,8 +2525,10 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
               f"nothing materialized", file=sys.stderr)
     if code_ref_drifted:
         cdrift = (pipeline_code_ref or {}).get("code_ref_drift") or []
-        print(f"error: code ref drift detected ({cdrift}); "
-              f"run sealed as failed, nothing materialized",
+        modrift = (pipeline_code_ref or {}).get("module_object_drift") or []
+        print(f"error: code ref drift detected (disk: {cdrift}; "
+              f"live-objects: {modrift}); run sealed as failed, "
+              f"nothing materialized",
               file=sys.stderr)
     return EXIT_RUN_FAILED if (aborted or composition_failed
                                or code_ref_drifted) else EXIT_OK
@@ -2476,7 +2578,11 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
     # evaluates drift exactly like run_exec and applies the same gate:
     # non-empty drift fails the run, surfaces in the receipt/report,
     # and blocks materialization (dry-run never materializes anyway).
+    # MEDIUM wave20 (batch17-cycle48): live module-object drift joins
+    # the same gate -- a pre-seeded sys.modules must fail dry-run too.
     code_ref_drifted = bool((pipeline_code_ref or {}).get("code_ref_drift"))
+    code_ref_drifted = code_ref_drifted or bool(
+        (pipeline_code_ref or {}).get("module_object_drift"))
     receipt = _build_run_receipt(
         run_id=run_id, work_order_id=plan["work_order_id"],
         work_order_sha256=wo_sha, mode="dry-run", provider=args.provider,
@@ -2497,8 +2603,10 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
     print(f"report: {run_dir}/report.json")
     if code_ref_drifted:
         cdrift = (pipeline_code_ref or {}).get("code_ref_drift") or []
-        print(f"error: code ref drift detected ({cdrift}); "
-              f"dry-run sealed as failed", file=sys.stderr)
+        modrift = (pipeline_code_ref or {}).get("module_object_drift") or []
+        print(f"error: code ref drift detected (disk: {cdrift}; "
+              f"live-objects: {modrift}); dry-run sealed as failed",
+              file=sys.stderr)
         return EXIT_RUN_FAILED
     return EXIT_OK
 

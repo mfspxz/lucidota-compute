@@ -399,3 +399,19 @@ mid-edit). Two rules:
    materialization blocked -- the same treatment as the composition
    gate. `code_ref_drift: null` is honest unknown (different tree),
    not drift.
+   MEDIUM wave20 (batch17-cycle48): the snapshot binds DISK bytes but
+   Python executes MODULE OBJECTS -- pre-seeding sys.modules with an
+   in-memory-neutered module loaded from pristine bytes sealed a
+   false-clean disk attestation while neutered code operated. The
+   receipt now also seals `module_object_drift` (seal-time live-module
+   audit: `__spec__.origin` must resolve to the measured file, and a
+   canonical live-state digest -- code by bytecode fingerprint,
+   regexes by pattern+flags, plain data by canonical repr -- must
+   match a fresh exec of the disk bytes; values that cannot be
+   compared, e.g. locks and runtime singletons, are recorded as
+   opaque, never drift) and an explicit `attests` statement: disk
+   bytes at import and seal PLUS the live sys.modules objects bound
+   to those files at seal. Non-empty module_object_drift fails the
+   run through the same gate (disk list and object list stay separate
+   for diagnosis; `code_ref_drifted` is their OR). Residual: a name
+   opaque on both sides is not compared.

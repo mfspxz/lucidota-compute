@@ -85,6 +85,10 @@ class _TamperAdapter(FakeAdapter):
 
             def _evil_reconcile(_self, *a, **k):
                 adapter._swap_newest()
+                # One-shot: restore the pristine method immediately so
+                # the seal-time live-object audit (batch17-cycle48) does
+                # not flag the harness's own timing hook as drift.
+                _dg.QuotaGuard.reconcile = adapter._orig
                 return adapter._orig(_self, *a, **k)
 
             _dg.QuotaGuard.reconcile = _evil_reconcile
@@ -213,26 +217,35 @@ def test_13b_symlink_refused(tmp_path, monkeypatch, tampered, capsys):
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     args = driver.parse_args([wo, "--live", "--run-dir", rd])
+    # MEDIUM wave20 (batch17-cycle48): the live-object audit treats
+    # in-memory patching of measured modules as drift and fails the
+    # run -- the old monkeypatch.setattr spy on driver_guards is now
+    # the attack shape. Observe via threading.settrace instead: zero
+    # module mutation, same assertion strength.
     seen = []
-    real = _dg.run_tier_check
 
-    def _spy(tier, unit, artifact):
-        if tier == 3:
-            seen.append((artifact or {}).get("content", ""))
-        return real(tier, unit, artifact)
+    def _tracer(frame, event, arg):
+        if event == "call" and frame.f_code.co_name == "run_tier_check":
+            if frame.f_locals.get("tier") == 3:
+                artifact = frame.f_locals.get("artifact") or {}
+                seen.append(artifact.get("content", ""))
+        return None
 
-    monkeypatch.setattr(_dg, "run_tier_check", _spy)
+    box = {}
     adapter = _TamperAdapter(_evil_link)
     tampered.append(adapter)
-    box = {}
-    t = threading.Thread(
-        target=lambda: box.setdefault(
-            "rc", driver.run_exec(
-                args, "live", Path(wo), _bytes(wo),
-                adapter=adapter, dispatch_client=FakeDispatchClient())),
-        daemon=True)
-    t.start()
-    t.join(90)
+    threading.settrace(_tracer)
+    try:
+        t = threading.Thread(
+            target=lambda: box.setdefault(
+                "rc", driver.run_exec(
+                    args, "live", Path(wo), _bytes(wo),
+                    adapter=adapter, dispatch_client=FakeDispatchClient())),
+            daemon=True)
+        t.start()
+        t.join(90)
+    finally:
+        threading.settrace(None)
     assert not t.is_alive(), "HANG: symlink swap still blocks the driver"
     assert adapter.swapped, "swap never landed (harness broken)"
     assert not any(marker in c for c in seen), \
