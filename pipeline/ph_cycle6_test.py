@@ -190,17 +190,21 @@ def _run_comp_wo(tmp_path, monkeypatch, beta_src):
     rc = driver.run_exec(args, "live", wo, wo.read_bytes(), adapter=adapter,
                          dispatch_client=FakeDispatchClient(),
                          sleep_fn=lambda s: None)
-    assert rc == 0
-    return json.loads((rd / "run-receipt.json").read_text(encoding="utf-8"))
+    # NOTE (batch 7, cycle 20): a failed composition now fails the run
+    # (rc=1); the pass control still exits 0. Callers assert per case.
+    return rc, json.loads((rd / "run-receipt.json").read_text(
+        encoding="utf-8"))
 
 
 def test_c15_composition_fail_gates_materialize(tmp_path, monkeypatch):
     """Drift (beta imports helper_b, undefined anywhere): the receipt
     seals composition_gate=fail AND the broken app does not
     materialize."""
-    receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_BAD_PY)
+    rc, receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_BAD_PY)
+    assert rc == driver.EXIT_RUN_FAILED
     assert receipt["composition"]["verdict"] == "fail"
     assert receipt["composition_gate"] == "fail"
+    assert receipt["composition_failed"] is True
     assert receipt["materialized"]["skipped"] == "composition check failed"
     assert receipt["materialized"]["copied"] == []
     assert not (tmp_path / "out").exists()
@@ -208,9 +212,11 @@ def test_c15_composition_fail_gates_materialize(tmp_path, monkeypatch):
 
 def test_c15_composition_pass_materializes(tmp_path, monkeypatch):
     """Control: no drift -> gate open -> materialize proceeds."""
-    receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_GOOD_PY)
+    rc, receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_GOOD_PY)
+    assert rc == driver.EXIT_OK
     assert receipt["composition"]["verdict"] == "pass"
     assert receipt["composition_gate"] == "open"
+    assert receipt["composition_failed"] is False
     assert receipt["materialized"]["skipped"] is None
     # 2 T3 artifacts + the T1 kit artifact.
     assert len(receipt["materialized"]["copied"]) == 3

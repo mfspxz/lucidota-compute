@@ -636,6 +636,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        tamper_events: list | None = None,
                        kill_events: list | None = None,
                        composition: dict | None = None,
+                       composition_failed: bool = False,
                        provider_call_budget: int | None = None,
                        provider_calls_made: int = 0,
                        pipeline_code_ref: dict | None = None,
@@ -685,9 +686,19 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         # "fail" sealed green and the broken composition materialized as
         # the delivered app. "fail" now gates: it is sealed here and it
         # blocks the materialize step below.
+        # MEDIUM wave10 composition-gate 2026-10-10 (batch 7, cycle 20):
+        # the batch-5 gate was enforced at exactly one step -- the run
+        # still exited 0 and report.json omitted composition entirely,
+        # so any consumer reading the exit code or the report treated a
+        # broken composition as clean ("tripwire without a consumer",
+        # same class as J-022). A failed composition now fails the run:
+        # composition_failed is sealed at receipt top level, surfaced in
+        # report.json, and forces a non-zero exit. The app does not
+        # compose -- shipping it green would be a lie.
         "composition_gate": ("fail"
                              if (composition or {}).get("verdict") == "fail"
                              else "open"),
+        "composition_failed": bool(composition_failed),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "provider_call_budget": {"max": provider_call_budget,
                                  "used": provider_calls_made},
@@ -747,6 +758,19 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "checks_fail": sum(1 for c in receipt["checks"]
                            if c["outcome"] == "fail"),
     }
+    # MEDIUM wave10 composition-gate (batch 7, cycle 20): the
+    # composition verdict is a verdict-level report field, not just a
+    # receipt label -- a consumer reading report.json must see a failed
+    # composition without grepping the receipt.
+    comp = receipt.get("composition") or {}
+    composition_report = {
+        "verdict": comp.get("verdict", "skipped"),
+        "gate": receipt.get("composition_gate", "open"),
+        "failed": bool(receipt.get("composition_failed", False)),
+        "drift_files": len(comp.get("drift") or []),
+        "missing": sorted({m for d in (comp.get("drift") or [])
+                           for m in (d.get("missing") or [])}),
+    }
     return {
         "schema": "lucidota-sched/1#run-report",
         "run_id": receipt["run_id"],
@@ -757,6 +781,7 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "aborted": receipt["aborted"],
         "totals": totals,
         "per_tier": per_tier,
+        "composition": composition_report,
         "quota_used": dict(receipt["quota"]["used"]),
         "dead_letters": [d["task_id"] for d in receipt["dead_letters"]],
         "blocked": [b["task_id"] for b in receipt["blocked"]],
@@ -860,6 +885,15 @@ def format_report(report: dict) -> str:
         "",
         "per-tier:",
     ]
+    comp = report.get("composition") or {}
+    lines.append(
+        f"composition: verdict={comp.get('verdict', '?')} "
+        f"gate={comp.get('gate', '?')} "
+        f"drift_files={comp.get('drift_files', 0)}")
+    if comp.get("failed"):
+        lines.append(
+            f"COMPOSITION FAILED: missing={comp.get('missing', [])} -- "
+            f"run sealed as failed, nothing materialized")
     for tier in ("3", "2", "1"):
         s = report["per_tier"][tier]
         lines.append(
@@ -1855,6 +1889,10 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     composition = _check_composition([
         {"unit_ref": ref, "content": text}
         for ref, text in unit_texts.items()])
+    # MEDIUM wave10 composition-gate (batch 7, cycle 20): a failed
+    # composition fails the run -- see the receipt comment at
+    # "composition_failed". The broken app is not shippable.
+    composition_failed = (composition or {}).get("verdict") == "fail"
     receipt = _build_run_receipt(
         run_id=run_id, work_order_id=plan["work_order_id"],
         work_order_sha256=wo_sha, mode=mode, provider=args.provider,
@@ -1862,6 +1900,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         dead_letters=dead_letters, blocked=blocked,
         guard_trips=guard_trips, tamper_events=tamper_events,
         kill_events=kill_events, composition=composition,
+        composition_failed=composition_failed,
         quota_used=quota_used,
         provider_call_budget=budget, provider_calls_made=provider_calls_made,
         pipeline_code_ref=pipeline_code_ref,
@@ -1895,7 +1934,12 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_RUN_FAILED
     print(format_report(report))
-    return EXIT_RUN_FAILED if aborted else EXIT_OK
+    if composition_failed:
+        drift = (composition or {}).get("drift") or []
+        print(f"error: composition check failed "
+              f"({len(drift)} drifted file(s)); run sealed as failed, "
+              f"nothing materialized", file=sys.stderr)
+    return EXIT_RUN_FAILED if (aborted or composition_failed) else EXIT_OK
 
 
 # ---------------------------------------------------------------------------
