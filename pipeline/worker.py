@@ -219,6 +219,24 @@ def _new_id(prefix: str, *parts: str) -> str:
         "|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
+def _bind_run_nonce(envelope: dict, tier_tag: str, ref: str, psha: str,
+                    run_nonce: str | None) -> None:
+    """Seal a per-run nonce into a worker envelope (HIGH J-007 2026-10-10).
+
+    The nonce is stored on the envelope AND mixed into envelope_id, so a
+    receipt sealed in run A cannot verify against run B's envelope: the
+    transplant fails with envelope_id_mismatch / run_nonce_mismatch in
+    verify_receipt. Empty/None preserves the legacy deterministic
+    envelope_id (existing tests, dry-run fixtures).
+    """
+    nonce = str(run_nonce or "")
+    envelope["run_nonce"] = nonce
+    parts = [tier_tag, ref or "", psha]
+    if nonce:
+        parts.append(nonce)
+    envelope["envelope_id"] = _new_id("wre", *parts)
+
+
 def verify_receipt(receipt: dict, envelope: dict,
                    artifact_bytes: bytes) -> list[str]:
     """Verify a worker-attempt receipt against its envelope + artifact bytes.
@@ -228,6 +246,8 @@ def verify_receipt(receipt: dict, envelope: dict,
       - schema is the worker-attempt-receipt id
       - receipt.envelope_sha256 == sha256(canonical JSON of the envelope)
       - receipt.envelope_id == envelope.envelope_id
+      - receipt.run_nonce == envelope.run_nonce (HIGH J-007: a receipt
+        sealed in run A never verifies against run B's envelope)
       - receipt.tier == envelope.tier
       - receipt.prompt_ref == the envelope's pinned (prompt_id, version, sha256)
       - receipt.artifact_sha256 == sha256(artifact_bytes)
@@ -243,6 +263,10 @@ def verify_receipt(receipt: dict, envelope: dict,
         violations.append("envelope_sha256_mismatch")
     if receipt.get("envelope_id") != envelope.get("envelope_id"):
         violations.append("envelope_id_mismatch")
+    # Normalized: a missing key and an empty nonce are both "no binding".
+    # A sealed nonce only ever matches the envelope that sealed it.
+    if (receipt.get("run_nonce") or "") != (envelope.get("run_nonce") or ""):
+        violations.append("run_nonce_mismatch")
     if receipt.get("tier") != envelope.get("tier"):
         violations.append("tier_mismatch")
     pref = envelope.get("prompt_ref") or {}
@@ -295,7 +319,8 @@ def _pin_tuple(prompt_ref: dict | None) -> tuple[str, str, str]:
 # Tier envelopes
 # ---------------------------------------------------------------------------
 
-def t3_envelope(unit: dict, prompt_text: str) -> dict:
+def t3_envelope(unit: dict, prompt_text: str,
+                run_nonce: str | None = None) -> dict:
     """Build the Tier-3 worker envelope: ONE numbered goal.
 
     The envelope carries the unit's pinned prompt_ref (distributed, never
@@ -349,13 +374,14 @@ def t3_envelope(unit: dict, prompt_text: str) -> dict:
         "referenced_goals": [goal_ref],
         "dropped_refs": dropped,
     }
-    envelope["envelope_id"] = _new_id("wre", "t3", envelope["unit_ref"] or "",
-                                      psha)
+    _bind_run_nonce(envelope, "t3", envelope["unit_ref"] or "", psha,
+                    run_nonce)
     return envelope
 
 
 def t2_envelope(bundle: dict, t3_results: dict, prompt_text: str,
-                prompt_ref: dict | None = None) -> dict:
+                prompt_ref: dict | None = None,
+                run_nonce: str | None = None) -> dict:
     """Build the Tier-2 worker envelope: a group of goals + T3 results.
 
     Broader than T3: group items, every T3 result the bundle depends on,
@@ -389,13 +415,14 @@ def t2_envelope(bundle: dict, t3_results: dict, prompt_text: str,
             "completion_condition": bundle.get("completion"),
         },
     }
-    envelope["envelope_id"] = _new_id("wre", "t2", envelope["bundle_ref"] or "",
-                                      psha)
+    _bind_run_nonce(envelope, "t2", envelope["bundle_ref"] or "", psha,
+                    run_nonce)
     return envelope
 
 
 def t1_envelope(kit: dict, prompt_text: str,
-                prompt_ref: dict | None = None) -> dict:
+                prompt_ref: dict | None = None,
+                run_nonce: str | None = None) -> dict:
     """Build the Tier-1 worker envelope: the entire work order.
 
     Broadest: full checklist + objective + specs/constraints + Tier-2
@@ -430,8 +457,8 @@ def t1_envelope(kit: dict, prompt_text: str,
             "completion_condition": kit.get("completion_condition"),
         },
     }
-    envelope["envelope_id"] = _new_id("wre", "t1", envelope["kit_ref"] or "",
-                                      psha)
+    _bind_run_nonce(envelope, "t1", envelope["kit_ref"] or "", psha,
+                    run_nonce)
     return envelope
 
 
@@ -615,6 +642,7 @@ def run_unit(envelope: dict, allocation: dict, adapter,
             "attempt": attempt_index,
             "attempt_id": attempt_id,
             "envelope_id": envelope_id,
+            "run_nonce": str(envelope.get("run_nonce") or ""),
             "envelope_sha256": seal,
             "prompt_ref": {"prompt_id": pin_tuple[0], "version": pin_tuple[1],
                            "sha256": pin_tuple[2]},

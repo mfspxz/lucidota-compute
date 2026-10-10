@@ -83,6 +83,11 @@ except ImportError:  # top-level import (tests run inside pipeline/)
         pin as _pin_prompt,
     )
 
+try:  # package import (pipeline.driver_dispatch)
+    from .flags import killed as _kill_observed
+except ImportError:  # top-level import (tests run inside pipeline/)
+    from flags import killed as _kill_observed
+
 
 # ---------------------------------------------------------------------------
 # Errors / modes
@@ -90,6 +95,19 @@ except ImportError:  # top-level import (tests run inside pipeline/)
 
 class DispatchError(ValueError):
     """Plain error: the dispatch engine refused to proceed."""
+
+
+class KillObserved(DispatchError):
+    """PIPELINE_KILL was set: the emergency brake. Dispatch refused."""
+
+
+def _check_not_killed() -> None:
+    """Fail-closed kill check (HIGH J-001 2026-10-10): the live dispatch
+    loop must honor the emergency brake, not just the synthetic canary
+    path. Read at call time (flags.killed reads os.environ fresh)."""
+    if _kill_observed():
+        raise KillObserved(
+            "PIPELINE_KILL is set: refusing dispatch (emergency brake)")
 
 
 MODES = ("dry-run", "shadow", "live")
@@ -139,11 +157,20 @@ def _synthetic_text(envelope: dict) -> str:
     tier = envelope.get("tier")
     ref = (envelope.get("unit_ref") or envelope.get("bundle_ref")
            or envelope.get("kit_ref") or "?")
+    # HIGH J-008: the T3 completion check requires the artifact to engage
+    # the goal's vocabulary (non-degenerate content). Synthetic artifacts
+    # echo the goal title/body so fake-adapter runs keep passing the
+    # check honestly — a synthetic artifact must still look like it did
+    # the work it claims.
+    scope = envelope.get("context_scope") or {}
+    item = scope.get("item") or {}
+    goal_words = " ".join(str(item.get(k) or "") for k in ("title", "body"))
     return (
         f"synthetic artifact (fake adapter, 0 provider calls)\n"
         f"tier: {tier}\n"
         f"ref: {ref}\n"
         f"envelope_id: {envelope.get('envelope_id')}\n"
+        f"goal: {goal_words.strip()}\n"
     )
 
 
@@ -201,7 +228,8 @@ def _default_prompt_text() -> tuple[str, dict]:
 
 
 def build_envelope(allocation: dict,
-                   t3_results: dict | None = None) -> dict:
+                   t3_results: dict | None = None,
+                   run_nonce: str | None = None) -> dict:
     """Build the worker tier envelope for one allocation.
 
     Tier 3: t3_envelope from the partition unit (pinned prompt_ref + text
@@ -209,6 +237,8 @@ def build_envelope(allocation: dict,
     bundle's t3_result_refs satisfied from t3_results (fail-closed on
     unknown refs -- t2_envelope raises). Tier 1: t1_envelope from the
     assembled kit.
+
+    run_nonce: per-run binding sealed into the envelope (HIGH J-007).
     """
     if not isinstance(allocation, dict):
         raise DispatchError("build_envelope: allocation must be a mapping")
@@ -228,26 +258,29 @@ def build_envelope(allocation: dict,
                                            or DEFAULT_PROMPT_ID))
             text = _prompt_text(str(prompt_ref.get("prompt_id")
                                     or DEFAULT_PROMPT_ID), version)
-            return t3_envelope(assignment, text)
+            return t3_envelope(assignment, text, run_nonce=run_nonce)
         text, pin = _default_prompt_text()
         if tier == 2:
             merged = dict(t3_results or {})
             refs = list(assignment.get("t3_result_refs") or [])
             return t2_envelope(assignment,
                                {r: merged[r] for r in refs if r in merged},
-                               text, prompt_ref=pin)
-        return t1_envelope(assignment, text, prompt_ref=pin)
+                               text, prompt_ref=pin, run_nonce=run_nonce)
+        return t1_envelope(assignment, text, prompt_ref=pin,
+                           run_nonce=run_nonce)
     except (WorkerError, KeyError) as exc:
         raise DispatchError(
             f"build_envelope: cannot build tier-{tier} envelope for "
             f"{allocation.get('task_id', '?')}: {exc}") from exc
 
 
-def _resolve_envelope(allocation: dict, envelopes, t3_results) -> dict:
+def _resolve_envelope(allocation: dict, envelopes, t3_results,
+                      run_nonce: str | None = None) -> dict:
     """Envelopes: None -> build; dict -> by task_id; callable -> factory."""
     task_id = allocation.get("task_id")
     if envelopes is None:
-        return build_envelope(allocation, t3_results=t3_results)
+        return build_envelope(allocation, t3_results=t3_results,
+                              run_nonce=run_nonce)
     if callable(envelopes):
         envelope = envelopes(allocation)
     elif isinstance(envelopes, dict):
@@ -304,12 +337,21 @@ def dispatch_plan(scheduled_allocations: list,
                   t3_results: dict | None = None,
                   now_fn=None,
                   dispatch_client=None,
-                  attempt_index_map: dict | None = None) -> list[AttemptRecord]:
+                  attempt_index_map: dict | None = None,
+                  timeout_seconds: int | None = None,
+                  run_nonce: str | None = None) -> list[AttemptRecord]:
     """Dispatch every scheduled allocation in order via worker.run_unit.
 
     Returns the AttemptRecords in dispatch order. Every attempt emits an
     envelope-sealed receipt (completed / failed / timeout). Artifacts land
     in <run-dir>/artifacts/<task_id>/.
+
+    run_nonce: per-run binding sealed into every built envelope (HIGH
+    J-007). None preserves legacy deterministic envelope_ids.
+
+    The kill switch is checked on entry (HIGH J-001): with PIPELINE_KILL
+    set, dispatch_plan refuses the whole batch with KillObserved instead
+    of dispatching anything.
 
     T3 results accumulate across the run: a completed T3 unit registers
     its unit_ref -> {artifact_ref, receipt} in the t3_results used for T2
@@ -329,6 +371,11 @@ def dispatch_plan(scheduled_allocations: list,
     mode="dry-run" raises (the driver never dispatches on a dry run).
     mode="shadow" swaps in a FakeAdapter and logs would-dispatch records.
     mode="live" requires an injected adapter.
+
+    timeout_seconds (None or positive int) is the per-unit deadline,
+    threaded to worker.run_unit -> create_dispatch(deadline_seconds).
+    None selects the worker default. Non-int / non-positive values are
+    named by the worker (ValueError / WorkerError), never silent.
     """
     if mode not in MODES:
         raise DispatchError(
@@ -346,6 +393,7 @@ def dispatch_plan(scheduled_allocations: list,
         raise DispatchError(
             "dispatch_plan: attempt_index_map must be a mapping "
             f"(got {type(attempt_index_map).__name__})")
+    _check_not_killed()
 
     effective_adapter = FakeAdapter() if mode == "shadow" else adapter
 
@@ -363,7 +411,8 @@ def dispatch_plan(scheduled_allocations: list,
             raise DispatchError(
                 f"dispatch_plan: tier {tier!r} rejected for task {task_id!r}")
 
-        envelope = _resolve_envelope(allocation, envelopes, run_local)
+        envelope = _resolve_envelope(allocation, envelopes, run_local,
+                                     run_nonce=run_nonce)
         if mode == "shadow":
             _record_would_dispatch(run_dir, allocation, envelope)
 
@@ -393,6 +442,7 @@ def dispatch_plan(scheduled_allocations: list,
 
         record = run_unit(envelope, allocation, effective_adapter,
                           attempt_index=attempt_index,
+                          timeout_seconds=timeout_seconds,
                           artifact_dir=artifact_dir,
                           dispatch_client=dispatch_client, now_fn=now_fn)
         records.append(record)

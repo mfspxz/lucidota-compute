@@ -219,17 +219,25 @@ def test_rt5a_garbage_receipt_refused(tmp_path, capsys, monkeypatch):
 
 def test_rt5a_rerun_same_wo_ok(tmp_path, monkeypatch):
     """t_: re-running the SAME work order into the same --run-dir is
-    allowed (same work_order_sha256) -- the receipt is refreshed,
-    not refused."""
+    REFUSED once a sealed receipt exists (HIGH J-011 2026-10-10: a
+    second run silently overwrote a finished run's record and the
+    forgery verified clean). History is immutable by default;
+    --force-run-dir rewrites it explicitly."""
     monkeypatch.chdir(tmp_path)
     wo = _wo(tmp_path)
     rd = tmp_path / "rd4"
     assert main([str(wo), "--dry-run", "--run-dir", str(rd)]) == 0
     first = json.loads((rd / "run-receipt.json").read_text())
-    assert main([str(wo), "--dry-run", "--run-dir", str(rd)]) == 0
+    assert first["seal"]["chain_head"]
+    # Second run, same work order, same dir: refused.
+    assert main([str(wo), "--dry-run", "--run-dir", str(rd)]) == 1
+    # Explicit --force-run-dir: allowed, receipt refreshed.
+    assert main([str(wo), "--dry-run", "--run-dir", str(rd),
+                 "--force-run-dir"]) == 0
     second = json.loads((rd / "run-receipt.json").read_text())
     assert second["work_order_sha256"] == _wo_sha(wo) == \
         first["work_order_sha256"]
+    assert second["run_id"] != first["run_id"]
 
 
 def test_rt5a_rundir_is_file(tmp_path, capsys, monkeypatch):

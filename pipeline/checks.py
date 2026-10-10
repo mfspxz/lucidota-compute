@@ -34,6 +34,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -310,6 +311,45 @@ def check_t3_completion(unit: Dict[str, Any],
         measured[f"field:{req_field}"] = present
 
     content = artifact.get("content")
+    # HIGH J-008 2026-10-10: non-degenerate content. A rogue worker
+    # emitting labeled garbage passed every tier check because the
+    # default completion condition was empty -- any non-empty text
+    # passed. min_chars requires substantive output; required_keywords
+    # (with min_keyword_hits) requires the artifact to engage the goal's
+    # vocabulary. This is a tripwire, not a semantic proof: it raises
+    # the bar from "said something" to "said something about the goal".
+    text = content if isinstance(content, str) else ""
+    non_ws = len(re.sub(r"\s+", "", text))
+    min_chars = cond.get("min_chars")
+    if min_chars is not None:
+        try:
+            want = int(min_chars)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "unit.completion_condition.min_chars: int required")
+        ok = non_ws >= want
+        outcomes.append(ok)
+        measured["min_chars"] = {"want": want, "have": non_ws,
+                                 "pass": ok}
+    keywords = cond.get("required_keywords") or []
+    if keywords:
+        if not isinstance(keywords, list) or not all(
+                isinstance(k, str) for k in keywords):
+            raise ValueError(
+                "unit.completion_condition.required_keywords: "
+                "list[str] required")
+        try:
+            min_hits = int(cond.get("min_keyword_hits", 1))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "unit.completion_condition.min_keyword_hits: int required")
+        lowered = text.lower()
+        hits = sorted({k for k in keywords if k.lower() in lowered})
+        ok = len(hits) >= max(1, min_hits)
+        outcomes.append(ok)
+        measured["keyword_hits"] = {"want": max(1, min_hits),
+                                    "have": len(hits), "hits": hits,
+                                    "pass": ok}
     if content is None:
         outcomes.append(None)
     else:

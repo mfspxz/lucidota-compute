@@ -212,7 +212,13 @@ Done-When: flaky unit completes on retry
 
 class _FlakyAdapter(FakeAdapter):
     """Raises on the first execute() call ever, then succeeds with
-    per-call distinct artifact text. Zero provider calls."""
+    per-call distinct artifact text. Zero provider calls.
+
+    The artifact text engages the goal's vocabulary ("flaky unit"):
+    since HIGH J-008 the T3 completion check requires the artifact to
+    hit the goal's keywords, so synthetic adapters must produce
+    goal-relevant text like any honest worker would.
+    """
 
     def __init__(self):
         super().__init__(behavior="ok")
@@ -222,7 +228,8 @@ class _FlakyAdapter(FakeAdapter):
         self.n += 1
         if self.n == 1:
             raise RuntimeError("synthetic first-attempt failure")
-        return {"artifact_text": f"retry-bytes-call-{self.n}",
+        return {"artifact_text": f"flaky unit retry-bytes-call-{self.n}: "
+                f"the flaky unit now completes on retry as specified",
                 "response": {"summary": "synthetic output; no provider used"},
                 "elapsed_seconds": 0.0}
 
@@ -274,7 +281,8 @@ def test_c16_driver_retry_seals(tmp_path, monkeypatch):
     completed = attempts[1]["attempt_receipt"]
     data = Path(completed["artifact_ref"]).read_bytes()
     assert completed["artifact_sha256"] == hashlib.sha256(data).hexdigest()
-    assert data == b"retry-bytes-call-2"
+    assert data == (b"flaky unit retry-bytes-call-2: "
+                     b"the flaky unit now completes on retry as specified")
     # The run receipt itself still seals.
     assert driver.verify_run_receipt(run) == []
 

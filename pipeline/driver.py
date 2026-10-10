@@ -39,6 +39,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -47,6 +48,7 @@ from pathlib import Path
 try:  # `python3 -m pipeline.driver` from ~/workspace/compute
     from pipeline import allocate, checks, partition, workorder
     from pipeline import driver_dispatch, driver_guards
+    from pipeline import flags
 except ImportError:  # pytest run from inside pipeline/ (sys.path has ".")
     import allocate
     import checks
@@ -54,6 +56,7 @@ except ImportError:  # pytest run from inside pipeline/ (sys.path has ".")
     import workorder
     import driver_dispatch
     import driver_guards
+    import flags
 
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
@@ -100,6 +103,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "instantiated with no arguments)")
     p.add_argument("--run-dir", default=None,
                    help="run directory (default: ./runs/<run_id>)")
+    p.add_argument("--force-run-dir", action="store_true", default=False,
+                   help="allow overwriting a SEALED run-receipt.json in "
+                        "--run-dir (rewrites a finished run's history; "
+                        "default refuses)")
     p.add_argument("--timeout-secs", type=int, default=300,
                    help="per-unit timeout in seconds (default: 300)")
     p.add_argument("--max-attempts", type=int, default=3,
@@ -509,6 +516,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        attempts: list, checks: list, dead_letters: list,
                        blocked: list, guard_trips: list, quota_used: dict,
                        tamper_events: list | None = None,
+                       kill_events: list | None = None,
                        provider_call_budget: int | None = None,
                        provider_calls_made: int = 0,
                        started_at: str, finished_at: str,
@@ -538,6 +546,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "blocked": list(blocked),
         "guard_trips": list(guard_trips),
         "tamper_events": list(tamper_events or []),
+        "kill_events": list(kill_events or []),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "provider_call_budget": {"max": provider_call_budget,
                                  "used": provider_calls_made},
@@ -713,6 +722,36 @@ def _checklist_item_goal_n(item) -> int | None:
         return None
 
 
+_T3_KEYWORD_STOPWORDS = frozenset(
+    "the a an and or of to in on for with is are was were be been being "
+    "this that these those it its as at by from into over after before "
+    "between through during about each other some such no nor not only own "
+    "same so than too very can will just don should now your you we they he "
+    "she them his her our their us me my mine ours yours hers his theirs "
+    "what which who whom whose when where why how all any both few more "
+    "most other".split())
+
+
+def _t3_goal_keywords(alloc: dict, limit: int = 10) -> list[str]:
+    """Content words from the goal's title+body for the J-008 tripwire.
+
+    Deterministic: lowercase alnum words >= 4 chars, minus stopwords,
+    first-seen order, capped. The T3 check requires the artifact to hit
+    at least min_keyword_hits of these -- a rogue emitting unrelated
+    garbage fails even though it is non-empty.
+    """
+    inputs = ((alloc.get("assignment") or {}).get("inputs") or {})
+    text = f"{inputs.get('title') or ''} {inputs.get('body') or ''}"
+    seen: list[str] = []
+    for word in re.findall(r"[a-z0-9]{4,}", text.lower()):
+        if word in _T3_KEYWORD_STOPWORDS or word in seen:
+            continue
+        seen.append(word)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
 def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
                        unit_texts: dict, t2_texts: dict, terminal: dict):
     """Build (unit, artifact) inputs for run_tier_check from raw plan data.
@@ -731,8 +770,17 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
     task_id = alloc["task_id"]
     unit_ref = alloc.get("unit_ref", "")
     if tier == 3:
+        # HIGH J-008: the completion condition is never empty. min_chars
+        # is the non-degenerate floor; required_keywords binds the
+        # artifact to the goal's vocabulary (tripwire, not proof).
+        keywords = _t3_goal_keywords(alloc)
         unit = {"task_id": task_id, "item_id": unit_ref, "tier": 3,
-                "completion_condition": {}}
+                "completion_condition": {
+                    "min_chars": 16,
+                    "required_keywords": keywords,
+                    "min_keyword_hits": min(2, len(keywords)) if keywords
+                    else 0,
+                }}
         artifact = {"task_id": task_id, "item_id": unit_ref,
                     "content": unit_texts.get(unit_ref, "")}
         return unit, artifact
@@ -892,7 +940,8 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     wo_sha = hashlib.sha256(wo_bytes).hexdigest()
     run_id = make_run_id(wo_sha)
     try:
-        run_dir = _open_run_dir(args.run_dir, run_id, wo_sha)
+        run_dir = _open_run_dir(args.run_dir, run_id, wo_sha,
+                            force=getattr(args, 'force_run_dir', False))
     except RunDirError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_RUN_FAILED
@@ -943,6 +992,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     blocked: list = []
     guard_trips: list = []
     tamper_events: list = []
+    kill_events: list = []  # HIGH J-001: PIPELINE_KILL observations
     quota_used: dict = {}
     # MEDIUM 2026-10-10: the work order's provider-call budget. None =
     # unbounded. Counted per dispatch_plan call in live mode (every
@@ -976,6 +1026,30 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
 
     try:
         while remaining:
+            # HIGH J-001 2026-10-10: the emergency brake. PIPELINE_KILL is
+            # read at call time (flags.killed reads os.environ fresh), so a
+            # kill set mid-run stops dispatch on the next loop iteration.
+            # Everything not yet dispatched folds to aborted_by_kill; the
+            # run seals with aborted=True and the kill event recorded.
+            if flags.killed():
+                kill_observed_at = _utc_iso()
+                for a in remaining:
+                    blocked.append({"task_id": a["task_id"],
+                                    "tier": a.get("tier"),
+                                    "reason": "aborted_by_kill"})
+                    settle(_terminal_ref(a.get("tier"), a),
+                           "aborted_by_kill",
+                           {"terminal": "aborted_by_kill",
+                            "reason": "PIPELINE_KILL observed mid-run"})
+                n_killed = len(remaining)
+                remaining.clear()
+                aborted = True
+                kill_events.append({
+                    "observed_at": kill_observed_at,
+                    "units_not_dispatched": n_killed,
+                    "units_dispatched_before_kill": len(attempts),
+                })
+                break
             # schedule_order indexes inter-bundle deps from the allocations
             # it is given: pass the FULL batch (completed units stay in the
             # index via terminal), then filter to not-yet-run units.
@@ -1074,8 +1148,30 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                         t3_results=t3_results,
                         attempt_index_map={task_id: n - 1},
                         timeout_seconds=getattr(args, "timeout_secs", None),
-                        dispatch_client=dispatch_client)
+                        dispatch_client=dispatch_client,
+                        run_nonce=run_id)
                     record = records[0]
+                except driver_dispatch.KillObserved as exc:
+                    # HIGH J-001: kill landed between the loop-top check
+                    # and dispatch. Same abort path as the loop-top kill.
+                    not_dispatched = [alloc] + remaining
+                    for a in not_dispatched:
+                        blocked.append({"task_id": a["task_id"],
+                                        "tier": a.get("tier"),
+                                        "reason": "aborted_by_kill"})
+                        settle(_terminal_ref(a.get("tier"), a),
+                               "aborted_by_kill",
+                               {"terminal": "aborted_by_kill",
+                                "reason": f"PIPELINE_KILL: {exc}"})
+                    remaining.clear()
+                    aborted = True
+                    kill_events.append({
+                        "observed_at": _utc_iso(),
+                        "units_not_dispatched": len(not_dispatched),
+                        "units_dispatched_before_kill": len(attempts),
+                        "at": "dispatch_plan entry",
+                    })
+                    break
                 except driver_dispatch.DispatchError as exc:
                     if resv_id is not None:
                         quota_guard.release(resv_id)
@@ -1257,6 +1353,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         plan=plan, attempts=attempts, checks=checks,
         dead_letters=dead_letters, blocked=blocked,
         guard_trips=guard_trips, tamper_events=tamper_events,
+        kill_events=kill_events,
         quota_used=quota_used,
         provider_call_budget=budget, provider_calls_made=provider_calls_made,
         started_at=started_at, finished_at=finished_at,
@@ -1299,7 +1396,8 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
     print(format_plan(plan))
 
     try:
-        run_dir = _open_run_dir(args.run_dir, run_id, wo_sha)
+        run_dir = _open_run_dir(args.run_dir, run_id, wo_sha,
+                            force=getattr(args, 'force_run_dir', False))
     except RunDirError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_RUN_FAILED
@@ -1508,7 +1606,7 @@ def _read_unit_artifact(artifact_ref: str) -> str:
     return p.read_text(encoding="utf-8")
 
 
-def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
+def _open_run_dir(run_dir_arg, run_id, wo_sha, force: bool = False) -> Path:
     """Resolve + validate the run directory, fail-closed.
 
     Containment rule: the run dir is honored EXACTLY AS SPELLED
@@ -1525,6 +1623,14 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
     receipt from the SAME work order (matching work_order_sha256)
     may be overwritten -- i.e. a re-run -- never a silent clobber
     of another run's artifacts.
+
+    HIGH J-011 2026-10-10: a SEALED run receipt (a finished run's
+    record) is history and is never overwritten, even by a re-run of
+    the same work order -- a second run pointed at the same dir would
+    silently destroy the sealed record with no warning (demonstrated:
+    hostile run replaced a legitimate run's receipt + artifacts and
+    the forgery verified clean). Refuse unless force=True
+    (--force-run-dir: explicit operator intent to rewrite history).
     """
     raw = Path(run_dir_arg) if run_dir_arg else Path("runs") / run_id
     root = Path(os.path.abspath(os.getcwd()))
@@ -1574,6 +1680,16 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha) -> Path:
             raise RunDirError(
                 f"--run-dir holds a foreign run-receipt.json; refusing "
                 f"to clobber: {resolved}")
+        # HIGH J-011: a sealed receipt is a finished run's immutable
+        # record. Never overwrite it silently -- not even for a re-run
+        # of the same work order. --force-run-dir overrides explicitly.
+        seal = prior.get("seal") if isinstance(prior, dict) else None
+        if (isinstance(seal, dict) and seal.get("chain_head")
+                and not force):
+            raise RunDirError(
+                f"--run-dir holds a SEALED run-receipt.json (run "
+                f"{prior.get('run_id', '?')}); refusing to overwrite "
+                f"history: {resolved} (use --force-run-dir to rewrite it)")
     return resolved
 
 
