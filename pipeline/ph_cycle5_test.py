@@ -35,7 +35,7 @@ def test_c14_code_ref_stable_and_shaped():
     a = _pipeline_code_ref()
     b = _pipeline_code_ref()
     assert a == b
-    assert a["kind"] == "pipeline-tree/1"
+    assert a["kind"] == "pipeline-tree/2"
     assert len(a["tree_sha256"]) == 64
     assert a["files"] > 50  # the real pipeline tree, not an empty dir
     assert len(a.get("git_head", "")) == 40  # this tree is a git repo
@@ -83,7 +83,7 @@ def test_c14_code_ref_in_receipt(tmp_path, monkeypatch):
     receipt = json.loads((rd / "run-receipt.json").read_text(
         encoding="utf-8"))
     ref = receipt["pipeline_code_ref"]
-    assert ref["kind"] == "pipeline-tree/1"
+    assert ref["kind"] == "pipeline-tree/2"
     assert len(ref["tree_sha256"]) == 64
     assert ref["tree_sha256"] == _pipeline_code_ref()["tree_sha256"]
 

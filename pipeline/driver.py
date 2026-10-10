@@ -1199,51 +1199,107 @@ def _sleep_kill_aware(sleep_fn, total_s: float, step_s: float = 1.0) -> bool:
     return True
 
 
-def _pipeline_code_ref(pdir=None) -> dict:
+def _code_ref_files(pdir: Path) -> list:
+    """Files whose bytes determine run behavior (MEDIUM wave9 2026-10-10).
+
+    Returns [(rel_path, Path)] with rel_path relative to the compute
+    dir. pipeline/*.py is the dispatch/check/worker core; three
+    compute-level locations are loaded by path at runtime and were
+    invisible to the v1 hash: compute/dispatch.py (the supervision
+    protocol worker.py execs at import), compute/envelope.py (the
+    receipt envelope pipeline/dispatch.py loads by path), and
+    compute/adapters/*.py (the provider-boundary modules
+    live_adapters.py loads).
+    """
+    cdir = pdir.parent
+    out = []
+    for f in sorted(pdir.glob("*.py")):
+        out.append(("pipeline/" + f.name, f))
+    for name in ("dispatch.py", "envelope.py"):
+        f = cdir / name
+        if f.is_file():
+            out.append((name, f))
+    adir = cdir / "adapters"
+    if adir.is_dir():
+        for f in sorted(adir.glob("*.py")):
+            out.append(("adapters/" + f.name, f))
+    return out
+
+
+def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
+                       seal_keyed=None) -> dict:
     """Identify the pipeline code that produced a run (MEDIUM wave7
-    torn-read 2026-10-10).
+    torn-read 2026-10-10; expanded MEDIUM wave9 2026-10-10).
 
     Run receipts attested work_order_sha256 but nothing about the code
     that ran: a run launched during a hardening edit window could
     execute a torn-but-valid module state and seal a receipt
     unattributable to any committed code. The receipt now carries a
-    tree hash over pipeline/*.py (the actual bytes imported, including
-    uncommitted edits) plus the git HEAD and dirty flag when the tree
+    tree hash over the behavior-determining files (see
+    _code_ref_files) plus the git HEAD and dirty flag when the tree
     is a git repo. Two receipts from different code states are
     distinguishable by tree_sha256.
 
-    pdir is injectable for tests (default: this file's directory).
+    Runtime config that changes security properties without changing
+    bytes is recorded alongside (not hashed): the adapter/provider
+    selection and whether PIPELINE_SEAL_KEY was present (keyed HMAC
+    vs unkeyed seal -- LOW wave9 2026-10-10).
+
+    identity_basis: "git" when the tree is clean (the commit pins the
+    measurer too); "tree" otherwise. Honest boundary: the measurer
+    (this function, in pipeline/driver.py) is part of the measured
+    set, so a dirty-tree hash is self-attested -- it catches
+    accidental tears and uncommitted edits, not a malicious measurer.
+    For clean trees git_head is the trust root. No deterministic
+    scheme closes the malicious-measurer case (J-019 boundary).
+
+    pdir/adapter/provider/seal_keyed are injectable for tests.
     """
     pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
     h = hashlib.sha256()
     n = 0
-    for f in sorted(pdir.glob("*.py")):
+    for rel, f in _code_ref_files(pdir):
         try:
             digest = hashlib.sha256(f.read_bytes()).hexdigest()
         except OSError:
             continue
-        h.update(f.name.encode("utf-8"))
+        h.update(rel.encode("utf-8"))
         h.update(b"\x00")
         h.update(digest.encode("utf-8"))
         h.update(b"\x00")
         n += 1
-    ref: dict = {"kind": "pipeline-tree/1", "tree_sha256": h.hexdigest(),
+    ref: dict = {"kind": "pipeline-tree/2", "tree_sha256": h.hexdigest(),
                  "files": n}
     # git HEAD is best-effort context, never a run failure.
+    git_head = None
+    git_dirty = None
     try:
         head = subprocess.run(
             ["git", "-C", str(pdir.parent), "rev-parse", "HEAD"],
             capture_output=True, text=True, timeout=10)
         if head.returncode == 0 and head.stdout.strip():
-            ref["git_head"] = head.stdout.strip()
+            git_head = head.stdout.strip()
         dirty = subprocess.run(
             ["git", "-C", str(pdir.parent), "status", "--porcelain",
-             "--", "pipeline/"],
+             "--", "pipeline/", "dispatch.py", "envelope.py", "adapters/"],
             capture_output=True, text=True, timeout=10)
         if dirty.returncode == 0:
-            ref["git_dirty"] = bool(dirty.stdout.strip())
+            git_dirty = bool(dirty.stdout.strip())
     except Exception:
         pass
+    if git_head:
+        ref["git_head"] = git_head
+    if git_dirty is not None:
+        ref["git_dirty"] = git_dirty
+    ref["identity_basis"] = ("git" if git_head and git_dirty is False
+                             else "tree")
+    if adapter:
+        ref["adapter"] = adapter
+    if provider:
+        ref["provider"] = provider
+    if seal_keyed is None:
+        seal_keyed = "PIPELINE_SEAL_KEY" in os.environ
+    ref["seal_keyed"] = bool(seal_keyed)
     return ref
 
 
@@ -1304,7 +1360,11 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # MEDIUM wave7 torn-read 2026-10-10: seal the pipeline code identity
     # (tree hash over pipeline/*.py + git HEAD/dirty) into the run
     # receipt, so receipts from different code states are distinguishable.
-    pipeline_code_ref = _pipeline_code_ref()
+    # MEDIUM/LOW wave9: the hashed set now covers compute/dispatch.py,
+    # compute/envelope.py and compute/adapters/*.py (loaded by path at
+    # runtime); adapter/provider/seal-key presence are recorded alongside.
+    pipeline_code_ref = _pipeline_code_ref(adapter=args.adapter,
+                                           provider=args.provider)
 
     # Plan with a dry (non-spending) coordinator; quota is reserved per
     # dispatch by the guard below — planning never spends.
@@ -1841,7 +1901,8 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
         work_order_sha256=wo_sha, mode="dry-run", provider=args.provider,
         plan=plan, attempts=[], checks=[], dead_letters=[], blocked=[],
         guard_trips=[], quota_used={}, started_at=started_at,
-        pipeline_code_ref=_pipeline_code_ref(),
+        pipeline_code_ref=_pipeline_code_ref(adapter=args.adapter,
+                                               provider=args.provider),
         finished_at=_utc_iso(), wall_seconds=0.0, aborted=False)
     report = _build_report(receipt, run_dir)
     try:
