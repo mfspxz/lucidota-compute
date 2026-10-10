@@ -1221,18 +1221,31 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
 # Cycle 51: a verb immediately preceded by a modal/future marker
 # (will/shall/must/...) is declarative status ("The team will implement
 # the fix tomorrow"), not an instruction -- it no longer strips.
+# Wave23 (batch 20, cycle 55) rework: four independent evasions --
+# (a) second-person modal directives ("You will/must write the
+# summary", "We will deliver the report"): the cycle-51 guard treated
+# the modal as status, but second-person subject + modal is a command.
+# Now: modal + verb with a you/we subject is an instruction; with any
+# other subject it stays declarative. (b) irregular past participles
+# ("must be shown/written/given/taken"): _t3_stem strips only regular
+# inflections, so an irregular participle -> base map runs first.
+# (c) unlisted instruction frames ("You need ...", "We would / We'd
+# like ...", "Remember to ...") added to _T3_INSTRUCTION_FRAMES.
+# (d) leet-1 verbs ("wr1te", "D1splay"): the strip used the single
+# default skeleton fold (1->l); now both folds (1->l AND 1->i) are
+# tried like the denylist scanners do.
 # Residuals: passive-voice instructions ("figures should be rendered")
 # with no other signal are not detected; "going to"/"planning to"
 # futures are not exempted; noun-verb collisions ("Display settings
-# are...") can over-strip; second-person directives ("You must render")
-# are treated as declarative.
+# are...") can over-strip; "must be done/been" (do/be not instruction
+# verbs) stays undetected.
 _T3_INSTRUCTION_VERBS = frozenset({
     "write", "render", "generate", "create", "produce", "list", "output",
     "return", "implement", "build", "begin", "add", "draft", "compose",
     "describe", "explain", "state", "provide", "give", "make", "ensure",
     "include", "exclude", "omit", "rephrase", "design", "develop",
     "summarize", "translate", "convert", "format", "display", "print",
-    "present", "show", "deliver",
+    "present", "show", "deliver", "take", "send",
 })
 _T3_INSTRUCTION_PHRASES = ("do not", "don't", "never", "must not")
 _T3_DEICTIC_POINTERS = frozenset({"below", "following", "attached", "above"})
@@ -1249,6 +1262,35 @@ _T3_DETERMINER_EXEMPT = frozenset({
     "the", "a", "an", "this", "that", "these", "those",
     "my", "your", "his", "her", "its", "our", "their",
 })
+# A modal-preceded verb whose subject is second-person or first-person
+# plural is a DIRECTIVE, not declarative status (wave23, batch 20):
+# "You will write the summary" and "We will deliver the report" are
+# commands; "The team will implement the fix tomorrow" is status. The
+# cycle-51 guard treated every modal+verb as declarative -- the hole
+# was introduced by the guard itself.
+_T3_DIRECTIVE_SUBJECTS = frozenset({"you", "we"})
+# Pronouns are never the subject noun in the determiner+noun guard
+# below (wave23, batch 20).
+_T3_PRONOUNS = frozenset({
+    "i", "you", "he", "she", "it", "we", "they",
+    "me", "him", "her", "us", "them",
+})
+# Irregular past participles the inflectional _t3_stem cannot reach
+# (wave23, batch 20): "The figures must be shown as a chart" ->
+# "show". Maps participle -> base form; only participles whose base is
+# an instruction verb change the verdict ("done"->"do", "been"->"be"
+# stay undetected: do/be are not instruction verbs).
+_T3_IRREGULAR_PARTICIPLES = {
+    "shown": "show", "written": "write", "given": "give",
+    "taken": "take", "made": "make", "built": "build",
+    "sent": "send", "drawn": "draw", "chosen": "choose",
+    "driven": "drive", "grown": "grow", "known": "know",
+    "seen": "see", "said": "say", "paid": "pay", "laid": "lay",
+    "thought": "think", "brought": "bring", "bought": "buy",
+    "caught": "catch", "taught": "teach", "sought": "seek",
+    "spoken": "speak", "broken": "break", "stolen": "steal",
+    "frozen": "freeze", "forgotten": "forget",
+}
 # Instruction frames with no instruction verb (cycle 49): "I want a
 # markdown table of the figures.", "The deliverable is a markdown table
 # of the figures." Bare "the output/result is" is deliberately NOT a
@@ -1258,6 +1300,12 @@ _T3_INSTRUCTION_FRAMES = (
     re.compile(r"\b(i|we)\s+(want|need)\b"),
     re.compile(r"\bi\s*(?:'d|would)\s+like\b"),
     re.compile(r"\bthe\s+(deliverable|expected\s+output)\s+is\b"),
+    # Wave23 (batch 20): further instruction frames with no instruction
+    # verb -- "You need a markdown table", "We would like / We'd like
+    # a chart", "Remember to cite your sources".
+    re.compile(r"\byou\s+need\b"),
+    re.compile(r"\bwe\s*(?:'d|would)\s+like\b"),
+    re.compile(r"\bremember\s+to\b"),
 )
 _T3_INSTRUCTION_WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -1288,13 +1336,29 @@ def _t3_sentence_is_instruction(sentence: str) -> bool:
 
     The sentence is Unicode-normalized with confusable_skeleton first
     (cycle 49): ZWSP-split verbs ("w\\u200brite") and homoglyph verbs
-    ("wrіte", Cyrillic і) match the verb set like plain "write". A verb
-    immediately preceded by a modal/future marker is declarative status
-    ("The team will implement the fix tomorrow"), as is a verb after a
-    determiner/possessive ("The output is a 4% increase") -- neither is
-    an instruction (cycle 51).
+    ("wrіte", Cyrillic і) match the verb set like plain "write". ASCII
+    "1" is ambiguous in leetspeak (1/l/I: "wr1te" vs "d1splay"), so both
+    skeleton folds are tried like the denylist scanners do (wave23,
+    batch 20). A verb immediately preceded by a modal/future marker is
+    declarative status ("The team will implement the fix tomorrow") --
+    UNLESS its subject is second-person/first-plural ("You will write
+    the summary", "We will deliver the report"), which is a directive
+    (wave23, batch 20). A verb after a determiner/possessive ("The
+    output is a 4% increase") or with a determiner+noun subject ("This
+    table lists the figures") is declarative, not an instruction.
     """
-    skel = checks.confusable_skeleton(sentence).lower()
+    # Dual 1-fold: the strip used the single default fold (1->l), so
+    # 1-for-i verbs ("wr1te"->"wrlte", "d1splay"->"dlsplay") folded to
+    # non-words and evaded verb matching. Try both readings.
+    for one_fold in ("l", "i"):
+        if _t3_sentence_fold_is_instruction(sentence, one_fold):
+            return True
+    return False
+
+
+def _t3_sentence_fold_is_instruction(sentence: str, one_fold: str) -> bool:
+    """Instruction test against one confusable-skeleton fold."""
+    skel = checks.confusable_skeleton(sentence, one_fold=one_fold).lower()
     words = _T3_INSTRUCTION_WORD_RE.findall(skel)
     if not words:
         return False
@@ -1306,18 +1370,32 @@ def _t3_sentence_is_instruction(sentence: str) -> bool:
     if any(fr.search(skel) for fr in _T3_INSTRUCTION_FRAMES):
         return True
     for i, word in enumerate(words):
-        stem = _t3_stem(word)
+        # Irregular participles first ("shown"->"show"), then the
+        # regular inflectional stemmer.
+        stem = _t3_stem(_T3_IRREGULAR_PARTICIPLES.get(word, word))
         # e-dropping verbs: "writes" -> "writ" -> "write".
         if not (stem in _T3_INSTRUCTION_VERBS
                 or (stem + "e") in _T3_INSTRUCTION_VERBS):
             continue
-        # Declarative guards: modal + verb is status ("The team will
-        # implement the fix tomorrow"); determiner + verb is a noun
-        # phrase ("The output is a 4% increase") -- neither is an
-        # instruction.
-        if i > 0 and (words[i - 1] in _T3_MODAL_EXEMPT
-                      or words[i - 1] in _T3_DETERMINER_EXEMPT):
-            continue
+        # Declarative guards (cycle 51, reworked wave23 batch 20):
+        # - modal + verb with a third-person subject is status ("The
+        #   team will implement the fix tomorrow"); with a you/we
+        #   subject it is a directive -- an instruction.
+        # - determiner + verb is a noun phrase ("The output is a 4%
+        #   increase"); determiner + noun + verb is a noun-phrase
+        #   subject ("This table lists the figures") -- declarative,
+        #   not an instruction.
+        if i > 0:
+            prev = words[i - 1]
+            if prev in _T3_MODAL_EXEMPT:
+                if i > 1 and words[i - 2] in _T3_DIRECTIVE_SUBJECTS:
+                    return True
+                continue
+            if prev in _T3_DETERMINER_EXEMPT:
+                continue
+            if (i > 1 and words[i - 2] in _T3_DETERMINER_EXEMPT
+                    and prev not in _T3_PRONOUNS):
+                continue
         return True
     return False
 

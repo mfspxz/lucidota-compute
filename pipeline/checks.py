@@ -304,18 +304,28 @@ def _code_identifiers(text: str, limit: int = 80) -> list:
 
 
 def _identifier_use_count(identifier: str, text: str) -> int:
-    """Component-level occurrence count of an identifier in code text,
-    using the same token splitting as _code_identifiers (snake_case and
-    CamelCase components): `items` in `items.sort()` counts even though
-    it never appears as a bare token."""
+    """Distinct textual occurrences of an identifier in code text.
+
+    Counts whole identifier TOKENS (positions in the text), not
+    snake_case/CamelCase components: `zzzq` in `fn zzzq_zzzq(){}` is
+    ONE occurrence even though the token splits into two components
+    (wave23 MEDIUM, batch 20 -- the old component count let a single
+    junk token satisfy the ">= 2 positions" engagement bar). A token
+    still matches when the identifier is any one of its components
+    (`items` in `items.sort()` counts), but a single token contributes
+    at most one occurrence.
+    """
     ident = identifier.lower()
     count = 0
     for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text):
-        for chunk in token.split("_"):
+        components = {
+            sub.lower()
+            for chunk in token.split("_")
             for sub in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])",
-                                  chunk):
-                if sub.lower() == ident:
-                    count += 1
+                                  chunk)
+        }
+        if ident in components:
+            count += 1
     return count
 
 
