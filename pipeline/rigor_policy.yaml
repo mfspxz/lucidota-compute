@@ -1,0 +1,85 @@
+# rigor_policy.yaml — Zack's rigor contract as machine rules.
+#
+# Source: RIGOR-AUDIT.md (2026-10-10, track E/J rigor meta-audit), R-1..R-12;
+# schema map: ~/workspace/dogfood/audit/SCHEMA-MAP.md §5.
+#
+# Enforced by pipeline/rigor_policy.py on every falsification.append():
+# nonconforming entries are REJECTED (fail-closed), never silently
+# accepted. Historical entries are grandfathered — the gate runs only on
+# new appends; rewrites of history have no API and fail closed by
+# construction.
+#
+# NOTE (2026-10-10): the working tree carries a parallel in-progress
+# schema-freeze shape in falsification.py (VERDICT_ENUM with legacy
+# spellings FIXED/OPEN/... and synonym mapping). THIS FILE is Zack's
+# contract verbatim and is authoritative for the policy gate: new
+# entries carry typed evidence/work verdicts; "FIXED" prose claims go
+# through kind=fix-claim. The two shapes overlap in falsification.py
+# and need a merge decision by the parent (see rigor_policy.py header).
+
+version: "1"
+
+# R-1, R-9: the only verdict vocabulary new entries may use.
+# "FIXED"/"OPEN"/prose statuses are rejected on new entries; a fix
+# claim is expressed as kind=fix-claim + evidence verdict + work status.
+verdicts:
+  evidence: [PROVEN, DISPROVEN, UNKNOWN]
+  work: [DONE, IN_FLIGHT, QUEUED, BLOCKED]
+
+# R-1: fix-verification proofs verify the instance, never the class.
+# Every fix claim is instance-scoped until the class closure gates are
+# all evidenced. A later bypass does not edit the original claim — it
+# supersedes it, in the SAME book (one book for claims and defeats).
+fix_claims:
+  kind: fix-claim
+  default_scope: INSTANCE_ONLY
+  class_scope_values: [INSTANCE_ONLY, CLASS]
+  class_closure_requires:
+    - original_reproducer
+    - adversarial_variants
+    - prior_bypass_corpus
+    - independent_review
+  later_bypass:
+    - SUPERSEDE_ORIGINAL_CLAIM
+    - preserve_original_receipt
+    - require_link_to_defeating_probe
+  require_claim_id: true
+  require_evidence_refs: true
+
+# R-6: detectors without consumers are audit trail, not controls.
+# A detector entry lands only with a named consumer, an enforcement
+# policy, and a negative test. Advisory-only must say so explicitly.
+detectors:
+  require_consumer: true
+  require_enforcement_policy: true
+  require_negative_test: true
+  advisory_only_must_be_explicit: true
+
+# R-3, R-9: typed verdicts, claim+evidence IDs on fix claims, an
+# external checkpoint for integrity claims. Missing checkpoint →
+# integrity status UNKNOWN, never PROVEN. Historical rewrites fail
+# closed (append-only; sealed chain fields are sealer-owned).
+ledger:
+  require_typed_verdict: true
+  require_claim_and_evidence_ids: true
+  require_external_checkpoint: true
+  missing_checkpoint_verdict: UNKNOWN
+  historical_rewrites: FAIL_CLOSED
+
+# R-8: unsigned "provenance" exports carry zero verification power.
+# Emitting one without disclosing that it is unsigned is misreading
+# bait — the disclosure is mandatory.
+artifacts:
+  unsigned_provenance:
+    verification_power: NONE
+    must_disclose_unsigned: true
+
+# R-4, R-10: wave numbers are reconciled, never collapsed to one score.
+# A wave finding 20 and closing 0 must not outrank one closing 5.
+wave_accounting:
+  reconcile:
+    - new_findings
+    - verified_closures
+    - reopened_defects
+  publish_only_after_reconciliation: true
+  never_collapse_to_one_score: true
