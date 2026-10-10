@@ -87,6 +87,7 @@ from pipeline import (allocate as _p_alloc, checks as _p_checks,
                       workorder as _p_wo)
 from pipeline import shadow as _p_shadow  # PIPE-010: shadow wiring (new)
 from pipeline import synthetic_dispatch as _p_synth  # PIPE-010 trial-5: synthetic dispatch harness
+from pipeline import dispatch as _p_dispatch  # PIPE-011: enforced canary gate
 
 OUTDIR = CDIR / "burn-outputs"
 STOPFILE = CDIR / "burn.STOP"
@@ -741,6 +742,24 @@ def dispatch_synthetic(spec: dict) -> None:
     spec = dict(spec)
     corpus_lane = "gemini"  # the pacer runs on the gemini corpus
     spec["lane"] = corpus_lane
+    # PIPE-011 canary: plan-enforced dispatch on the canary scope.
+    # Inert unless PIPELINE_MODE=enforced AND PIPELINE_CANARY_SCOPE is
+    # set; refusals are sealed + counted, never silent. The gate reads
+    # the latest plan for the window (built by _maybe_shadow_plan,
+    # which also runs in enforced mode).
+    if _pflags.mode() == _pflags.ENFORCED:
+        _gate_slot = _p_shadow.slot_id_for(
+            corpus_lane, int(spec.get("round", 0) or 0), spec)
+        try:
+            _p_dispatch.check(
+                {"task_id": "", "slot_id": _gate_slot,
+                 "lane": corpus_lane, "source": _p_synth.PROVIDER_ID},
+                window_id=_shadow_window_id())
+        except _p_dispatch.DispatchRefused as _exc:
+            _bump("synthetic_refused")
+            log(f"synthetic-lane gate REFUSED slot={_gate_slot} "
+                f"{_exc.reason_code}")
+            return
     rec = _queue_add(spec)
     tid = rec["task_id"]
     try:
@@ -1233,7 +1252,8 @@ def _maybe_shadow_plan(cycle: int) -> None:
     """Build one shadow plan per cycle + compare the previous plan.
     Never raises into the engine: a shadow failure is logged, the cycle
     continues on the legacy path."""
-    if _pflags.mode() != _pflags.SHADOW or _pflags.killed():
+    if _pflags.mode() not in (_pflags.SHADOW, _pflags.ENFORCED) \
+            or _pflags.killed():
         return
     try:
         wid = _shadow_window_id()
@@ -1288,6 +1308,13 @@ def _pacer(name: str, cadence: float, fn, lane: str,
     while not _stop.is_set():
         if STOPFILE.exists():
             _stop.set()
+            break
+        if _pflags.killed():
+            # PIPE-011: PIPELINE_KILL halts dispatch promptly on every
+            # lane (kill-switch = immediate off-semantics, per the flags
+            # contract). The supervisor cycle continues on the legacy
+            # path; the pacer thread exits.
+            log(f"pacer {name}: PIPELINE_KILL observed -- dispatch halted")
             break
         t0 = time.time()
         try:
