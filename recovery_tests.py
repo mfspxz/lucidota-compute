@@ -311,7 +311,7 @@ def test_corrupt_tail_recovery():
     check("healthy file untouched", rep2["truncated_lines"] == 0)
 
 
-def test_midchain_corruption_drops_suffix_loudly():
+def test_midchain_corruption_drops_suffix():
     # A corrupted MIDDLE line cannot be salvaged: the suffix is
     # cryptographically unverifiable. Recovery must say so loudly.
     tmp = fresh_dir()
@@ -527,7 +527,7 @@ if __name__ == "__main__":
     test_append_event_calls_fsync_and_rename()
     test_torn_write_recovery()
     test_corrupt_tail_recovery()
-    test_midchain_corruption_drops_suffix_loudly()
+    test_midchain_corruption_drops_suffix()
     test_lock_released_on_sigkill()
     test_reconcile_after_crash()
     test_reanchor_repairs_stale_anchor()
