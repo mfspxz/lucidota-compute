@@ -579,3 +579,104 @@ def test_no_budget_is_unbounded(tmp_path, monkeypatch):
     assert run["provider_call_budget"] == {"max": None, "used": 4}
     assert len(adapter.calls) == 4  # 3 T3 + T1 kit
     assert run["blocked"] == []
+
+
+# ---------------------------------------------------------------------------
+# MED 2026-10-10: deterministic units skip the provider adapter
+# ---------------------------------------------------------------------------
+
+WO_DET = """Objective: Deterministic proof.
+
+Development rules:
+- Deterministic only.
+
+Goal 1 [implement]: hand-written widget.
+Deterministic: true
+Artifact-File: det-src/widget.py
+Done-When: widget exists
+
+Goal 2 [implement]: normal widget.
+Done-When: normal exists
+"""
+
+
+def _write_det_wo(tmp_path, body=WO_DET):
+    wo = tmp_path / "wo-det.txt"
+    wo.write_text(body)
+    src = tmp_path / "det-src"
+    src.mkdir(exist_ok=True)
+    (src / "widget.py").write_text("HAND_WRITTEN_BYTES\n")
+    return wo
+
+
+def test_deterministic_unit_skips_provider(tmp_path, monkeypatch):
+    # The deterministic unit's artifact comes from the operator's file:
+    # zero provider calls for it, bytes sealed into the receipt, T3 check
+    # still runs, and the T1 kit composes it.
+    monkeypatch.chdir(tmp_path)
+    wo = _write_det_wo(tmp_path)
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd)])
+    adapter = FakeAdapter()
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(), adapter=adapter)
+    assert rc == 0
+    run = json.loads((rd / "run-receipt.json").read_text())
+    # 2 provider calls: normal T3 + T1 kit. The deterministic T3 made none.
+    assert len(adapter.calls) == 2, adapter.calls
+    assert run["provider_call_budget"] == {"max": None, "used": 2}
+    assert sum(run["quota"]["used"].values()) == 2  # det unit reconciled nothing
+    det_attempts = [a for a in run["attempts"]
+                    if a["tier"] == 3
+                    and Path(a["attempt_receipt"]["artifact_ref"]).read_text()
+                    == "HAND_WRITTEN_BYTES\n"]
+    assert len(det_attempts) == 1
+    assert det_attempts[0]["terminal_state"] == "completed"
+    # The sealed artifact carries the operator's bytes, not model output.
+    art = Path(det_attempts[0]["attempt_receipt"]["artifact_ref"])
+    assert art.read_text() == "HAND_WRITTEN_BYTES\n"
+    det_checks = [c for c in run["checks"]
+                  if c["task_id"] == det_attempts[0]["task_id"]]
+    assert det_checks and det_checks[0]["outcome"] == "pass"
+    assert run["blocked"] == [] and run["dead_letters"] == []
+
+
+def test_deterministic_missing_file_fails_fast(tmp_path, monkeypatch):
+    # Broken contract (no such file): PERMANENT — fails on the first
+    # attempt, never retried as if it might clear.
+    monkeypatch.chdir(tmp_path)
+    wo = tmp_path / "wo-det2.txt"
+    wo.write_text(WO_DET.replace("det-src/widget.py", "det-src/nope.py"))
+    (tmp_path / "det-src").mkdir(exist_ok=True)
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd),
+                              "--max-attempts", "3"])
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(),
+                         adapter=FakeAdapter())
+    assert rc == 0
+    run = json.loads((rd / "run-receipt.json").read_text())
+    det_task = [a["task_id"] for a in run["attempts"]
+                if "_DeterministicError" in (a["failure_reason"] or "")]
+    assert len(det_task) == 1
+    attempts = [a for a in run["attempts"] if a["task_id"] == det_task[0]]
+    assert len(attempts) == 1, "PERMANENT must not retry"
+    assert attempts[0]["terminal_state"] == "failed"
+    assert run["dead_letters"] == []
+
+
+def test_deterministic_path_outside_cwd_refused(tmp_path, monkeypatch):
+    # Containment: an absolute path outside the working directory is
+    # refused fail-closed (no foreign bytes laundered into receipts).
+    monkeypatch.chdir(tmp_path)
+    wo = tmp_path / "wo-det3.txt"
+    wo.write_text(WO_DET.replace("det-src/widget.py", "/etc/hostname"))
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd),
+                              "--max-attempts", "1"])
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(),
+                         adapter=FakeAdapter())
+    assert rc == 0
+    run = json.loads((rd / "run-receipt.json").read_text())
+    bad = [a for a in run["attempts"]
+           if "_DeterministicError" in (a["failure_reason"] or "")]
+    assert len(bad) == 1 and bad[0]["terminal_state"] == "failed"
+    assert "outside working directory" in (bad[0]["failure_reason"] or "")

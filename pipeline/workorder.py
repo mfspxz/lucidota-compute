@@ -86,8 +86,13 @@ Rules:
 - Goal headers match: Goal <N> [<type-id>]: <title>. The [<type-id>] is
   optional and defaults to 'generic'. <N> is a positive i64 integer.
 - Goal numbering starts at 1, is contiguous, and is unique.
-- Trailer lines inside a goal: 'Depends-On:', 'Group:', 'Done-When:' ONLY.
-  Any other 'Key:' line inside a goal is an error (unknown trailer key).
+- Trailer lines inside a goal: 'Depends-On:', 'Group:', 'Done-When:',
+  'Deterministic:', 'Artifact-File:' ONLY. Any other 'Key:' line inside a
+  goal is an error (unknown trailer key).
+- 'Deterministic: true' marks the goal's unit deterministic: the driver
+  skips the provider adapter and reads the operator-authored artifact
+  from the 'Artifact-File:' path (required with it, meaningless without
+  it). 'Deterministic:' accepts only 'true'/'false'.
 - Depends-On lists comma-separated goal numbers that must exist; a goal may
   not depend on itself.
 - Dependencies/metadata may instead live in a sidecar manifest dict
@@ -142,7 +147,7 @@ REQUIRED_FIELDS: Dict[str, Tuple[str, ...]] = {
 ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
     "typed-work-order": REQUIRED_FIELDS["typed-work-order"]
     + ("max_provider_calls",),
-    "goal": REQUIRED_FIELDS["goal"],
+    "goal": REQUIRED_FIELDS["goal"] + ("deterministic", "artifact_file"),
 }
 
 # ---------------------------------------------------------------------------
@@ -182,8 +187,10 @@ _RE_RFC3339 = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$"
 )
 
-_TRAILERS = ("Depends-On", "Group", "Done-When")
-_MANIFEST_GOAL_FIELDS = ("depends_on", "group", "done_when")
+_TRAILERS = ("Depends-On", "Group", "Done-When", "Deterministic",
+             "Artifact-File")
+_MANIFEST_GOAL_FIELDS = ("depends_on", "group", "done_when",
+                         "deterministic", "artifact_file")
 
 # ---------------------------------------------------------------------------
 # Error-message hygiene (cycle 6B, C6B-004)
@@ -242,6 +249,10 @@ class ParsedGoal:
     depends_on: List[int] = field(default_factory=list)
     group: Optional[str] = None
     done_when: Optional[str] = None
+    # Deterministic unit (MED 2026-10-10): the driver skips the provider
+    # adapter and reads the operator-authored artifact from artifact_file.
+    deterministic: bool = False
+    artifact_file: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -252,6 +263,8 @@ class ParsedGoal:
             "depends_on": list(self.depends_on),
             "group": self.group,
             "done_when": self.done_when,
+            "deterministic": self.deterministic,
+            "artifact_file": self.artifact_file,
         }
 
 
@@ -298,7 +311,8 @@ class TypedWorkOrder:
 
 class _GoalDraft:
     __slots__ = ("n", "type", "title", "body_lines", "depends_on", "group",
-                 "done_when", "trailers_seen")
+                 "done_when", "deterministic", "artifact_file",
+                 "trailers_seen")
 
     def __init__(self, n: int, type_id: str, title: str) -> None:
         self.n = n
@@ -308,6 +322,8 @@ class _GoalDraft:
         self.depends_on: List[int] = []
         self.group: Optional[str] = None
         self.done_when: Optional[str] = None
+        self.deterministic: Optional[bool] = None
+        self.artifact_file: Optional[str] = None
         self.trailers_seen: set = set()
 
 
@@ -575,6 +591,20 @@ def parse_workorder(
                     errors.append(f"goal {current.n}: empty group id")
                 else:
                     current.group = gv
+            elif key == "Deterministic":
+                dv = _trailer_value(stripped).lower()
+                if dv not in ("true", "false"):
+                    errors.append(
+                        f"goal {current.n}: 'Deterministic:' must be "
+                        f"'true' or 'false' {_clip_echo(dv)!r}")
+                else:
+                    current.deterministic = (dv == "true")
+            elif key == "Artifact-File":
+                av = _trailer_value(stripped)
+                if not av:
+                    errors.append(f"goal {current.n}: empty artifact-file")
+                else:
+                    current.artifact_file = av
             else:  # Done-When
                 dw = _trailer_value(stripped)
                 if not dw:
@@ -612,6 +642,17 @@ def parse_workorder(
     if manifest is not None:
         _apply_manifest(manifest, drafts, seen_numbers, errors)
 
+    # ---- Deterministic/Artifact-File coherence (after manifest merge) ----
+    for d in drafts:
+        if d.deterministic and not d.artifact_file:
+            errors.append(
+                f"goal {d.n}: 'Deterministic: true' requires an "
+                f"'Artifact-File:' trailer")
+        if d.artifact_file and not d.deterministic:
+            errors.append(
+                f"goal {d.n}: 'Artifact-File:' without "
+                f"'Deterministic: true' is meaningless")
+
     # ---- Depends-On resolution ----
     for d in drafts:
         for dep in d.depends_on:
@@ -641,6 +682,8 @@ def parse_workorder(
             depends_on=list(d.depends_on),
             group=d.group,
             done_when=d.done_when,
+            deterministic=bool(d.deterministic),
+            artifact_file=d.artifact_file,
         )
         for d in sorted(drafts, key=lambda g: g.n)
     ]
@@ -704,7 +747,8 @@ def _apply_manifest(manifest: Dict[str, Any], drafts: List[_GoalDraft],
                         f"goal {n}: manifest conflict on 'depends_on' (inline vs manifest)")
                 else:
                     d.depends_on = list(mv)
-        for fkey, attr in (("group", "group"), ("done_when", "done_when")):
+        for fkey, attr in (("group", "group"), ("done_when", "done_when"),
+                           ("artifact_file", "artifact_file")):
             if fkey in spec:
                 mv = spec[fkey]
                 if mv is not None and not isinstance(mv, str):
@@ -717,6 +761,19 @@ def _apply_manifest(manifest: Dict[str, Any], drafts: List[_GoalDraft],
                         f"goal {n}: manifest conflict on {fkey!r} (inline vs manifest)")
                 elif mv is not None:
                     setattr(d, attr, mv)
+        if "deterministic" in spec:
+            mv = spec["deterministic"]
+            if not isinstance(mv, bool):
+                errors.append(
+                    f"workorder: malformed manifest deterministic for goal {n} "
+                    f"(bool required)")
+            else:
+                if d.deterministic is not None and d.deterministic != mv:
+                    errors.append(
+                        f"goal {n}: manifest conflict on 'deterministic' "
+                        f"(inline vs manifest)")
+                else:
+                    d.deterministic = mv
 
 
 # ---------------------------------------------------------------------------
@@ -845,6 +902,18 @@ def _validate_goal(g: Any, errors: List[str]) -> None:
         v = g.get(opt)
         if v is not None and not isinstance(v, str):
             errors.append(f"{tag} {opt} must be a string or null")
+    det = g.get("deterministic")
+    if not isinstance(det, bool):
+        errors.append(f"{tag} deterministic must be a bool")
+    af = g.get("artifact_file")
+    if af is not None and not isinstance(af, str):
+        errors.append(f"{tag} artifact_file must be a string or null")
+    if det is True and not af:
+        errors.append(
+            f"{tag} deterministic requires a non-empty artifact_file")
+    if af and det is not True:
+        errors.append(
+            f"{tag} artifact_file without deterministic: true is meaningless")
 
 
 # ---------------------------------------------------------------------------

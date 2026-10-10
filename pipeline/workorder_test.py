@@ -511,3 +511,67 @@ def test_max_provider_calls_validated():
     d["max_provider_calls"] = -1
     ok2, verrs2 = validate_parsed(d)
     assert not ok2 and any("max_provider_calls" in e for e in verrs2)
+
+
+# ---------------------------------------------------------------------------
+# MED 2026-10-10: Deterministic / Artifact-File goal trailers
+# ---------------------------------------------------------------------------
+
+_WO_DET = """Objective: Deterministic unit proof.
+
+Development rules:
+- Deterministic only.
+
+Goal 1 [implement]: hand-written widget.
+Deterministic: true
+Artifact-File: sub/widget.py
+Done-When: widget exists
+
+Goal 2 [implement]: normal widget.
+Done-When: normal exists
+"""
+
+
+def test_deterministic_trailers_parsed():
+    pw, errors = _parse(_WO_DET)
+    assert errors == []
+    assert pw is not None
+    g1, g2 = pw.goals
+    assert g1.deterministic is True and g1.artifact_file == "sub/widget.py"
+    assert g2.deterministic is False and g2.artifact_file is None
+    d = pw.to_dict()["goals"][0]
+    assert d["deterministic"] is True and d["artifact_file"] == "sub/widget.py"
+
+
+def test_deterministic_requires_artifact_file():
+    text = _WO_DET.replace("Artifact-File: sub/widget.py\n", "")
+    pw, errors = _parse(text)
+    assert errors and any("Artifact-File" in e for e in errors)
+
+
+def test_artifact_file_without_deterministic_rejected():
+    text = _WO_DET.replace("Deterministic: true\n", "")
+    pw, errors = _parse(text)
+    assert errors and any("meaningless" in e for e in errors)
+
+
+def test_deterministic_bad_value_rejected():
+    text = _WO_DET.replace("Deterministic: true", "Deterministic: yes")
+    pw, errors = _parse(text)
+    assert errors and any("Deterministic" in e for e in errors)
+
+
+def test_deterministic_validated():
+    from workorder import validate_parsed
+    pw, errors = _parse(_WO_DET)
+    assert errors == []
+    ok, verrs = validate_parsed(pw)
+    assert ok and verrs == []
+    d = pw.to_dict()
+    d["goals"][0]["deterministic"] = "true"
+    ok2, verrs2 = validate_parsed(d)
+    assert not ok2 and any("deterministic" in e for e in verrs2)
+    d["goals"][0]["deterministic"] = True
+    d["goals"][0]["artifact_file"] = None
+    ok3, verrs3 = validate_parsed(d)
+    assert not ok3 and any("artifact_file" in e for e in verrs3)

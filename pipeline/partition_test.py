@@ -342,3 +342,29 @@ def test_partition_hash_changes_with_content():
     pw2["goals"][0]["title"] = "different title"
     h2 = partition_hash(partition_checklist(pw2), group_related(pw2, partition_checklist(pw2)))
     assert h1 != h2
+
+
+def test_t3_carries_deterministic_flags():
+    # MED 2026-10-10: deterministic/artifact_file ride the goal dict into
+    # the T3 assignment so the driver can honor them at dispatch.
+    from workorder import parse_workorder
+    text = (
+        "Objective: det carry.\n\n"
+        "Development rules:\n- d.\n\n"
+        "Goal 1 [implement]: hand code.\n"
+        "Deterministic: true\n"
+        "Artifact-File: src/hand.py\n"
+        "Done-When: exists\n\n"
+        "Goal 2 [implement]: normal code.\n"
+        "Done-When: exists\n"
+    )
+    pw, errors = parse_workorder(text, created_by="test")
+    assert errors == []
+    units = partition_checklist(pw.to_dict())
+    assert len(units) == 2
+    det = next(u for u in units if u["goal_n"] == 1)
+    norm = next(u for u in units if u["goal_n"] == 2)
+    assert det["deterministic"] is True
+    assert det["artifact_file"] == "src/hand.py"
+    assert norm["deterministic"] is False
+    assert norm["artifact_file"] is None

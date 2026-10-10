@@ -687,6 +687,10 @@ def _failure_class_for(record) -> str:
     reason = (record.receipt or {}).get("failure_reason") or ""
     if record.terminal_state == "timeout" or reason.startswith("timeout:"):
         return "RETRYABLE"
+    if "_DeterministicError" in reason:
+        # Broken artifact contract (missing/outside/unreadable file):
+        # retrying cannot fix it.
+        return "PERMANENT"
     if "adapter_exception" in reason:
         return "RETRYABLE"
     return "PERMANENT"
@@ -993,6 +997,17 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
             tier = alloc["tier"]
             unit_ref = _terminal_ref(tier, alloc)
 
+            # MED 2026-10-10: deterministic units skip the provider
+            # adapter entirely — the operator-authored artifact file is
+            # read locally (zero provider calls, zero quota, zero budget
+            # spend). Live mode only; shadow keeps its hermetic fake.
+            det_adapter = None
+            if mode == "live" and tier == 3:
+                _asg = alloc.get("assignment") or {}
+                if _asg.get("deterministic"):
+                    det_adapter = _DeterministicFileAdapter(
+                        _asg.get("artifact_file"))
+
             # Inner retry loop: runs until the unit is terminal or is
             # requeued at the tail for another attempt.
             while True:
@@ -1016,31 +1031,34 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                                {"terminal": "blocked", "reason": why})
                     remaining.clear()
                     break
-                try:
-                    # Red-team 8E: the guard must see the effective provider
-                    # (CLI override wins, else the adapter's own identity) so
-                    # the pool matches the actual provider -- never silently
-                    # spend another provider's quota.
-                    eff_provider = (args.provider
-                                    or getattr(adapter, "provider_id", None))
-                    g = quota_guard.reserve_for_dispatch(
-                        task_id, tier, attempt_id, provider=eff_provider)
-                except (allocate.AllocatorError, KeyError) as exc:
-                    raise _GuardAbort(
-                        {"message": f"quota guard: no pool for tier {tier} "
-                                    f"({exc})",
-                         "reason_code": "NO_POOL"}) from exc
-                if "paused" in g:
-                    raise _GuardAbort(g["paused"])
-                if "refusal" in g:
-                    raise _GuardAbort(
-                        {"message": f"quota guard refused dispatch of "
-                                    f"{task_id}: "
-                                    f"{g['refusal'].get('reason_code')}",
-                         "reason_code": g["refusal"].get("reason_code"),
-                         "refusal": g["refusal"]})
-                reservation = g["reservation"]
-                resv_id = reservation["reservation_id"]
+                resv_id = None
+                if det_adapter is None:
+                    try:
+                        # Red-team 8E: the guard must see the effective provider
+                        # (CLI override wins, else the adapter's own identity) so
+                        # the pool matches the actual provider -- never silently
+                        # spend another provider's quota.
+                        eff_provider = (args.provider
+                                        or getattr(adapter, "provider_id", None))
+                        g = quota_guard.reserve_for_dispatch(
+                            task_id, tier, attempt_id, provider=eff_provider)
+                    except (allocate.AllocatorError, KeyError) as exc:
+                        raise _GuardAbort(
+                            {"message": f"quota guard: no pool for tier {tier} "
+                                        f"({exc})",
+                             "reason_code": "NO_POOL"}) from exc
+                    if "paused" in g:
+                        raise _GuardAbort(g["paused"])
+                    if "refusal" in g:
+                        raise _GuardAbort(
+                            {"message": f"quota guard refused dispatch of "
+                                        f"{task_id}: "
+                                        f"{g['refusal'].get('reason_code')}",
+                             "reason_code": g["refusal"].get("reason_code"),
+                             "refusal": g["refusal"]})
+                    reservation = g["reservation"]
+                    resv_id = reservation["reservation_id"]
+                # else: deterministic unit — no provider spend, no reservation.
 
                 try:
                     # C16-001: thread the driver's 1-based attempt counter
@@ -1050,29 +1068,34 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                     # (without this, the retry overwrites attempt 1's
                     # artifact and invalidates its receipt).
                     records = driver_dispatch.dispatch_plan(
-                        [alloc], None, adapter, run_dir, mode=mode,
+                        [alloc], None,
+                        det_adapter if det_adapter is not None else adapter,
+                        run_dir, mode=mode,
                         t3_results=t3_results,
                         attempt_index_map={task_id: n - 1},
                         timeout_seconds=getattr(args, "timeout_secs", None),
                         dispatch_client=dispatch_client)
                     record = records[0]
                 except driver_dispatch.DispatchError as exc:
-                    quota_guard.release(resv_id)
+                    if resv_id is not None:
+                        quota_guard.release(resv_id)
                     outcome = retry_loop.handle_failure(
                         task_id, tier, "PERMANENT", n,
                         deps.get(task_id, ()),
                         reason=f"dispatch_error: {exc}")
                 else:
-                    if mode == "live":
-                        # Every dispatch_plan call is one provider call,
+                    if mode == "live" and det_adapter is None:
+                        # Every provider dispatch is one provider call,
                         # including attempts the adapter then fails.
+                        # Deterministic units spend nothing.
                         provider_calls_made += 1
                     attempts_made[task_id] = n
                     entry = record_attempt(task_id, tier, n, record)
                     if record.terminal_state == "completed":
-                        quota_guard.reconcile(resv_id, 1)
-                        quota_used[alloc["provider"]] = (
-                            quota_used.get(alloc["provider"], 0) + 1)
+                        if resv_id is not None:
+                            quota_guard.reconcile(resv_id, 1)
+                            quota_used[alloc["provider"]] = (
+                                quota_used.get(alloc["provider"], 0) + 1)
                         tamper_reason = None
                         try:
                             text = _read_unit_artifact(record.artifact_ref)
@@ -1115,7 +1138,8 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                                     task_id, tier, n, check,
                                     deps.get(task_id, ()))
                     else:
-                        quota_guard.release(resv_id)
+                        if resv_id is not None:
+                            quota_guard.release(resv_id)
                         outcome = retry_loop.handle_failure(
                             task_id, tier, _failure_class_for(record), n,
                             deps.get(task_id, ()),
@@ -1379,6 +1403,80 @@ def _load_cli_adapter(spec):
 
 class AdapterSpecError(Exception):
     """Plain error for a bad --adapter spec (usage-level, exit 1)."""
+
+
+class _DeterministicError(Exception):
+    """A deterministic unit's artifact contract is broken (missing file,
+    outside the working directory, symlink, unreadable, empty). The
+    driver classifies this PERMANENT: retrying cannot fix the contract."""
+
+
+def _resolve_deterministic_artifact(raw: object) -> Path:
+    """Resolve a deterministic unit's Artifact-File path, fail-closed.
+
+    Relative paths resolve against the driver's cwd; the resolved path
+    must stay inside the cwd (mirrors the --run-dir containment rule),
+    must not be a symlink, and must be a regular file. Anything else is
+    a _DeterministicError — a broken work-order contract, never retried
+    as if it might clear.
+    """
+    if not isinstance(raw, str) or not raw:
+        raise _DeterministicError(
+            "deterministic unit has no artifact_file")
+    p = Path(raw)
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    if p.is_symlink():
+        raise _DeterministicError(
+            f"deterministic artifact_file is a symlink: {raw!r} (refusing)")
+    try:
+        resolved = p.resolve()
+    except (OSError, ValueError) as exc:
+        raise _DeterministicError(
+            f"deterministic artifact_file unresolvable: {exc}") from exc
+    try:
+        root = Path.cwd().resolve()
+    except (OSError, ValueError) as exc:
+        raise _DeterministicError(
+            f"deterministic artifact_file: cwd unresolvable: {exc}") from exc
+    if resolved != root and root not in resolved.parents:
+        raise _DeterministicError(
+            f"deterministic artifact_file outside working directory: "
+            f"{raw!r} (refusing)")
+    if not resolved.is_file():
+        raise _DeterministicError(
+            f"deterministic artifact_file is not a regular file: {raw!r}")
+    return resolved
+
+
+class _DeterministicFileAdapter:
+    """Local adapter for deterministic units: zero provider calls.
+
+    Reads the operator-authored artifact file fresh on every execute();
+    the bytes are sealed into the attempt receipt, so what ran is what
+    is recorded. Failures raise _DeterministicError (PERMANENT).
+    """
+    provider_id = "deterministic"
+
+    def __init__(self, artifact_file: object) -> None:
+        self._artifact_file = artifact_file
+
+    def execute(self, envelope: dict) -> dict:
+        path = _resolve_deterministic_artifact(self._artifact_file)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise _DeterministicError(
+                f"deterministic artifact_file unreadable: {exc}") from exc
+        if not text:
+            raise _DeterministicError(
+                "deterministic artifact_file is empty")
+        return {
+            "artifact_text": text,
+            "response": {"summary": "deterministic local artifact; "
+                                    "no provider used"},
+            "elapsed_seconds": 0.0,
+        }
 
 
 class RunDirError(Exception):

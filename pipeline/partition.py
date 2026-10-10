@@ -345,6 +345,10 @@ def _t3_assignment(pw: dict, goal: dict, goal_ref: str, constraints: dict) -> di
         },
         "output": {"completion_command": done_when},
         "completion": done_when,
+        # MED 2026-10-10: deterministic units skip the provider adapter;
+        # the driver reads the operator-authored artifact from artifact_file.
+        "deterministic": bool(goal.get("deterministic")),
+        "artifact_file": goal.get("artifact_file"),
         # Pinned by PIPE-001 (prompts registry): the default tier-rules
         # prompt, distributed to the worker as (prompt_id, version, sha256).
         "prompt_ref": _pinned_default_prompt_ref(),
