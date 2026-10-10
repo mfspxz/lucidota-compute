@@ -101,12 +101,17 @@ def _git(cdir, *args):
 
 
 def test_c17_identity_basis_git_vs_tree(tmp_path):
+    # MEDIUM git trust-root minting (wave11, batch8-cycle23): "git" is
+    # no longer granted for any clean tree -- a commit is mintable by
+    # anyone with commit access. A clean-but-unpinned-unsigned tree
+    # falls back to "tree" with the honest rejection label.
     cdir, pdir = _fake_tree(tmp_path)
     _git(cdir, "init", "-q")
     _git(cdir, "add", "-A")
     _git(cdir, "commit", "-qm", "init")
     ref = _pipeline_code_ref(pdir)
-    assert ref["identity_basis"] == "git"
+    assert ref["identity_basis"] == "tree"
+    assert ref["git_basis_rejected"] == "unpinned-unsigned"
     assert len(ref.get("git_head", "")) == 40
     assert ref["git_dirty"] is False
     # An uncommitted edit flips the basis to the self-attested tree hash.

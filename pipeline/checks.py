@@ -430,11 +430,18 @@ def check_t3_completion(unit: Dict[str, Any],
             # is not enough. The wave-8 red team cited "att-deadbeef1234"
             # -- fabricated, pointing at nothing -- and passed, because
             # the tripwire never resolved citations. ID-shaped tokens
-            # must resolve against the run's minted reference set
-            # (unit["known_refs"], supplied by the driver: attempt/task/
-            # envelope IDs plus sha256 of completed artifact texts). A
-            # cited-but-never-present ref fails closed with the named
-            # reason citation_unresolved. Honest boundaries: generic
+            # must resolve against the unit's reference set
+            # (unit["known_refs"], supplied by the driver). Since
+            # batch8-cycle23 this set is PER-UNIT, not run-global: only
+            # the refs the driver actually gave this unit (its own
+            # attempt/task/envelope/assignment/unit IDs). The wave-11
+            # read-blindness attack -- goal B citing goal A's REAL
+            # artifact hash, computed by the rogue worker itself,
+            # never read as evidence -- fails here because goal A's
+            # hash is not in goal B's per-unit set. Membership !=
+            # reading; a T3 unit never legitimately reads another
+            # unit's artifact. A cited-but-unresolved ref fails closed
+            # with the named reason citation_unresolved. Honest boundaries: generic
             # citation vocabulary ("artifact_ref", "receipt_digest" as
             # bare words) is not resolvable and keeps presence
             # semantics; a citation of a not-yet-produced artifact

@@ -93,8 +93,12 @@ def test_c18_generic_vocab_not_resolved():
 
 
 def test_c18_driver_builds_known_refs(tmp_path):
-    """_check_unit_shapes attaches a run-minted reference set covering
-    assignment-envelope IDs and completed artifact hashes."""
+    """_check_unit_shapes attaches a PER-UNIT reference set (batch8,
+    cycle23): only the refs the driver actually gave this unit -- its
+    own attempt/task/envelope/assignment/unit IDs. The wave-11
+    read-blindness attack (goal B citing goal A's real hash, computed
+    not read) fails because other units' IDs and artifact hashes are
+    no longer in the set."""
     plan = {"allocations": [
         {"task_id": "task-t3-aaa111bbb222", "unit_ref": "t3-aaa111bbb222",
          "assignment": {"attempt_id": "att-t3-aaa111bbb222",
@@ -109,13 +113,19 @@ def test_c18_driver_builds_known_refs(tmp_path):
     alloc = plan["allocations"][1]
     unit, _art = _check_unit_shapes(3, alloc, plan, unit_texts, {}, {})
     known = unit["known_refs"]
-    assert "att-t3-aaa111bbb222" in known
+    # Own IDs present.
     assert "att-t3-ccc333ddd444" in known
-    assert "wre-t3-aaa111bbb222" in known
-    assert "t3-aaa111bbb222" in known
+    assert "task-t3-ccc333ddd444" in known
+    assert "t3-ccc333ddd444" in known
+    # The other unit's IDs and artifact hash are NOT provided.
+    assert "att-t3-aaa111bbb222" not in known
+    assert "wre-t3-aaa111bbb222" not in known
+    assert "t3-aaa111bbb222" not in known
     import hashlib
     assert hashlib.sha256(
-        "completed revenue artifact text".encode()).hexdigest() in known
+        "completed revenue artifact text".encode()).hexdigest() not in known
+    # refs_provided mirrors known_refs for audit.
+    assert set(unit["refs_provided"]) == set(known)
 
 
 def test_c18_driver_run_end_to_end(tmp_path, monkeypatch):

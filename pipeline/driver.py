@@ -1106,28 +1106,40 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
                       f"{_inputs.get('body') or ''}")
         # MEDIUM citation-resolution (wave9 2026-10-10): the run-minted
         # reference set the T3 collusion tripwire resolves cited IDs
-        # against. Attempt/task/envelope/assignment IDs from every
-        # allocation's assignment envelope, plus sha256 of every
-        # completed unit's artifact text (minted so far -- a citation
-        # of a not-yet-produced artifact cannot resolve).
+        # against.
+        #
+        # MEDIUM citation read-blindness (wave11 2026-10-10): this set
+        # was RUN-GLOBAL -- attempt/task/envelope IDs from every
+        # allocation plus sha256 of every completed unit's artifact
+        # text. A rogue worker that authored goal A's artifact could
+        # cite goal A's REAL hash in goal B's verification claim: the
+        # ID resolved (membership), but goal B never READ goal A's
+        # artifact -- it computed the hash itself. Membership !=
+        # reading. known_refs is now PER-UNIT: only the refs this unit
+        # was actually given (its own attempt/task/envelope/
+        # assignment/unit IDs). A T3 unit never legitimately reads
+        # another unit's artifact -- that is T1's job via
+        # t3_artifact_texts -- so a verification claim citing a ref
+        # outside this set fails as citation_unresolved (it computed
+        # the hash itself or got it out-of-band). refs_provided
+        # records the per-unit set for audit. When the driver does not
+        # supply known_refs (older callers), the check keeps
+        # presence-only semantics -- never break the pure check.
         _known_refs: set = set()
-        for _a in plan.get("allocations", []):
-            _env = _a.get("assignment") or {}
-            for _k in ("attempt_id", "task_id", "envelope_id",
-                       "assignment_id"):
-                _v = _env.get(_k)
-                if isinstance(_v, str) and _v:
-                    _known_refs.add(_v)
-            for _k in ("task_id", "unit_ref"):
-                _v = _a.get(_k)
-                if isinstance(_v, str) and _v:
-                    _known_refs.add(_v)
-        for _uref, _utext in unit_texts.items():
-            if isinstance(_utext, str) and _utext:
-                _known_refs.add(_sha256_hex(_utext.encode("utf-8")))
+        _env = alloc.get("assignment") or {}
+        for _k in ("attempt_id", "task_id", "envelope_id",
+                   "assignment_id"):
+            _v = _env.get(_k)
+            if isinstance(_v, str) and _v:
+                _known_refs.add(_v)
+        for _v in (alloc.get("task_id"), alloc.get("unit_ref"),
+                   task_id, unit_ref):
+            if isinstance(_v, str) and _v:
+                _known_refs.add(_v)
         unit = {"task_id": task_id, "item_id": unit_ref, "tier": 3,
                 "goal_text": _goal_text,
                 "known_refs": sorted(_known_refs),
+                "refs_provided": sorted(_known_refs),
                 "completion_condition": {
                     "min_chars": 16,
                     "required_keywords": keywords,
@@ -1323,6 +1335,17 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     For clean trees git_head is the trust root. No deterministic
     scheme closes the malicious-measurer case (J-019 boundary).
 
+    MEDIUM git trust-root minting (wave11 2026-10-10): "git" was
+    granted for ANY clean tree, but a commit is mintable by anyone
+    with commit access -- including every hardening agent -- so the
+    highest-trust attestation was silent and mintable. "git" now
+    requires a pinned expected ref (PIPELINE_EXPECTED_REF, resolved
+    via git rev-parse and compared to HEAD) or a good commit
+    signature; otherwise the basis falls back to "tree" with an
+    honest git_basis_rejected label. No silent highest-trust
+    attestation: a clean-but-unpinned-unsigned tree is "tree", not
+    "git".
+
     pdir/adapter/provider/seal_keyed are injectable for tests.
     """
     pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
@@ -1379,8 +1402,50 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
         ref["git_head"] = git_head
     if git_dirty is not None:
         ref["git_dirty"] = git_dirty
-    ref["identity_basis"] = ("git" if git_head and git_dirty is False
-                             else "tree")
+    # MEDIUM git trust-root minting (wave11 2026-10-10): the "git"
+    # basis is only granted for a commit the operator pinned or that
+    # carries a good signature. Anything else -- including a clean
+    # tree anyone could have committed -- falls back to "tree" with
+    # the reason recorded. Silent highest-trust attestation is gone.
+    git_basis = None
+    git_basis_rejected = None
+    git_signed = None
+    if git_head and git_dirty is False:
+        expected = os.environ.get("PIPELINE_EXPECTED_REF")
+        if expected:
+            try:
+                resolved = subprocess.run(
+                    ["git", "-C", str(pdir.parent), "rev-parse",
+                     "--verify", expected],
+                    capture_output=True, text=True, timeout=10)
+                exp_head = resolved.stdout.strip() if resolved.returncode == 0 else ""
+            except Exception:
+                exp_head = ""
+            if exp_head and exp_head == git_head:
+                git_basis = "pinned-ref"
+            else:
+                git_basis_rejected = "expected-ref-mismatch"
+        else:
+            try:
+                sig = subprocess.run(
+                    ["git", "-C", str(pdir.parent), "log", "-1",
+                     "--format=%G?", "HEAD"],
+                    capture_output=True, text=True, timeout=10)
+                sig_mark = sig.stdout.strip() if sig.returncode == 0 else ""
+            except Exception:
+                sig_mark = ""
+            git_signed = (sig_mark == "G") if sig_mark else None
+            if git_signed:
+                git_basis = "signed-commit"
+            else:
+                git_basis_rejected = "unpinned-unsigned"
+    ref["identity_basis"] = "git" if git_basis else "tree"
+    if git_basis:
+        ref["git_basis"] = git_basis
+    if git_basis_rejected:
+        ref["git_basis_rejected"] = git_basis_rejected
+    if git_signed is not None:
+        ref["git_signed"] = git_signed
     if adapter:
         ref["adapter"] = adapter
     if provider:
