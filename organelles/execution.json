@@ -60,7 +60,7 @@
   "tier": "B",
   "units": {
     "compute-adapters": {
-      "codon": "ca",
+      "codon": "cx",
       "note": "external provider egress; capability-gated",
       "wall_time_secs": 600
     },
@@ -82,7 +82,7 @@
       "wall_time_secs": 120
     },
     "compute-governor": {
-      "codon": "cg",
+      "codon": "gv",
       "wall_time_secs": 300
     },
     "compute-integrity": {
@@ -102,7 +102,7 @@
       "wall_time_secs": 900
     },
     "compute-recovery": {
-      "codon": "cv",
+      "codon": "cy",
       "wall_time_secs": 300
     },
     "compute-registry": {

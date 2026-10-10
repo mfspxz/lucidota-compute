@@ -7,7 +7,7 @@
     "mutation_class": "external_effect",
     "required_capability": null
   },
-  "codon": "ca",
+  "codon": "cx",
   "contracts": [
     {
       "description": "Execute via one provider adapter (measured capabilities only)",

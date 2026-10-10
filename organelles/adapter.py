@@ -70,17 +70,17 @@ DISPATCH = {
     ('cc', 'derive_status'): ('call', 'court', 'derive_status', None),
     ('cc', 'request_completion_review'): ('call', 'court', 'request_completion_review', None),
     ('co', 'decide'): ('call', 'router', 'decide', {'task': 'contracts.TaskFeatures'}),
-    ('cg', 'govern'): ('call', 'governor', 'govern', {'task': 'contracts.TaskFeatures'}),
-    ('cg', 'audit'): ('call', 'governor', 'audit', None),
+    ('gv', 'govern'): ('call', 'governor', 'govern', {'task': 'contracts.TaskFeatures'}),
+    ('gv', 'audit'): ('call', 'governor', 'audit', None),
     ('ci', 'seal'): ('call', 'integrity', 'seal', None),
     ('ci', 'verify_seal'): ('call', 'integrity', 'verify_seal', None),
-    ('cv', 'recover_chained_log'): ('call', 'recovery', 'recover_chained_log', None),
-    ('cv', 'recover_dispatches'): ('call', 'recovery', 'recover_dispatches', None),
+    ('cy', 'recover_chained_log'): ('call', 'recovery', 'recover_chained_log', None),
+    ('cy', 'recover_dispatches'): ('call', 'recovery', 'recover_dispatches', None),
     ('cm', 'check'): ('subproc', 'merge.py', 'check', None),
     ('cm', 'merge'): ('subproc', 'merge.py', 'merge', None),
     ('cm', 'owners'): ('subproc', 'merge.py', 'owners', None),
     ('cf', 'verify_claim'): ('call', 'independent_verifier', 'run', None),
-    ('ca', 'execute'): ('call', 'adapters.{adapter}', 'execute', None),
+    ('cx', 'execute'): ('call', 'adapters.{adapter}', 'execute', None),
 }
 
 # op -> forced leading args for pymod/subproc modes (the entry's real seam)
