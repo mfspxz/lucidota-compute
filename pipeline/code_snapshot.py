@@ -131,21 +131,47 @@ def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
 #
 # Honesty rules: values that cannot be canonically compared (locks,
 # runtime singletons, imported modules, foreign objects) are recorded
-# as opaque -- honest unknown, never drift. A name opaque on exactly
-# one side (e.g. allocate._default_coordinator, None at import and a
-# live QuotaCoordinator at seal) is opaque, not drift: the alternative
-# is a false positive on every real run. Fresh execs run under a
-# sys.modules save/restore guard because executed module-level code may
-# itself touch sys.modules (worker.py re-execs compute/dispatch.py at
-# import). The audit never raises: an internal failure is recorded as
-# drift (fail closed), never as a clean attestation.
+# as opaque with their live type tag ("module.qualname"). A name opaque
+# on BOTH sides with the SAME type tag is honest unknown, never drift;
+# a DIFFERENT type tag across sides is opaque-type-drift (HIGH wave22
+# T3c: datetime -> lying subclass). A name opaque on exactly ONE side
+# is drift (HIGH wave22 T2e: C-builtin swap; MEDIUM wave22 T3b: added
+# opaque names seal as object-added, never silent) -- except the
+# allow-listed lazy-init None -> object transition
+# (allocate._default_coordinator), which seals as a note. Container /
+# scalar / pattern / path dispatch is exact-type: any SUBCLASS is
+# opaque (HIGH wave22 T2d: dict subclass with honest items() and lying
+# get()). Functions are fingerprinted over the whole __wrapped__ chain
+# outermost-first plus __defaults__/__kwdefaults__ and closure cell
+# contents (HIGH wave22 T2a/T2b, MEDIUM wave22 T2c). There is no depth
+# cap (HIGH wave22 T3a retired it: depth was a smuggling boundary);
+# reference cycles are detected by identity along the current path.
+# Fresh execs run under a sys.modules save/restore guard because
+# executed module-level code may itself touch sys.modules (worker.py
+# re-execs compute/dispatch.py at import). The baseline exec
+# additionally EVICTS live pipeline.* entries so sibling imports
+# re-load pristine bytes from disk instead of inheriting live
+# tampering (HIGH wave22 T5a). The audit never raises: an internal
+# failure is recorded as drift (fail closed), never as a clean
+# attestation.
 #
-# Residuals: a name that is opaque on both sides is not compared (an
-# attacker could hide state there -- but the behavior-determining
-# surface of these modules is functions and plain-data tables, which
-# are compared); co_firstlineno is excluded from the fingerprint.
-
-_CANON_MAX_DEPTH = 6
+# Residuals: co_firstlineno is excluded from the fingerprint. ORIGIN
+# binding detects path-substitution, never content-substitution -- it
+# verifies the module's self-reported __spec__.origin string (plus a
+# loader-path cross-check), not that the bytes came from there; the
+# state binding is the content check. J-019 malicious measurer stands.
+#
+# STRUCTURAL (HIGH wave22 T4a, batch19-cycle54): the audit is
+# point-in-time. It attests the live objects AT SEAL, never "the code
+# that executed during the run" -- a tamper -> execute -> restore
+# cycle between audits is invisible by construction. Two tripwires
+# narrow the window but do not close it: (1) a mid-dispatch live-digest
+# recheck (no fresh exec) fails the run on un-restored mid-run
+# tampering; (2) run-start object identities are compared at seal --
+# canon-identical but identity-changed names seal as
+# object-identity-changed (tamper -> re-exec pristine -> restore is
+# caught; restoring the IDENTICAL original object is not). Both are
+# documented in the receipt's `attests` statement.
 
 # Concrete stdlib path types allowed by the exact-type path branch.
 # A PurePath SUBCLASS (attacker-defined, possibly overriding __str__)
@@ -204,7 +230,7 @@ def _safe_repr(v):
         return "<unrepr-able>"
 
 
-def _canon_function(value, depth):
+def _canon_function(value, _seen):
     """Canonical (text, opaque) for a function: the whole __wrapped__ chain.
 
     HIGH wave22 (batch19-cycle52): the old code unwrapped __wrapped__
@@ -247,7 +273,7 @@ def _canon_function(value, depth):
             dparts.append("defaults:<non-tuple>")
         else:
             for d in defs:
-                t, o = _canon_value(d, depth + 1)
+                t, o = _canon_value(d, _seen)
                 dopaque = dopaque or o
                 dparts.append(t)
         kw = getattr(fn, "__kwdefaults__", None) or {}
@@ -256,7 +282,7 @@ def _canon_function(value, depth):
             dparts.append("kwdefaults:<non-dict>")
         else:
             for k in sorted(kw):
-                t, o = _canon_value(kw[k], depth + 1)
+                t, o = _canon_value(kw[k], _seen)
                 dopaque = dopaque or o
                 dparts.append("%s=%s" % (k, t))
         closure = getattr(fn, "__closure__", None) or ()
@@ -266,7 +292,7 @@ def _canon_function(value, depth):
             except ValueError:
                 dparts.append("cell%d:<empty>" % j)
                 continue
-            t, o = _canon_value(contents, depth + 1)
+            t, o = _canon_value(contents, _seen)
             dopaque = dopaque or o
             dparts.append("cell%d:%s" % (j, t))
         parts.append("L%d:state:(%s)" % (i, ",".join(dparts)))
@@ -274,7 +300,7 @@ def _canon_function(value, depth):
     return ("fn(" + "|".join(parts) + ")", opaque)
 
 
-def _canon_value(value, depth=0):
+def _canon_value(value, _seen=frozenset()):
     """Canonical (text, opaque) for one module-namespace value.
 
     opaque=True: not honestly comparable -- recorded, never drift,
@@ -289,9 +315,15 @@ def _canon_value(value, depth=0):
     while runtime lookups returned attacker values. Containers,
     scalars, patterns and paths now dispatch on exact type; any
     subclass is opaque (type-tagged), never silently comparable.
+
+    No depth cap (HIGH wave22 T3a, batch19-cycle54): the cap was a
+    smuggling boundary -- a name nested 7+ deep went opaque on the
+    live side only and was excluded from BOTH sides, so deep leaves
+    were freely tamperable. Cycles are detected by identity along
+    the current path instead; pathological depth fails closed via
+    the per-name guard in _module_state_digest (RecursionError ->
+    <canon-error:...> type tag, which drifts asymmetrically).
     """
-    if depth > _CANON_MAX_DEPTH:
-        return ("<maxdepth>", True)
     if value is None or type(value) in (str, int, float, bool, bytes):
         # Exact type: a str/int subclass overriding __repr__ would lie
         # through repr(). Subclasses fall through to opaque below.
@@ -303,11 +335,13 @@ def _canon_value(value, depth=0):
     if isinstance(value, types.FunctionType):
         # Whole-chain fingerprint (HIGH wave22, batch19-cycle52) -- see
         # _canon_function. The outermost object is what executes.
-        return _canon_function(value, depth)
+        if id(value) in _seen:
+            return ("<cycle>", True)
+        return _canon_function(value, _seen | {id(value)})
     if type(value) is functools.partial:
-        fc, fo = _canon_value(value.func, depth + 1)
-        ac, ao = _canon_value(value.args or (), depth + 1)
-        kc, ko = _canon_value(value.keywords or {}, depth + 1)
+        fc, fo = _canon_value(value.func, _seen)
+        ac, ao = _canon_value(value.args or (), _seen)
+        kc, ko = _canon_value(value.keywords or {}, _seen)
         return ("partial(%s,%s,%s)" % (fc, ac, kc), fo or ao or ko)
     if isinstance(value, type):
         parts = []
@@ -317,20 +351,23 @@ def _canon_value(value, depth=0):
                 continue
             sub = vars(value)[attr]
             sub = getattr(sub, "__func__", sub)  # staticmethod/classmethod
-            text, sub_opaque = _canon_value(sub, depth + 1)
+            text, sub_opaque = _canon_value(sub, _seen)
             opaque = opaque or sub_opaque
             parts.append("%s=%s" % (attr, text))
         return ("class:{" + ",".join(parts) + "}", opaque)
     if isinstance(value, enum.Enum):
-        text, sub_opaque = _canon_value(value.value, depth + 1)
+        text, sub_opaque = _canon_value(value.value, _seen)
         return ("enum(%s)" % text, sub_opaque)
     if isinstance(value, (tuple, list)):
         if type(value) not in (tuple, list):
             return ("<opaque:subclass:%s>" % type(value).__qualname__, True)
+        if id(value) in _seen:
+            return ("<cycle>", True)
+        _seen = _seen | {id(value)}
         items = []
         opaque = False
         for item in value:
-            text, sub_opaque = _canon_value(item, depth + 1)
+            text, sub_opaque = _canon_value(item, _seen)
             opaque = opaque or sub_opaque
             items.append(text)
         bracket = ("[", "]") if type(value) is list else ("(", ")")
@@ -338,23 +375,29 @@ def _canon_value(value, depth=0):
     if isinstance(value, dict):
         if type(value) is not dict:
             return ("<opaque:subclass:%s>" % type(value).__qualname__, True)
+        if id(value) in _seen:
+            return ("<cycle>", True)
+        _seen = _seen | {id(value)}
         items = []
         opaque = False
         # dict.items(value): C-level call -- bypasses subclass overrides
         # AND instance-attribute shadowing of .items on exact dicts.
         for k, v in dict.items(value):
-            kt, ko = _canon_value(k, depth + 1)
-            vt, vo = _canon_value(v, depth + 1)
+            kt, ko = _canon_value(k, _seen)
+            vt, vo = _canon_value(v, _seen)
             opaque = opaque or ko or vo
             items.append(kt + ":" + vt)
         return ("{" + ",".join(items) + "}", opaque)
     if isinstance(value, (set, frozenset)):
         if type(value) not in (set, frozenset):
             return ("<opaque:subclass:%s>" % type(value).__qualname__, True)
+        if id(value) in _seen:
+            return ("<cycle>", True)
+        _seen = _seen | {id(value)}
         items = []
         opaque = False
         for item in value:
-            text, sub_opaque = _canon_value(item, depth + 1)
+            text, sub_opaque = _canon_value(item, _seen)
             opaque = opaque or sub_opaque
             items.append(text)
         return ("set(" + ",".join(sorted(items)) + ")", opaque)
@@ -403,6 +446,39 @@ def _module_state_digest(mod):
     return digest, opaque, otypes, ids
 
 
+def _digest_sha256(digest):
+    """Content hash of a name -> canonical-text digest (sorted, stable)."""
+    h = hashlib.sha256()
+    for k in sorted(digest):
+        h.update(k.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(digest[k].encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _loader_origin(mod):
+    """Resolved path the module's LOADER loaded from, or None.
+
+    Cross-checks the self-reported __spec__.origin (LOW wave22,
+    batch19-cycle54): origin binding verifies the CLAIMED path, never
+    that the bytes came from there. A loader whose path disagrees
+    with the spec origin seals as origin-loader-mismatch drift.
+    Documented limit: this still trusts the loader object, which an
+    in-process attacker can also forge -- origin detects
+    path-substitution, never content-substitution (the state binding
+    is the content check).
+    """
+    try:
+        loader = getattr(mod, "__loader__", None)
+        path = getattr(loader, "path", None)
+        if not path or path in ("built-in", "frozen"):
+            return None
+        return str(Path(path).resolve())
+    except Exception:
+        return None
+
+
 def _module_origin(mod):
     """Resolved __spec__.origin of a module, or None when unbound."""
     try:
@@ -425,7 +501,18 @@ def _fresh_module_namespace(path, modname):
     if spec is None or spec.loader is None:
         raise ValueError("no loader for %s" % path)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # The fresh module must be visible in sys.modules under its own
+    # name DURING exec: dataclasses and other decorators resolve
+    # sys.modules[cls.__module__] at class-creation time, and the
+    # baseline eviction in _exec_baseline_guarded removed the live
+    # entry. Its save/restore undoes this insertion (evicted names are
+    # restored to the live objects; never-seen names are dropped).
+    sys.modules[modname] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(modname, None)
+        raise
     return mod
 
 
@@ -435,8 +522,22 @@ def _exec_baseline_guarded(path, modname):
     Executed module-level code can mutate sys.modules (worker.py
     re-execs compute/dispatch.py at import under a private name); the
     audit must not leave that mutation behind.
+
+    HIGH wave22 T5a (batch19-cycle54): the baseline must be
+    independent of live state. `from pipeline.checks import X` at the
+    top of a measured file would otherwise resolve from LIVE
+    sys.modules, laundering a tampered live object into the
+    "pristine" baseline so both sides audit clean. Evict live
+    pipeline.* entries for the duration of the exec: sibling imports
+    then re-load pristine bytes from disk via the normal import
+    system. The save/restore below undoes the eviction (evicted keys
+    are in `before`; pristine re-imports are new keys and are
+    dropped).
     """
     before = dict(sys.modules)
+    for key in list(sys.modules):
+        if key == "pipeline" or key.startswith("pipeline.") or key == modname:
+            del sys.modules[key]
     try:
         return _fresh_module_namespace(path, modname)
     finally:
@@ -510,6 +611,14 @@ def _audit_live_modules(pdir=None, seal_digests=None):
                     "origin-mismatch:%s loaded-from=%s measured=%s"
                     % (name, origin, expected))
                 continue
+            # LOW wave22 (batch19-cycle54): cross-check the self-reported
+            # origin against the loader's path -- they must agree.
+            loader_origin = _loader_origin(mod)
+            if (origin is not None and loader_origin is not None
+                    and loader_origin != origin):
+                result["drift"].append(
+                    "origin-loader-mismatch:%s spec-origin=%s loader-path=%s"
+                    % (name, origin, loader_origin))
             # Canonical fresh name for pipeline/ files so relative
             # imports resolve even on bare-import entry points.
             rel = measured[expected]

@@ -79,6 +79,8 @@ try:
         _audit_live_modules,
         _code_ref_files,
         _diff_code_ref_digests,
+        _digest_sha256,
+        _module_state_digest,
         _snapshot_import_time_digests,
     )
 except ImportError:
@@ -86,6 +88,8 @@ except ImportError:
         _audit_live_modules,
         _code_ref_files,
         _diff_code_ref_digests,
+        _digest_sha256,
+        _module_state_digest,
         _snapshot_import_time_digests,
     )
     _IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
@@ -1931,10 +1935,37 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
                                if k != "drift"}
     ref["module_object_drift"] = module_object_drift
     ref["module_object_audit"] = module_object_audit
-    # Honest attestation statement (wave20 2026-10-10): the receipt
-    # attests the measured files' bytes on disk at import and at seal,
-    # AND the live sys.modules objects bound to those files at seal.
-    # It does not attest bare "code that ran" without the object audit.
+    # HIGH wave22 T4a structural (batch19-cycle54): restore-shaped
+    # discontinuity detection. Snapshot live object identities for
+    # comparable names at run start; _refresh_seal_time_audit flags
+    # names whose canon is unchanged but whose identity changed -- the
+    # object was rebound mid-run to a canon-identical copy (tamper ->
+    # re-exec pristine -> restore). Restoring the IDENTICAL original
+    # object stays invisible: the seal attests state at seal, never
+    # the code that executed during the run.
+    module_object_start = None
+    if module_object_audit is not None:
+        start = {}
+        for modname in audit["audited"]:
+            mod = sys.modules.get(modname)
+            if mod is None:
+                continue
+            try:
+                d, _, _, ids = _module_state_digest(mod)
+            except Exception:
+                continue
+            start[modname] = {"digest_sha256": _digest_sha256(d),
+                              "ids": ids}
+        module_object_start = start
+    ref["module_object_start"] = module_object_start
+    # Honest attestation statement (wave20 2026-10-10, reworded wave22
+    # batch19-cycle54): the receipt attests the measured files' bytes
+    # on disk at import and at seal, AND the live sys.modules objects
+    # bound to those files AT SEAL TIME. It does NOT attest the code
+    # that executed during the run: a tamper -> execute -> restore
+    # cycle between audits is invisible by construction. The mid-run
+    # tripwire and the identity-discontinuity check narrow the window;
+    # they do not close it.
     if module_object_audit is None:
         ref["attests"] = ("measured files' bytes on disk at import and "
                           "at seal (live module objects not audited: "
@@ -1942,9 +1973,12 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     else:
         ref["attests"] = ("measured files' bytes on disk at import and "
                           "at seal, and the live sys.modules objects "
-                          "bound to those files at seal (origin binding "
-                          "+ canonical state digest vs fresh exec of "
-                          "disk bytes)")
+                          "bound to those files AT SEAL TIME (origin "
+                          "binding + canonical state digest vs fresh exec "
+                          "of disk bytes). Does NOT attest the code that "
+                          "executed during the run: tamper->execute->"
+                          "restore between audits is invisible by "
+                          "construction (see DRIVER.md).")
     return ref
 
 
@@ -1970,10 +2004,69 @@ def _refresh_seal_time_audit(pipeline_code_ref, pdir=None):
     pipeline_code_ref["module_object_drift"] = audit["drift"]
     pipeline_code_ref["module_object_audit"] = {
         k: v for k, v in audit.items() if k != "drift"}
+    # HIGH wave22 T4a structural (batch19-cycle54): flag restore-shaped
+    # discontinuities -- canon identical to the run-start snapshot but
+    # object identity changed means the name was rebound mid-run to a
+    # canon-identical copy. (Canon CHANGED is the audit's own
+    # object-drift; restoring the IDENTICAL original object stays
+    # invisible by construction.)
+    start = (pipeline_code_ref.get("module_object_start") or {})
+    for modname, snap in start.items():
+        mod = sys.modules.get(modname)
+        if mod is None:
+            continue
+        try:
+            d, _, _, ids = _module_state_digest(mod)
+        except Exception:
+            continue
+        if _digest_sha256(d) != snap.get("digest_sha256"):
+            continue
+        for attr, iid in (snap.get("ids") or {}).items():
+            if attr in d and ids.get(attr) != iid:
+                audit["drift"].append(
+                    "object-identity-changed:%s.%s" % (modname, attr))
+    audit["drift"] = sorted(set(audit["drift"]))[:64]
+    pipeline_code_ref["module_object_drift"] = audit["drift"]
     pipeline_code_ref["attests"] = (
         "measured files' bytes on disk at import and at seal, and the "
-        "live sys.modules objects bound to those files at seal (origin "
-        "binding + canonical state digest vs fresh exec of disk bytes)")
+        "live sys.modules objects bound to those files AT SEAL TIME "
+        "(origin binding + canonical state digest vs fresh exec of disk "
+        "bytes). Does NOT attest the code that executed during the run: "
+        "tamper->execute->restore between audits is invisible by "
+        "construction (see DRIVER.md).")
+
+
+def _midrun_object_tripwire(pipeline_code_ref):
+    """One-shot mid-dispatch live-digest recheck (HIGH wave22 T4a,
+    batch19-cycle54).
+
+    The seal-time audit is point-in-time; this narrows the
+    tamper->execute->restore window by re-verifying the cheap half
+    (live-side digest vs the run-start snapshot, no fresh exec) once
+    at the dispatch midpoint. Un-restored mid-run tampering seals as
+    midrun-object-drift and fails the run through the existing gate.
+    A tamper->restore cycle fully inside one half still evades --
+    documented in `attests`. Never raises; the seal-time audit is the
+    backstop.
+    """
+    if not isinstance(pipeline_code_ref, dict):
+        return
+    start = pipeline_code_ref.get("module_object_start") or {}
+    if not start:
+        return
+    drift = []
+    for modname, snap in start.items():
+        mod = sys.modules.get(modname)
+        if mod is None:
+            continue
+        try:
+            live_digest, _, _, _ = _module_state_digest(mod)
+        except Exception:
+            continue
+        if _digest_sha256(live_digest) != snap.get("digest_sha256"):
+            drift.append("midrun-object-drift:%s" % modname)
+    if drift:
+        pipeline_code_ref["midrun_object_drift"] = sorted(set(drift))[:64]
 
 
 def _rpm_state_sha256(pdir=None) -> str | None:
@@ -2119,6 +2212,10 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     t2_texts: dict = {}       # bundle_id -> (text, "pass"/"fail")
     attempts_made: dict = {}
     aborted = False
+    # HIGH wave22 T4a structural (batch19-cycle54): mid-run tripwire
+    # state -- one live-digest recheck at the dispatch midpoint.
+    midrun_checked = False
+    total_allocs = len(allocs)
 
     def record_attempt(task_id, tier, n, record) -> dict:
         receipt = dict(record.receipt or {})
@@ -2164,6 +2261,16 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                     "units_dispatched_before_kill": len(attempts),
                 })
                 break
+            # HIGH wave22 T4a structural (batch19-cycle54): mid-run
+            # tripwire -- re-verify the live-side digest against the
+            # run-start snapshot once at the dispatch midpoint. Catches
+            # mid-run tampering that has not yet been restored; a
+            # tamper->restore cycle fully inside one half still evades
+            # (documented in `attests`).
+            if (not midrun_checked and total_allocs > 1
+                    and len(attempts) >= (total_allocs + 1) // 2):
+                midrun_checked = True
+                _midrun_object_tripwire(pipeline_code_ref)
             # schedule_order indexes inter-bundle deps from the allocations
             # it is given: pass the FULL batch (completed units stay in the
             # index via terminal), then filter to not-yet-run units.
@@ -2534,6 +2641,11 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # machinery; the itemized lists stay separate for diagnosis.
     code_ref_drifted = code_ref_drifted or bool(
         (pipeline_code_ref or {}).get("module_object_drift"))
+    # HIGH wave22 T4a structural (batch19-cycle54): the mid-run
+    # tripwire joins the same gate -- un-restored mid-run tampering
+    # fails the run.
+    code_ref_drifted = code_ref_drifted or bool(
+        (pipeline_code_ref or {}).get("midrun_object_drift"))
     # LOW rpm-state staleness (wave13 2026-10-10): the token bucket is
     # live -- seal the end-of-run hash alongside the start hash so the
     # receipt does not attest a state that no longer holds.

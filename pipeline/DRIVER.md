@@ -409,9 +409,33 @@ mid-edit). Two rules:
    regexes by pattern+flags, plain data by canonical repr -- must
    match a fresh exec of the disk bytes; values that cannot be
    compared, e.g. locks and runtime singletons, are recorded as
-   opaque, never drift) and an explicit `attests` statement: disk
-   bytes at import and seal PLUS the live sys.modules objects bound
-   to those files at seal. Non-empty module_object_drift fails the
-   run through the same gate (disk list and object list stay separate
-   for diagnosis; `code_ref_drifted` is their OR). Residual: a name
-   opaque on both sides is not compared.
+   opaque with a type tag) and an explicit `attests` statement.
+   HIGH wave22 (batch19, cycles 52-54) hardened the audit against
+   twelve bypasses: (1) dry-run now refreshes the seal-time audit
+   just before its gate (it previously never did); (2) functions are
+   fingerprinted over the whole `__wrapped__` chain outermost-first
+   (a wrapper no longer fingerprints as the original);
+   (3) `__defaults__`/`__kwdefaults__` and closure cell contents join
+   the fingerprint; (4) container/scalar dispatch is exact-type -- any
+   subclass (dict with honest `items()` but lying `get()`) is opaque,
+   never silently comparable; (5) both-sides-opaque names compare
+   type tags (`datetime` -> lying subclass drifts); (6) one-side-opaque
+   is drift (C-builtin swap) and added opaque names seal as
+   `object-added` -- only the allow-listed lazy-init `None` -> object
+   transition (allocate._default_coordinator) seals as a note;
+   (7) the depth cap is gone (it was a smuggling boundary) -- cycles
+   are detected by identity along the path; (8) origin is cross-checked
+   against the loader's path; (9) the fresh-exec baseline evicts live
+   `pipeline.*` entries so sibling imports re-load pristine bytes from
+   disk instead of inheriting live tampering. STRUCTURAL (HIGH wave22
+   T4a): the audit is point-in-time -- `attests` now says AT SEAL TIME
+   and explicitly does NOT attest the code that executed during the
+   run, because a tamper -> execute -> restore cycle between audits is
+   invisible by construction. Two tripwires narrow the window: a
+   mid-dispatch live-digest recheck (`midrun-object-drift` joins the
+   gate) and run-start object identities compared at seal
+   (`object-identity-changed` catches tamper -> re-exec pristine ->
+   restore; restoring the IDENTICAL original object stays invisible).
+   Residuals: co_firstlineno excluded; origin detects
+   path-substitution, never content-substitution; J-019 malicious
+   measurer stands.

@@ -23,6 +23,8 @@ from .code_snapshot import (
     _audit_live_modules,
     _code_ref_files,
     _diff_code_ref_digests,
+    _digest_sha256,
+    _module_state_digest,
     _snapshot_import_time_digests,
 )
 
@@ -43,5 +45,7 @@ __all__ = [
     "_audit_live_modules",
     "_code_ref_files",
     "_diff_code_ref_digests",
+    "_digest_sha256",
+    "_module_state_digest",
     "_snapshot_import_time_digests",
 ]
