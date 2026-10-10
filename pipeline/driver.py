@@ -1135,14 +1135,29 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
         # supply known_refs (older callers), the check keeps
         # presence-only semantics -- never break the pure check.
         #
-        # MEDIUM self-citation (wave13 2026-10-10): the per-unit set is
-        # the unit's OWN identity IDs -- they resolve citations but are
-        # evidence of nothing. The check requires at least one NON-SELF
-        # citation for verification claims; self-only citations fail as
-        # verification_without_evidence. self_refs names the identity
-        # subset explicitly so the check can distinguish it (future:
-        # evidence refs the unit legitimately read go in known_refs but
-        # not in self_refs).
+        # MEDIUM self-citation (wave13 2026-10-10, reworked wave15):
+        # the per-unit set is the unit's OWN identity IDs -- they resolve
+        # citations but are evidence of nothing. The check requires at
+        # least one NON-SELF citation for verification claims; self-only
+        # citations fail as verification_without_evidence. self_refs
+        # names the identity subset explicitly so the check can
+        # distinguish it.
+        #
+        # BY DESIGN (wave15 2026-10-10): for T3, known_refs ==
+        # self_refs == the unit's own identity IDs, and nothing else.
+        # A T3 unit holds no evidence refs -- it never legitimately
+        # reads another unit's artifact (that is T1's job via
+        # t3_artifact_texts) -- so a STRONG verification claim from a
+        # T3 unit ALWAYS fails the check as
+        # verification_without_evidence. This is the honest answer, not
+        # a bug: the self/non-self distinction is satisfiable in the
+        # mechanism (a tier that is genuinely given evidence refs --
+        # e.g. T1 receiving artifact texts with their hashes -- passes
+        # with a real non-self citation), but for T3 the empty
+        # non-self set is correct. Strong claims with generic
+        # vocabulary and zero ID-shaped tokens ("see the artifact_ref
+        # and receipt_digest") also fail -- bare words were never
+        # evidence (wave15 no-ID bypass).
         _known_refs: set = set()
         _env = alloc.get("assignment") or {}
         for _k in ("attempt_id", "task_id", "envelope_id",

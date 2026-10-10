@@ -84,11 +84,18 @@ def test_c18_no_known_refs_presence_only():
 
 
 def test_c18_generic_vocab_not_resolved():
-    """Bare words (artifact_ref) are not ID-shaped: presence only."""
+    """Bare words (artifact_ref) are not ID-shaped: no citation at all.
+
+    MEDIUM no-ID bypass (wave15 2026-10-10): the old code treated bare
+    words as "cited" via _RE_HASH_REF, so a strong claim with generic
+    vocabulary and zero ID-shaped tokens passed. Bare words were never
+    evidence: the claim now fails closed as verification_without_evidence.
+    """
     r = _unit("Independently verified; see artifact_ref for the revenue "
               "figures, which are correct and complete.",
               known_refs=_KNOWN)
-    assert r.passed is True, r.measured
+    assert r.passed is False, r.measured
+    assert r.measured.get("verification_without_evidence") is True
     assert r.measured.get("citation_ids") == []
 
 

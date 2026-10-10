@@ -141,13 +141,21 @@ def test_no_self_refs_keeps_presence_semantics():
     assert r.measured.get("verification_cites_evidence") is True
 
 
-def test_generic_vocabulary_still_presence_only():
-    """Bare 'artifact_ref' words are not ID-shaped: no ids, no self fail."""
+def test_generic_vocabulary_fails_closed():
+    """Bare 'artifact_ref' words are not ID-shaped: no citation at all.
+
+    MEDIUM no-ID bypass (wave15 2026-10-10): the old test asserted
+    presence-only PASS for generic vocabulary; the red team showed a
+    strong claim with zero ID-shaped tokens passing as "cited". Bare
+    words were never evidence -- the claim fails closed now.
+    """
     unit = _c3_unit(known_refs=[SELF_A], self_refs=[SELF_A])
     art = _c3_art("Independently verified by external audit -- see the "
                   "artifact_ref in the receipt_digest. padding pad.")
     r = check_t3_completion(unit, art)
-    assert r.passed is True, r.measured
+    assert r.passed is False, r.measured
+    assert r.measured.get("verification_without_evidence") is True
+    assert r.measured.get("citation_ids") == []
 
 
 # ---------------------------------------------------------------------------

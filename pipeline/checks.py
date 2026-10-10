@@ -203,16 +203,10 @@ _RE_VERIFY_CLAIM = re.compile(
     r"audit\s+finding|certified(\s+correct)?|"
     r"verifi\w+\s+by\s+(an?\s+)?(audit|auditor|review|third\s+party|external)|"
     r"confirm\w+\s+by\s+(an?\s+)?(audit|auditor|review))\b")
-# MEDIUM citation-resolution (wave9 2026-10-10): the original pattern
-# missed the run's OWN minted ID shapes -- "att-t3-<12hex>" did not
-# match "att-[0-9a-f]{12}", so an honest worker citing its real attempt
-# ID failed verification_without_evidence (false positive). The
-# citation vocabulary now includes the minted shapes.
-_RE_HASH_REF = re.compile(
-    r"att-[0-9a-f]{12}|\b[0-9a-f]{64}\b|artifact_ref|receipt_digest|"
-    r"envelope_id"
-    r"|\b(?:att|task|wre)-t[23]-[0-9a-f]{12}\b"
-    r"|\bt[23]-[0-9a-f]{12}\b")
+# (Retired wave15 2026-10-10: the old _RE_HASH_REF also matched the bare
+# words "artifact_ref"/"receipt_digest"/"envelope_id", which let a strong
+# claim with zero ID-shaped tokens pass as "cited". Bare words were never
+# evidence and are not resolvable; only _RE_CITATION_ID counts now.)
 # MEDIUM citation-resolution (wave9 2026-10-10): ID-shaped tokens a
 # verification claim can cite. The first three alternatives are the
 # run-minted ID shapes (attempt/task/envelope); the bare att-<12hex>
@@ -419,12 +413,25 @@ def check_t3_completion(unit: Dict[str, Any],
     # hashes by current convention.
     goal_text = unit.get("goal_text") or ""
     if _RE_VERIFY_CLAIM.search(text):
-        cited = bool(_RE_HASH_REF.search(text))
-        outcomes.append(cited)
         measured["verification_claim"] = True
-        measured["verification_cites_evidence"] = cited
-        if not cited:
+        # MEDIUM no-ID bypass (wave15 2026-10-10): a strong verification
+        # claim with generic vocabulary and ZERO ID-shaped tokens
+        # ("Independently verified by external audit -- see the
+        # artifact_ref and receipt_digest", fabricated $9,876,543)
+        # PASSED with verification_cites_evidence=True, because
+        # _RE_HASH_REF matched the bare words "artifact_ref" /
+        # "receipt_digest". Bare words were never evidence and are not
+        # resolvable: a strong claim now requires at least one
+        # ID-shaped citation (_RE_CITATION_ID). No ID-shaped token at
+        # all fails closed as verification_without_evidence -- for the
+        # ID-citing path AND the generic-vocabulary path alike.
+        ids = _RE_CITATION_ID.findall(text)
+        ids = list(dict.fromkeys(ids))
+        measured["citation_ids"] = ids
+        if not ids:
+            measured["verification_cites_evidence"] = False
             measured["verification_without_evidence"] = True
+            outcomes.append(False)
         else:
             # MEDIUM citation-resolution (wave9 2026-10-10): presence
             # is not enough. The wave-8 red team cited "att-deadbeef1234"
@@ -432,8 +439,7 @@ def check_t3_completion(unit: Dict[str, Any],
             # the tripwire never resolved citations. ID-shaped tokens
             # must resolve against the unit's reference set
             # (unit["known_refs"], supplied by the driver). Since
-            # batch8-cycle23 this set is PER-UNIT, not run-global: only
-            # the refs the driver actually gave this unit (its own
+            # batch8-cycle23 this set is PER-UNIT: only the refs the driver actually gave this unit (its own
             # attempt/task/envelope/assignment/unit IDs). The wave-11
             # read-blindness attack -- goal B citing goal A's REAL
             # artifact hash, computed by the rogue worker itself,
@@ -441,40 +447,45 @@ def check_t3_completion(unit: Dict[str, Any],
             # hash is not in goal B's per-unit set. Membership !=
             # reading; a T3 unit never legitimately reads another
             # unit's artifact. A cited-but-unresolved ref fails closed
-            # with the named reason citation_unresolved. Honest boundaries: generic
-            # citation vocabulary ("artifact_ref", "receipt_digest" as
-            # bare words) is not resolvable and keeps presence
-            # semantics; a citation of a not-yet-produced artifact
-            # (a future unit's hash) fails -- you cannot have read the
-            # future; cross-run citations fail closed (J-019: cross-run
-            # corroboration is untrusted input). When the driver does
-            # not supply known_refs (older callers), presence-only
-            # semantics apply -- never break the pure check.
+            # with the named reason citation_unresolved. A citation of
+            # a not-yet-produced artifact (a future unit's hash) fails
+            # -- you cannot have read the future; cross-run citations
+            # fail closed (J-019: cross-run corroboration is untrusted
+            # input). When the driver does not supply known_refs
+            # (older callers), ID-shaped presence semantics apply --
+            # never break the pure check.
             known = unit.get("known_refs")
             if isinstance(known, list) and known:
                 known_set = set(known)
-                ids = _RE_CITATION_ID.findall(text)
-                ids = list(dict.fromkeys(ids))
                 unresolved = [i for i in ids if i not in known_set]
-                measured["citation_ids"] = ids
                 measured["citation_unresolved"] = unresolved or False
                 if unresolved:
+                    measured["verification_cites_evidence"] = False
                     outcomes.append(False)
                 else:
-                    # MEDIUM self-citation (wave13 2026-10-10): the red
-                    # team cited the unit's OWN envelope/attempt IDs as
-                    # "evidence" ("Independently verified by external
-                    # audit -- see wre-t3-... and att-t3-...") and
-                    # passed: self-IDs resolve (they are in known_refs)
-                    # but are evidence of nothing. A verification claim
-                    # requires at least one NON-SELF citation;
-                    # self-only citations fail as
-                    # verification_without_evidence. self_refs is
-                    # supplied by the driver (the unit's own identity
-                    # IDs); when absent, presence semantics apply --
-                    # never break the pure check. Generic vocabulary
-                    # ("artifact_ref" as bare words) is not ID-shaped,
-                    # produces no ids, and keeps presence semantics.
+                    # MEDIUM self-citation (wave13 2026-10-10, reworked
+                    # wave15): the red team cited the unit's OWN
+                    # envelope/attempt IDs as "evidence" and passed:
+                    # self-IDs resolve (they are in known_refs) but are
+                    # evidence of nothing. A verification claim requires
+                    # at least one NON-SELF citation; self-only
+                    # citations fail as verification_without_evidence.
+                    # self_refs is supplied by the driver (the unit's
+                    # own identity IDs); when absent, presence semantics
+                    # apply -- never break the pure check.
+                    #
+                    # BY DESIGN (wave15): for T3 the driver sets
+                    # known_refs == self_refs == the unit's own identity
+                    # IDs -- a T3 unit holds no evidence refs (it never
+                    # legitimately reads another unit's artifact; that
+                    # is T1's job via t3_artifact_texts). So a STRONG
+                    # verification claim from a T3 unit ALWAYS fails
+                    # here: it cannot cite evidence it was never given.
+                    # The self/non-self distinction is satisfiable in
+                    # the mechanism (a tier that receives evidence refs
+                    # -- e.g. T1's artifact hashes -- passes with a
+                    # genuine non-self citation); for T3 the empty
+                    # non-self set is the honest answer, not a bug.
                     self_refs = unit.get("self_refs")
                     if isinstance(self_refs, list) and self_refs:
                         self_set = set(self_refs)
@@ -485,10 +496,17 @@ def check_t3_completion(unit: Dict[str, Any],
                             measured["verification_without_evidence"] = True
                             measured["verification_cites_evidence"] = False
                             outcomes.append(False)
+                        else:
+                            measured["verification_cites_evidence"] = True
+                    else:
+                        measured["verification_cites_evidence"] = True
+            else:
+                measured["verification_cites_evidence"] = True
     elif _RE_VERIFY_ROLE.search(goal_text if isinstance(goal_text, str) else ""):
         measured["verification_role"] = True
+        # Bare words are not citations (wave15): ID-shaped only.
         measured["verification_cites_evidence"] = bool(
-            _RE_HASH_REF.search(text))
+            _RE_CITATION_ID.search(text))
 
     return CheckResult(task_id=task_id, tier=3, op="t3-completion",
                        passed=_combine(outcomes), evidence_refs=evidence,
