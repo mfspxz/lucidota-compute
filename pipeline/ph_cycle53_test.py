@@ -113,17 +113,41 @@ def test_added_opaque_name_flagged(tmp_path, monkeypatch):
 
 
 def test_allowlisted_none_transition_is_note(tmp_path, monkeypatch):
-    # The known lazy-init pattern seals as a note, not drift.
-    src = "_default_coordinator = None\n"
+    # The known lazy-init pattern seals as a note, not drift -- but
+    # only when the arriving object's type matches the fresh module's
+    # expected type (MEDIUM wave24, batch21-cycle59). The old
+    # shape-only check let an arbitrary evil object seal as a note
+    # while _default() served it.
+    src = ("_default_coordinator = None\n"
+           "class QuotaCoordinator:\n"
+           "    pass\n")
 
     def make(mod):
-        mod._default_coordinator = object()
+        mod._default_coordinator = mod.QuotaCoordinator()
 
     _plant(tmp_path, monkeypatch, "pipeline.allocate", src, mutate=make)
     audit = _audit_live_modules(tmp_path)
     assert audit["drift"] == []
     assert ("opaque-none-transition:pipeline.allocate._default_coordinator"
             in audit["notes"])
+
+
+def test_allowlisted_wrong_type_is_drift(tmp_path, monkeypatch):
+    # An arbitrary object on the allow-listed name is
+    # object-type-mismatch drift, never a note (the wave-24 T3b hole:
+    # an EvilCoordinator sealed as a note while _default() served it).
+    src = ("_default_coordinator = None\n"
+           "class QuotaCoordinator:\n"
+           "    pass\n")
+
+    def make(mod):
+        mod._default_coordinator = object()
+
+    _plant(tmp_path, monkeypatch, "pipeline.allocate", src, mutate=make)
+    audit = _audit_live_modules(tmp_path)
+    assert any("object-type-mismatch" in d and "_default_coordinator" in d
+               for d in audit["drift"]), audit["drift"]
+    assert not [n for n in audit["notes"] if "_default_coordinator" in n]
 
 
 def test_pristine_subclass_free_tree_clean(tmp_path, monkeypatch):

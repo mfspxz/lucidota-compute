@@ -160,5 +160,11 @@ def test_refresh_catches_midrun_patch(monkeypatch):
     monkeypatch.setattr(checks, "_CONFUSABLE_SKELETON", {})
     ref = {}
     driver._refresh_seal_time_audit(ref)
-    assert ref["module_object_drift"] == [
-        "object-drift:pipeline.checks._CONFUSABLE_SKELETON"]
+    # MEDIUM wave24 (batch21-cycle58): the tampered global is flagged,
+    # and so is every function whose __globals__ binding changed --
+    # the function canon now fingerprints the namespace it executes
+    # against, so the knock-on drift is honest, not noise.
+    assert ("object-drift:pipeline.checks._CONFUSABLE_SKELETON"
+            in ref["module_object_drift"])
+    assert ("object-drift:pipeline.checks.confusable_skeleton"
+            in ref["module_object_drift"])

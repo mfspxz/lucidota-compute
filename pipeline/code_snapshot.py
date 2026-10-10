@@ -927,10 +927,19 @@ def _audit_live_modules(pdir=None, seal_digests=None):
                         live_val = (getattr(mod, "__dict__", None)
                                     or {}).get(attr)
                         try:
-                            lt_canon, _ = _canon_value(type(live_val))
-                            ft_canon, _ = _canon_value(
-                                getattr(fresh, expected))
-                            type_ok = lt_canon == ft_canon
+                            live_t = type(live_val)
+                            exp_t = getattr(fresh, expected)
+                            lt_canon, _ = _canon_value(live_t)
+                            ft_canon, _ = _canon_value(exp_t)
+                            # Both must hold: canon alone is insufficient
+                            # (an empty class canons identically to
+                            # `object`), and the name alone is
+                            # insufficient (__qualname__ is forgeable) --
+                            # together they bind the expected type.
+                            type_ok = (
+                                lt_canon == ft_canon
+                                and getattr(live_t, "__qualname__", None)
+                                == expected)
                         except Exception:
                             type_ok = False
                         if type_ok:
