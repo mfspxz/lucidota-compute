@@ -47,6 +47,107 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+
+# ---------------------------------------------------------------------------
+# Code-identity snapshot machinery (moved to the top: see note below)
+# ---------------------------------------------------------------------------
+def _code_ref_files(pdir: Path) -> list:
+    """Files whose bytes determine run behavior (MEDIUM wave9 2026-10-10).
+
+    Returns [(rel_path, Path)] with rel_path relative to the compute
+    dir. pipeline/*.py is the dispatch/check/worker core; three
+    compute-level locations are loaded by path at runtime and were
+    invisible to the v1 hash: compute/dispatch.py (the supervision
+    protocol worker.py execs at import), compute/envelope.py (the
+    receipt envelope pipeline/dispatch.py loads by path), and
+    compute/adapters/*.py (the provider-boundary modules
+    live_adapters.py loads). pipeline/confusables.txt (the vendored
+    UTS-39 table driving denylist/flag matching) is hashed with the
+    code as of pipeline-tree/3.
+    """
+    cdir = pdir.parent
+    out = []
+    for f in sorted(pdir.glob("*.py")):
+        out.append(("pipeline/" + f.name, f))
+    cft = pdir / "confusables.txt"
+    if cft.is_file():
+        # MEDIUM wave12 / batch9-cycle26: the vendored UTS-39 table
+        # determines denylist/flag matching behavior -- a swapped table
+        # changes what the pipeline refuses. Hashed with the code.
+        out.append(("pipeline/confusables.txt", cft))
+    for name in ("dispatch.py", "envelope.py"):
+        f = cdir / name
+        if f.is_file():
+            out.append((name, f))
+    adir = cdir / "adapters"
+    if adir.is_dir():
+        for f in sorted(adir.glob("*.py")):
+            out.append(("adapters/" + f.name, f))
+    return out
+
+
+def _snapshot_import_time_digests(pdir=None) -> dict:
+    """Capture {rel: sha256} of the measured files at import time.
+
+    MEDIUM import-vs-seal TOCTOU (wave14 2026-10-10): _pipeline_code_ref
+    hashes file bytes at SEAL time, but Python loads modules at IMPORT
+    time -- and MUST run before any measured import (first lines of
+    driver.py). A swap-restore around the victim's import (neuter a measured
+    file, let the victim import, restore the pristine bytes) left the
+    seal-time tree hash pristine while the operative code was tampered
+    -- the receipt attested a tree that never ran. This snapshot is
+    taken at driver import (the earliest moment the driver can observe
+    the tree); _pipeline_code_ref seals it ALONGSIDE the seal-time
+    digests, and any import-time vs seal-time mismatch is sealed as
+    code_ref_drift evidence. Closes the third-party swap-restore class
+    for all measured files. Does NOT close the malicious-measurer case
+    (J-019 boundary stands): the snapshot code itself runs at import
+    and could be tampered pre-import -- but then the seal-time hash
+    also differs from any honest baseline, so the tamper remains
+    distinguishable, just not self-flagged.
+    """
+    pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
+    digests: dict[str, str] = {}
+    for rel, f in _code_ref_files(pdir):
+        try:
+            digests[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return {"pdir": str(pdir.resolve()), "digests": digests}
+
+
+# Import-time snapshot: the earliest observable tree state. Taken on
+# the FIRST lines of driver.py, BEFORE any measured import below
+# (MEDIUM wave16 2026-10-10, batch13: the batch-11 snapshot sat ~1300
+# lines after the measured-import block, so a swap-restore around the
+# victim's import defeated it 4/5 -- the snapshot must precede every
+# measured import to close the class). Compared against seal-time
+# bytes in _pipeline_code_ref (below). Only meaningful when the sealed
+# run used this same tree (pdir match); otherwise the import-time
+# fields seal as None (honest unknown, not false-clean). Residual:
+# entry points that import measured modules before importing driver
+# (e.g. worker-first flows) snapshot later -- documented boundary.
+_IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
+
+
+def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
+    """Rels whose bytes changed between import and seal.
+
+    Returns sorted ["changed:<rel>", "added:<rel>", "removed:<rel>"].
+    Empty list = no drift. Pure function, unit-testable.
+    """
+    drift: list[str] = []
+    for rel, sd in seal_digests.items():
+        id_ = import_digests.get(rel)
+        if id_ is None:
+            drift.append(f"added:{rel}")
+        elif id_ != sd:
+            drift.append(f"changed:{rel}")
+    for rel in import_digests:
+        if rel not in seal_digests:
+            drift.append(f"removed:{rel}")
+    return sorted(drift)
+
 try:  # `python3 -m pipeline.driver` from ~/workspace/compute
     from pipeline import allocate, checks, partition, workorder
     from pipeline import driver_dispatch, driver_guards
@@ -1313,97 +1414,6 @@ def _sleep_kill_aware(sleep_fn, total_s: float, step_s: float = 1.0) -> bool:
         sleep_fn(step)
         remaining -= step
     return True
-
-
-def _code_ref_files(pdir: Path) -> list:
-    """Files whose bytes determine run behavior (MEDIUM wave9 2026-10-10).
-
-    Returns [(rel_path, Path)] with rel_path relative to the compute
-    dir. pipeline/*.py is the dispatch/check/worker core; three
-    compute-level locations are loaded by path at runtime and were
-    invisible to the v1 hash: compute/dispatch.py (the supervision
-    protocol worker.py execs at import), compute/envelope.py (the
-    receipt envelope pipeline/dispatch.py loads by path), and
-    compute/adapters/*.py (the provider-boundary modules
-    live_adapters.py loads). pipeline/confusables.txt (the vendored
-    UTS-39 table driving denylist/flag matching) is hashed with the
-    code as of pipeline-tree/3.
-    """
-    cdir = pdir.parent
-    out = []
-    for f in sorted(pdir.glob("*.py")):
-        out.append(("pipeline/" + f.name, f))
-    cft = pdir / "confusables.txt"
-    if cft.is_file():
-        # MEDIUM wave12 / batch9-cycle26: the vendored UTS-39 table
-        # determines denylist/flag matching behavior -- a swapped table
-        # changes what the pipeline refuses. Hashed with the code.
-        out.append(("pipeline/confusables.txt", cft))
-    for name in ("dispatch.py", "envelope.py"):
-        f = cdir / name
-        if f.is_file():
-            out.append((name, f))
-    adir = cdir / "adapters"
-    if adir.is_dir():
-        for f in sorted(adir.glob("*.py")):
-            out.append(("adapters/" + f.name, f))
-    return out
-
-
-def _snapshot_import_time_digests(pdir=None) -> dict:
-    """Capture {rel: sha256} of the measured files at import time.
-
-    MEDIUM import-vs-seal TOCTOU (wave14 2026-10-10): _pipeline_code_ref
-    hashes file bytes at SEAL time, but Python loads modules at IMPORT
-    time. A swap-restore around the victim's import (neuter a measured
-    file, let the victim import, restore the pristine bytes) left the
-    seal-time tree hash pristine while the operative code was tampered
-    -- the receipt attested a tree that never ran. This snapshot is
-    taken at driver import (the earliest moment the driver can observe
-    the tree); _pipeline_code_ref seals it ALONGSIDE the seal-time
-    digests, and any import-time vs seal-time mismatch is sealed as
-    code_ref_drift evidence. Closes the third-party swap-restore class
-    for all measured files. Does NOT close the malicious-measurer case
-    (J-019 boundary stands): the snapshot code itself runs at import
-    and could be tampered pre-import -- but then the seal-time hash
-    also differs from any honest baseline, so the tamper remains
-    distinguishable, just not self-flagged.
-    """
-    pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
-    digests: dict[str, str] = {}
-    for rel, f in _code_ref_files(pdir):
-        try:
-            digests[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
-        except OSError:
-            continue
-    return {"pdir": str(pdir.resolve()), "digests": digests}
-
-
-# Import-time snapshot: the earliest observable tree state. Taken once
-# at driver import, compared against seal-time bytes in
-# _pipeline_code_ref (below). Only meaningful when the sealed run used
-# this same tree (pdir match); otherwise the import-time fields seal
-# as None (honest unknown, not false-clean).
-_IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
-
-
-def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
-    """Rels whose bytes changed between import and seal.
-
-    Returns sorted ["changed:<rel>", "added:<rel>", "removed:<rel>"].
-    Empty list = no drift. Pure function, unit-testable.
-    """
-    drift: list[str] = []
-    for rel, sd in seal_digests.items():
-        id_ = import_digests.get(rel)
-        if id_ is None:
-            drift.append(f"added:{rel}")
-        elif id_ != sd:
-            drift.append(f"changed:{rel}")
-    for rel in import_digests:
-        if rel not in seal_digests:
-            drift.append(f"removed:{rel}")
-    return sorted(drift)
 
 
 def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
