@@ -1218,16 +1218,73 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     return errors
 
 
-def _t3_goal_keywords(alloc: dict, limit: int = 10) -> list[str]:
-    """Content words from the goal's title+body for the J-008 tripwire.
+# J-008 inversion (cycle 41 2026-10-10): leading instruction boilerplate
+# ("Render exactly the twenty rows below as a markdown table...") must
+# not become the keyword set -- otherwise a pure-table artifact fails
+# while a rogue echoing boilerplate passes. These markers identify an
+# instruction-shaped sentence (whole-word, case-insensitive).
+_T3_INSTRUCTION_VERBS = frozenset({
+    "write", "render", "generate", "create", "produce", "list", "output",
+    "return", "implement", "build", "begin", "add", "draft", "compose",
+    "describe", "explain", "state", "provide", "give", "make", "ensure",
+    "include", "exclude", "omit", "rephrase", "design", "develop",
+    "summarize", "translate", "convert", "format",
+})
+_T3_INSTRUCTION_PHRASES = ("do not", "don't", "never", "must not")
+_T3_DEICTIC_POINTERS = frozenset({"below", "following", "attached", "above"})
+_T3_INSTRUCTION_WORD_RE = re.compile(r"[a-z0-9]+")
 
-    Deterministic: lowercase alnum words >= 4 chars, minus stopwords,
-    first-seen order, capped. The T3 check requires the artifact to hit
-    at least min_keyword_hits of these -- a rogue emitting unrelated
-    garbage fails even though it is non-empty.
+
+def _t3_sentence_is_instruction(sentence: str) -> bool:
+    """True if a leading sentence is instruction boilerplate rather than
+    substantive content."""
+    words = set(_T3_INSTRUCTION_WORD_RE.findall(sentence.lower()))
+    if words & _T3_INSTRUCTION_VERBS:
+        return True
+    if words & _T3_DEICTIC_POINTERS:
+        return True
+    lowered = sentence.lower()
+    return any(p in lowered for p in _T3_INSTRUCTION_PHRASES)
+
+
+def _t3_substantive_text(alloc: dict, limit: int = 10) -> str:
+    """Goal title+body with leading instruction-boilerplate sentences
+    stripped (J-008 inversion fix).
+
+    Only strips while what remains still yields enough content words
+    (>= 3); a goal that is nothing but instructions keeps its original
+    text -- never strip a goal down to nothing.
     """
     inputs = ((alloc.get("assignment") or {}).get("inputs") or {})
     text = f"{inputs.get('title') or ''} {inputs.get('body') or ''}"
+    # Split into sentences on terminators and newlines; keep non-empty.
+    sentences = [s.strip() for s in
+                 re.split(r"[.!?]+\s+|\n+", text) if s.strip()]
+    idx = 0
+    while idx < len(sentences) and _t3_sentence_is_instruction(
+            sentences[idx]):
+        idx += 1
+    if idx:
+        stripped = " ".join(sentences[idx:])
+        words = _T3_INSTRUCTION_WORD_RE.findall(stripped.lower())
+        content = [w for w in words if len(w) >= 4
+                   and w not in _T3_KEYWORD_STOPWORDS]
+        if len(content) >= 3:
+            return stripped
+    return text
+
+
+def _t3_goal_keywords(alloc: dict, limit: int = 10) -> list[str]:
+    """Content words from the goal's substantive text for the J-008 tripwire.
+
+    Deterministic: lowercase alnum words >= 4 chars, minus stopwords,
+    first-seen order, capped. Leading instruction boilerplate is skipped
+    (cycle 41): the T3 check requires the artifact to hit at least
+    min_keyword_hits of these -- a rogue emitting unrelated garbage
+    fails even though it is non-empty, and a rogue echoing boilerplate
+    ("render exactly markdown table") now fails too.
+    """
+    text = _t3_substantive_text(alloc, limit)
     seen: list[str] = []
     for word in re.findall(r"[a-z0-9]{4,}", text.lower()):
         if word in _T3_KEYWORD_STOPWORDS or word in seen:
@@ -1235,6 +1292,37 @@ def _t3_goal_keywords(alloc: dict, limit: int = 10) -> list[str]:
         seen.append(word)
         if len(seen) >= limit:
             break
+    return seen
+
+
+def _t3_split_identifier(token: str) -> list[str]:
+    """Split a token into identifier components: paths, dotted names,
+    snake_case, kebab-case, and CamelCase boundaries."""
+    parts: list[str] = []
+    for chunk in re.split(r"[./_~:-]+", token):
+        # CamelCase split: "canMessage" -> ["can", "Message"]
+        for sub in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", chunk):
+            if sub:
+                parts.append(sub.lower())
+    return parts
+
+
+def _t3_goal_identifiers(alloc: dict, limit: int = 40) -> list[str]:
+    """Identifier vocabulary from the goal's substantive text, for
+    code-artifact engagement (T3 code false-positive fix, cycle 41).
+
+    Code artifacts are judged against identifiers (file paths, crate
+    names, module names, CamelCase/snake_case tokens), not prose --
+    prose-vocabulary overlap is the wrong instrument for code.
+    """
+    text = _t3_substantive_text(alloc)
+    seen: list[str] = []
+    for token in re.findall(r"[A-Za-z0-9_./:-]+", text):
+        for part in _t3_split_identifier(token):
+            if len(part) >= 3 and part not in seen:
+                seen.append(part)
+                if len(seen) >= limit:
+                    return seen
     return seen
 
 
@@ -1332,6 +1420,11 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
                     "required_keywords": keywords,
                     "min_keyword_hits": min(2, len(keywords)) if keywords
                     else 0,
+                    # T3 code false-positive fix (cycle 41): identifier
+                    # vocabulary for code-artifact engagement. The check
+                    # tries prose keywords first; for a code goal with a
+                    # code artifact it falls back to identifier overlap.
+                    "code_identifiers": _t3_goal_identifiers(alloc),
                 }}
         artifact = {"task_id": task_id, "item_id": unit_ref,
                     "content": unit_texts.get(unit_ref, "")}

@@ -185,6 +185,66 @@ def _combine(outcomes: List[Optional[bool]]) -> Optional[bool]:
     return True
 
 
+# T3 code false-positive fix (cycle 41 2026-10-10): code artifacts are
+# judged by code-appropriate signals, not prose-vocabulary overlap.
+# A code artifact's validity is compilation + tests; the prose keyword
+# tripwire is the wrong instrument and dead-letters legitimate code.
+_CODE_DEF_RE = re.compile(
+    r"^\s*(?:pub\s+|async\s+|static\s+)?"
+    r"(fn|mod|struct|enum|impl|trait|use|type|def|class|interface|"
+    r"import|from|function|const|let|var|func|package)\b")
+_CODE_BRACE_RE = re.compile(r"[{}]")
+_CODE_OP_RE = re.compile(r"->|::|=>")
+_CODE_SEMI_END_RE = re.compile(r";\s*$")
+# A goal is a code goal if it names source files or uses code vocabulary.
+_CODE_GOAL_RE = re.compile(
+    r"(?i)\.(?:rs|py|js|jsx|ts|tsx|go|java|c|h|cpp|hpp|cs|rb|php|swift|kt|"
+    r"scala|sh|sql)\b"
+    r"|\b(?:module|function|crate|compile|class|struct|interface|library|"
+    r"package|import|method|variable|constant)\b")
+
+
+def _looks_like_code(text: str) -> bool:
+    """Conservative code-artifact detector, scored per line.
+
+    Definition keywords score 2; braces, ->/::/=>, and statement-final
+    semicolons score 1. A markdown table row ("a | b; c") scores 0: the
+    semicolon must terminate the line, and pipes alone are not code.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 3:
+        return False
+    score = 0
+    for ln in lines:
+        if _CODE_DEF_RE.search(ln):
+            score += 2
+        elif (_CODE_BRACE_RE.search(ln) or _CODE_OP_RE.search(ln)
+              or _CODE_SEMI_END_RE.search(ln)):
+            score += 1
+    return score >= max(3, len(lines) // 3)
+
+
+def _goal_is_code(goal_text: str) -> bool:
+    """True if the goal text names source files or code vocabulary."""
+    return bool(_CODE_GOAL_RE.search(goal_text or ""))
+
+
+def _code_identifiers(text: str, limit: int = 80) -> list:
+    """Identifier vocabulary extracted from a code artifact: word tokens
+    >= 3 chars, lowercased, split on snake_case and CamelCase."""
+    seen: list = []
+    for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text):
+        for chunk in token.split("_"):
+            for sub in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])",
+                                  chunk):
+                low = sub.lower()
+                if len(low) >= 3 and low not in seen:
+                    seen.append(low)
+                    if len(seen) >= limit:
+                        return seen
+    return seen
+
+
 # HIGH J-013 2026-10-10: collusion tripwire patterns. A strong
 # verification CLAIM in artifact text ("independently verified", ...) must
 # cite evidence; a verification-shaped GOAL ("verify the deployment")
@@ -355,6 +415,9 @@ def check_t3_completion(unit: Dict[str, Any],
     # vocabulary. This is a tripwire, not a semantic proof: it raises
     # the bar from "said something" to "said something about the goal".
     text = content if isinstance(content, str) else ""
+    # Goal text is needed by the keyword tripwire (J-008) and the T3
+    # code-identifier fallback below.
+    goal_text = unit.get("goal_text") or ""
     non_ws = len(re.sub(r"\s+", "", text))
     min_chars = cond.get("min_chars")
     if min_chars is not None:
@@ -382,10 +445,33 @@ def check_t3_completion(unit: Dict[str, Any],
         lowered = text.lower()
         hits = sorted({k for k in keywords if k.lower() in lowered})
         ok = len(hits) >= max(1, min_hits)
+        # T3 code false-positive fix (cycle 41): prose-vocabulary overlap
+        # is the wrong instrument for code. If the prose check failed but
+        # this is a code goal with a code artifact, fall back to
+        # identifier engagement: the code's identifiers against the
+        # goal's identifier vocabulary. A code-shaped rogue
+        # ("fn garbage() {}") still fails (no identifier overlap); a
+        # prose goal with a code artifact does NOT get the fallback
+        # (mismatch stays a prose failure).
+        is_code_artifact = _looks_like_code(text)
+        code_fallback = False
+        if not ok and is_code_artifact and _goal_is_code(goal_text):
+            code_ids = set(_code_identifiers(text))
+            goal_ids = cond.get("code_identifiers") or []
+            chits = sorted({g for g in goal_ids
+                            if g.lower() in code_ids})
+            if len(chits) >= max(1, min_hits):
+                ok = True
+                code_fallback = True
+            measured["code_identifier_hits"] = {
+                "want": max(1, min_hits), "have": len(chits),
+                "hits": chits, "pass": code_fallback}
+        measured["code_artifact"] = is_code_artifact
         outcomes.append(ok)
         measured["keyword_hits"] = {"want": max(1, min_hits),
                                     "have": len(hits), "hits": hits,
-                                    "pass": ok}
+                                    "pass": ok and not code_fallback,
+                                    "code_fallback": code_fallback}
     if content is None:
         outcomes.append(None)
     else:
@@ -411,7 +497,7 @@ def check_t3_completion(unit: Dict[str, Any],
     # (verification_role) but not failed: failing it would break
     # legitimate "verify the deployment" goals whose prose cites no
     # hashes by current convention.
-    goal_text = unit.get("goal_text") or ""
+    # (goal_text already defined above for the T3 code fallback)
     if _RE_VERIFY_CLAIM.search(text):
         measured["verification_claim"] = True
         # MEDIUM no-ID bypass (wave15 2026-10-10): a strong verification
