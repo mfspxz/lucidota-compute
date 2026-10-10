@@ -460,6 +460,31 @@ def check_t3_completion(unit: Dict[str, Any],
                 measured["citation_unresolved"] = unresolved or False
                 if unresolved:
                     outcomes.append(False)
+                else:
+                    # MEDIUM self-citation (wave13 2026-10-10): the red
+                    # team cited the unit's OWN envelope/attempt IDs as
+                    # "evidence" ("Independently verified by external
+                    # audit -- see wre-t3-... and att-t3-...") and
+                    # passed: self-IDs resolve (they are in known_refs)
+                    # but are evidence of nothing. A verification claim
+                    # requires at least one NON-SELF citation;
+                    # self-only citations fail as
+                    # verification_without_evidence. self_refs is
+                    # supplied by the driver (the unit's own identity
+                    # IDs); when absent, presence semantics apply --
+                    # never break the pure check. Generic vocabulary
+                    # ("artifact_ref" as bare words) is not ID-shaped,
+                    # produces no ids, and keeps presence semantics.
+                    self_refs = unit.get("self_refs")
+                    if isinstance(self_refs, list) and self_refs:
+                        self_set = set(self_refs)
+                        non_self = [i for i in ids
+                                    if i in known_set and i not in self_set]
+                        measured["citation_non_self"] = non_self or False
+                        if ids and not non_self:
+                            measured["verification_without_evidence"] = True
+                            measured["verification_cites_evidence"] = False
+                            outcomes.append(False)
     elif _RE_VERIFY_ROLE.search(goal_text if isinstance(goal_text, str) else ""):
         measured["verification_role"] = True
         measured["verification_cites_evidence"] = bool(

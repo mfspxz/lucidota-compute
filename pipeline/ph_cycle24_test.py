@@ -51,15 +51,15 @@ def test_c24_rpm_state_recorded(tmp_path):
     payload = b'{"tokens": 3, "reset": 123}'
     (adir / "gemini_rpm_state.json").write_bytes(payload)
     ref = _pipeline_code_ref(pdir)
-    assert ref["gemini_rpm_state_sha256"] == hashlib.sha256(payload).hexdigest()
+    assert ref["gemini_rpm_state_sha256_at_start"] == hashlib.sha256(payload).hexdigest()
     # State is recorded, never mixed into the code hash.
     (adir / "gemini_rpm_state.json").write_bytes(b'{"tokens": 0}')
     ref2 = _pipeline_code_ref(pdir)
     assert ref2["tree_sha256"] == ref["tree_sha256"]
-    assert ref2["gemini_rpm_state_sha256"] != ref["gemini_rpm_state_sha256"]
+    assert ref2["gemini_rpm_state_sha256_at_start"] != ref["gemini_rpm_state_sha256_at_start"]
 
 
 def test_c24_rpm_state_absent_is_none(tmp_path):
     cdir, pdir = _fake_tree(tmp_path)
     ref = _pipeline_code_ref(pdir)
-    assert ref["gemini_rpm_state_sha256"] is None
+    assert ref["gemini_rpm_state_sha256_at_start"] is None

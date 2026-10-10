@@ -1125,6 +1125,15 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
         # records the per-unit set for audit. When the driver does not
         # supply known_refs (older callers), the check keeps
         # presence-only semantics -- never break the pure check.
+        #
+        # MEDIUM self-citation (wave13 2026-10-10): the per-unit set is
+        # the unit's OWN identity IDs -- they resolve citations but are
+        # evidence of nothing. The check requires at least one NON-SELF
+        # citation for verification claims; self-only citations fail as
+        # verification_without_evidence. self_refs names the identity
+        # subset explicitly so the check can distinguish it (future:
+        # evidence refs the unit legitimately read go in known_refs but
+        # not in self_refs).
         _known_refs: set = set()
         _env = alloc.get("assignment") or {}
         for _k in ("attempt_id", "task_id", "envelope_id",
@@ -1140,6 +1149,7 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
                 "goal_text": _goal_text,
                 "known_refs": sorted(_known_refs),
                 "refs_provided": sorted(_known_refs),
+                "self_refs": sorted(_known_refs),
                 "completion_condition": {
                     "min_chars": 16,
                     "required_keywords": keywords,
@@ -1350,7 +1360,10 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     requires a pinned expected ref (PIPELINE_EXPECTED_REF, resolved
     via git rev-parse and compared to HEAD) or a good commit
     signature; otherwise the basis falls back to "tree" with an
-    honest git_basis_rejected label. No silent highest-trust
+    honest git_basis_rejected label. MEDIUM mutable-ref (wave13
+    2026-10-10): only a full 40-hex SHA earns git_basis "pinned-ref";
+    a branch/tag name that resolves to HEAD is labeled "branch-ref"
+    (lower trust -- the name is mutable). No silent highest-trust
     attestation: a clean-but-unpinned-unsigned tree is "tree", not
     "git".
 
@@ -1440,7 +1453,18 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
             except Exception:
                 exp_head = ""
             if exp_head and exp_head == git_head:
-                git_basis = "pinned-ref"
+                # MEDIUM mutable-ref (wave13 2026-10-10): a branch or
+                # tag NAME is not a pin -- an attacker with commit
+                # access re-points it (git update-ref) and the receipt
+                # still claimed the highest trust level. Only a full
+                # 40-hex SHA earns "pinned-ref". Anything else that
+                # resolves to HEAD is labeled "branch-ref": lower
+                # trust -- the NAME is mutable, though the recorded
+                # git_head is the actual commit it resolved to.
+                if re.fullmatch(r"[0-9a-f]{40}", expected):
+                    git_basis = "pinned-ref"
+                else:
+                    git_basis = "branch-ref"
             else:
                 git_basis_rejected = "expected-ref-mismatch"
         else:
@@ -1485,16 +1509,30 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     # unrecorded). Record its content hash when present -- state, not
     # code, so it is recorded alongside, never mixed into
     # tree_sha256 (which would make every run's hash unique).
-    rpm_state = pdir.parent / "adapters" / "gemini_rpm_state.json"
+    # LOW rpm-state staleness (wave13 2026-10-10, batch10-cycle29): the
+    # bucket is live, so the start hash is qualified as-of-run-start;
+    # run_exec seals the end-of-run hash alongside (see below).
+    ref["gemini_rpm_state_sha256_at_start"] = _rpm_state_sha256(pdir)
+    return ref
+
+
+def _rpm_state_sha256(pdir=None) -> str | None:
+    """Content hash of the Gemini token-bucket state file (None if absent).
+
+    LOW rpm-state staleness (wave13 2026-10-10): the file is a live
+    token bucket -- a hash recorded once at run start is stale by run
+    end. Callers record start+end (qualified as-of); state, not code,
+    so it is recorded alongside the code ref, never mixed into
+    tree_sha256 (which would make every run's hash unique).
+    """
+    pd = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
+    rpm_state = pd.parent / "adapters" / "gemini_rpm_state.json"
     try:
         if rpm_state.is_file():
-            ref["gemini_rpm_state_sha256"] = hashlib.sha256(
-                rpm_state.read_bytes()).hexdigest()
-        else:
-            ref["gemini_rpm_state_sha256"] = None
+            return hashlib.sha256(rpm_state.read_bytes()).hexdigest()
     except OSError:
-        ref["gemini_rpm_state_sha256"] = None
-    return ref
+        pass
+    return None
 
 
 def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
@@ -2017,6 +2055,11 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # composition fails the run -- see the receipt comment at
     # "composition_failed". The broken app is not shippable.
     composition_failed = (composition or {}).get("verdict") == "fail"
+    # LOW rpm-state staleness (wave13 2026-10-10): the token bucket is
+    # live -- seal the end-of-run hash alongside the start hash so the
+    # receipt does not attest a state that no longer holds.
+    pipeline_code_ref["gemini_rpm_state_sha256_at_end"] = \
+        _rpm_state_sha256()
     receipt = _build_run_receipt(
         run_id=run_id, work_order_id=plan["work_order_id"],
         work_order_sha256=wo_sha, mode=mode, provider=args.provider,
