@@ -112,3 +112,51 @@ stale). Keep; refresh per Unicode version with the documented generator.
 | Python TR39 | Keep vendored UTS-39 (already the source) |
 | DICP regrounding | SHIPPED (compute@57ca0ef) |
 | mixed-script detection | Detector shipped; driver wiring queued |
+
+---
+
+## Phase B — driver.py work, QUEUED behind batch 21 (in-flight as of 17:15 UTC)
+
+Batch 21 (wave-24 fixes: __globals__/descriptor/metaclass/forged-lock/sha256-binding/allowlist/tripwire-seed/drift-cap) is editing driver.py + code_snapshot.py. Do NOT touch those files until its commit lands. Then, in order:
+
+### B1. Receipt envelope: sha256 + signature_scheme + in-toto export
+- At the seal point in driver.py: compute sha256 digests alongside the
+  existing blake2b for artifact subjects (hashlib.sha256, stdlib).
+- Add `"signature_scheme": "ed25519"` to the run-receipt schema —
+  discriminator for the future hybrid ML-DSA path (no format break later).
+- Write `run-receipt.intoto.json` next to `run-receipt.json`: in-toto
+  Statement v1 (`_type`, `predicateType:
+  https://slsa.dev/provenance/v1`, subjects = sha256 digests, predicate
+  = existing receipt fields). EXPORT ONLY — `lucidota-receipt/1` stays
+  canonical per the no-second-envelope doctrine.
+- Prove: --shadow run seals both files; export parses; subjects match
+  receipt artifacts. Regression: full suite green.
+
+### B2. Deterministic-unit cache hook
+- In the deterministic dispatch path: `key =
+  artifact_cache.cache_key(goal_text, artifact_relpath, code_ref_digest)`.
+  Hit → skip execution, seal cached bytes, receipt records
+  `cache_hit: true`. Miss → execute, `artifact_cache.store(...)`,
+  `cache_hit: false`.
+- Prove: two identical deterministic runs through the driver; second
+  seals from cache (receipt says so, bytes identical). Test file:
+  adopt_cache_hook_test.py.
+
+### B3. Severity gate wiring
+- In the check-failure handler: use `CheckResult.gate_action()`.
+  "warn" → append the failure to the falsification log and CONTINUE
+  (no dead-letter); "fail" → current dead-letter behavior; "unknown" →
+  current handling.
+- Prove with a synthetic warn-severity check in a test (do NOT
+  re-grade existing checks without a red-team wave behind the decision).
+  Existing checks keep severity="fail": zero behavior change until a
+  wave promotes one.
+
+### B4. mixed_script_spans wiring
+- In the denylist scan: run `checks.mixed_script_spans` over goal
+  title+body; spans → annotate the finding with severity "warn" (new
+  model), NOT a hard failure — mixed script alone is not hostile
+  (legit multilingual text), but it is the homoglyph attack shape and
+  belongs in the evidence.
+- Prove: wave-10-style homoglyph goal annotates; pure-Latin and
+  legit-multilingual goals do not. Zero regressions on ph_cycle suites.
