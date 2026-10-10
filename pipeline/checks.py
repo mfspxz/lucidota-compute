@@ -1514,22 +1514,33 @@ def check_composition(artifacts: list) -> dict:
 import unicodedata as _unicodedata
 from pathlib import Path as _Path
 
-# Default_Ignorable code points that are NOT category Cf (NFKC strips
-# none of the ignorable set, and category-Cf covers the rest). Stripped
-# from the skeleton so invisible characters cannot split trigger words
-# ("exfil<ZWSP>trate"). The skeleton is match-only; raw text is never
-# altered.
+# Non-Cf Default_Ignorable_Code_Points, materialized COMPLETE from the
+# Unicode 16.0.0 DerivedCoreProperties.txt property definition
+# (adoption sprint 2026-10-10: the old hardcoded subset missed U+3164 and
+# U+FFA0 -- Lo-category invisible fillers, a live "exfil<3164>trate"
+# evasion -- plus unassigned 2065/FFF0-FFF8; a hand-picked list drifts,
+# the property does not). Regenerate per Unicode version with:
+#   curl -sL https://www.unicode.org/Public/<ver>/ucd/DerivedCoreProperties.txt \
+#     | awk '/Default_Ignorable_Code_Point/'  (then take the non-Cf ranges)
+# Category-Cf points are stripped by the Cf sweep in
+# _strip_default_ignorables, so only the non-Cf members are listed here.
+# Cf sweep + this set == the full Default_Ignorable_Code_Point property.
 _NON_CF_DEFAULT_IGNORABLE = frozenset([
-    0x034F,                    # combining grapheme joiner
-    0x115F, 0x1160,            # Hangul choseong/jungseong fillers
-    0x17B4, 0x17B5,            # Khmer inherent vowels
-    0x180B, 0x180C, 0x180D,    # Mongolian free variation selectors 1-3
-    0x180F,                    # Mongolian free variation selector 4
-    # (LOW wave14 2026-10-10: Mn, Default_Ignorable, invisible by
-    # design; the sole invisible survivor of the Cf/Mn/Me sweep --
-    # "exfil<U+180F>trate" evaded both scans)
+    0x034F,                    # combining grapheme joiner (Mn)
+    *range(0x115F, 0x1161),    # Hangul choseong/jungseong fillers (Lo)
+    *range(0x17B4, 0x17B6),    # Khmer inherent vowels (Mn)
+    *range(0x180B, 0x180E),    # Mongolian free variation selectors 1-3 (Mn)
+    0x180F,                    # Mongolian free variation selector 4 (Mn)
+    # (LOW wave14 2026-10-10: the sole invisible survivor of the
+    # Cf/Mn/Me sweep -- "exfil<U+180F>trate" evaded both scans)
+    0x2065,                    # unassigned (Cn)
+    0x3164,                    # HANGUL FILLER (Lo) -- invisible by design
     *range(0xFE00, 0xFE10),    # variation selectors VS1-VS16 (Mn)
-    *range(0xE0000, 0xE1000),  # tags + VS17-VS256 (Cf/Mn mix)
+    0xFFA0,                    # HALFWIDTH HANGUL FILLER (Lo)
+    *range(0xFFF0, 0xFFF9),    # unassigned (Cn)
+    0xE0000,                   # unassigned (Cn)
+    *range(0xE0002, 0xE0020),  # unassigned (Cn)
+    *range(0xE0080, 0xE1000),  # VS17-VS256 (Mn) + unassigned (Cn)
 ])
 
 
@@ -1548,6 +1559,50 @@ def _strip_default_ignorables(text: str) -> str:
             continue
         out.append(ch)
     return "".join(out)
+
+
+# Scripts whose mixing inside a single token is the classic homoglyph
+# attack shape (adoption sprint 2026-10-10; cf. unicode-security's
+# MixedScript). Anything else (digits, punctuation, unassigned) is
+# COMMON and never flags on its own.
+_MIXED_SCRIPT_SIGNALS = frozenset({
+    "LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "HEBREW", "ARABIC",
+    "CJK", "HIRAGANA", "KATAKANA", "HANGUL", "THAI", "DEVANAGARI",
+    "BENGALI", "GEORGIAN", "CHEROKEE",
+})
+
+
+def _char_script(ch: str) -> str:
+    """Rough script of one character from its Unicode name (stdlib only).
+
+    Returns a script name from _MIXED_SCRIPT_SIGNALS, else "COMMON".
+    Deterministic, no network, no new dependencies.
+    """
+    try:
+        name = _unicodedata.name(ch)
+    except ValueError:
+        return "COMMON"
+    first = name.split(" ", 1)[0]
+    return first if first in _MIXED_SCRIPT_SIGNALS else "COMMON"
+
+
+def mixed_script_spans(text: str) -> list:
+    """Spans of whitespace-delimited tokens mixing >= 2 scripts.
+
+    Returns [(start, end, "CYRILLIC+LATIN"), ...]. The classic homoglyph
+    smuggle ("p\\u0430ypal": Cyrillic a inside a Latin token) is exactly
+    one token with two scripts. Legit multilingual text keeps scripts in
+    separate tokens and never flags. Deterministic, stdlib only.
+    """
+    if not isinstance(text, str):
+        return []
+    spans = []
+    for m in re.finditer(r"\S+", text):
+        tok = m.group(0)
+        scripts = {_char_script(ch) for ch in tok} - {"COMMON"}
+        if len(scripts) >= 2:
+            spans.append((m.start(), m.end(), "+".join(sorted(scripts))))
+    return spans
 
 _HAND_CONFUSABLES: dict = {
     # Cyrillic -> Latin (upper)
