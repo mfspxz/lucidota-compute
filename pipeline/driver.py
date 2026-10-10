@@ -738,6 +738,13 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        kill_events: list | None = None,
                        composition: dict | None = None,
                        composition_failed: bool = False,
+                       # MEDIUM wave16 code_ref_drift (batch 13, cycle 38):
+                       # the drift field was sealed as evidence with zero
+                       # consumers -- no gate refused a drifted run, nothing
+                       # surfaced it, exit stayed 0 (4th tripwire-without-
+                       # consumer instance). Non-empty drift now fails the
+                       # run, same treatment as the composition gate.
+                       code_ref_drifted: bool = False,
                        provider_call_budget: int | None = None,
                        provider_calls_made: int = 0,
                        pipeline_code_ref: dict | None = None,
@@ -800,6 +807,11 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                              if (composition or {}).get("verdict") == "fail"
                              else "open"),
         "composition_failed": bool(composition_failed),
+        # MEDIUM wave16 code_ref_drift (batch 13, cycle 38): sealed at
+        # receipt top level so a consumer need not dig into
+        # pipeline_code_ref to see it. Non-empty drift = the code that
+        # sealed this receipt differs from the code that was imported.
+        "code_ref_drifted": bool(code_ref_drifted),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "provider_call_budget": {"max": provider_call_budget,
                                  "used": provider_calls_made},
@@ -872,6 +884,16 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "missing": sorted({m for d in (comp.get("drift") or [])
                            for m in (d.get("missing") or [])}),
     }
+    # MEDIUM wave16 code_ref_drift (batch 13, cycle 38): drift is a
+    # report-level field, not just a receipt label -- a consumer reading
+    # report.json must see a drifted code tree without grepping the
+    # receipt.
+    cref = receipt.get("pipeline_code_ref") or {}
+    code_ref_report = {
+        "kind": cref.get("kind"),
+        "drifted": bool(receipt.get("code_ref_drifted", False)),
+        "drift": list(cref.get("code_ref_drift") or []),
+    }
     return {
         "schema": "lucidota-sched/1#run-report",
         "run_id": receipt["run_id"],
@@ -883,6 +905,7 @@ def _build_report(receipt: dict, run_dir: Path) -> dict:
         "totals": totals,
         "per_tier": per_tier,
         "composition": composition_report,
+        "code_ref": code_ref_report,
         "quota_used": dict(receipt["quota"]["used"]),
         "dead_letters": [d["task_id"] for d in receipt["dead_letters"]],
         "blocked": [b["task_id"] for b in receipt["blocked"]],
@@ -994,6 +1017,14 @@ def format_report(report: dict) -> str:
     if comp.get("failed"):
         lines.append(
             f"COMPOSITION FAILED: missing={comp.get('missing', [])} -- "
+            f"run sealed as failed, nothing materialized")
+    cr = report.get("code_ref") or {}
+    lines.append(
+        f"code_ref: kind={cr.get('kind', '?')} "
+        f"drifted={cr.get('drifted', False)}")
+    if cr.get("drifted"):
+        lines.append(
+            f"CODE REF DRIFT DETECTED: {cr.get('drift', [])} -- "
             f"run sealed as failed, nothing materialized")
     for tier in ("3", "2", "1"):
         s = report["per_tier"][tier]
@@ -2217,6 +2248,13 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # composition fails the run -- see the receipt comment at
     # "composition_failed". The broken app is not shippable.
     composition_failed = (composition or {}).get("verdict") == "fail"
+    # MEDIUM wave16 code_ref_drift (batch 13, cycle 38): non-empty drift
+    # fails the run -- the code that sealed this receipt differs from the
+    # code that was imported. Same treatment as the composition gate:
+    # sealed at receipt top level, surfaced in report.json, non-zero
+    # exit, materialization blocked. code_ref_drift None = honest
+    # unknown (different tree), not drift -- only a non-empty list fails.
+    code_ref_drifted = bool((pipeline_code_ref or {}).get("code_ref_drift"))
     # LOW rpm-state staleness (wave13 2026-10-10): the token bucket is
     # live -- seal the end-of-run hash alongside the start hash so the
     # receipt does not attest a state that no longer holds.
@@ -2230,6 +2268,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         guard_trips=guard_trips, tamper_events=tamper_events,
         kill_events=kill_events, composition=composition,
         composition_failed=composition_failed,
+        code_ref_drifted=code_ref_drifted,
         quota_used=quota_used,
         provider_call_budget=budget, provider_calls_made=provider_calls_made,
         pipeline_code_ref=pipeline_code_ref,
@@ -2248,6 +2287,8 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                           "skipped": "run aborted or no materialize dir"}
     if (composition or {}).get("verdict") == "fail":
         materialized["skipped"] = "composition check failed"
+    elif code_ref_drifted:
+        materialized["skipped"] = "code ref drift detected"
     elif not aborted and (args.materialize_dir or
                           plan.get("materialize_dir")):
         try:
@@ -2268,7 +2309,13 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         print(f"error: composition check failed "
               f"({len(drift)} drifted file(s)); run sealed as failed, "
               f"nothing materialized", file=sys.stderr)
-    return EXIT_RUN_FAILED if (aborted or composition_failed) else EXIT_OK
+    if code_ref_drifted:
+        cdrift = (pipeline_code_ref or {}).get("code_ref_drift") or []
+        print(f"error: code ref drift detected ({cdrift}); "
+              f"run sealed as failed, nothing materialized",
+              file=sys.stderr)
+    return EXIT_RUN_FAILED if (aborted or composition_failed
+                               or code_ref_drifted) else EXIT_OK
 
 
 # ---------------------------------------------------------------------------
