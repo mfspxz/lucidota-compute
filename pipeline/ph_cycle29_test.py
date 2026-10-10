@@ -57,7 +57,9 @@ def test_branch_name_gets_branch_ref(monkeypatch):
     repo, pdir = _scratch_repo()
     monkeypatch.setenv("PIPELINE_EXPECTED_REF", _branch(repo))
     ref = driver._pipeline_code_ref(pdir=pdir)
-    assert ref["identity_basis"] == "git", ref
+    # LOW branch-ref label (wave15): the top-level basis must not
+    # sound like the highest trust level for a mutable name.
+    assert ref["identity_basis"] == "git-branch", ref
     assert ref["git_basis"] == "branch-ref", ref
     assert ref["git_head"] == _head(repo)
 

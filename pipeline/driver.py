@@ -1453,9 +1453,12 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     honest git_basis_rejected label. MEDIUM mutable-ref (wave13
     2026-10-10): only a full 40-hex SHA earns git_basis "pinned-ref";
     a branch/tag name that resolves to HEAD is labeled "branch-ref"
-    (lower trust -- the name is mutable). No silent highest-trust
-    attestation: a clean-but-unpinned-unsigned tree is "tree", not
-    "git".
+    (lower trust -- the name is mutable). LOW branch-ref label (wave15
+    2026-10-10): the top-level identity_basis is "git-branch" for
+    branch refs, not "git" -- a consumer reading only the top-level
+    field must not mistake a mutable name for the highest trust level.
+    No silent highest-trust attestation: a clean-but-unpinned-unsigned
+    tree is "tree", not "git".
 
     pdir/adapter/provider/seal_keyed are injectable for tests.
     """
@@ -1595,7 +1598,16 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
                 git_basis = "signed-commit"
             else:
                 git_basis_rejected = "unpinned-unsigned"
-    ref["identity_basis"] = "git" if git_basis else "tree"
+    ref["identity_basis"] = "tree"
+    if git_basis == "branch-ref":
+        # LOW branch-ref label (wave15 2026-10-10): identity_basis
+        # "git" sounded strong for a mutable branch name -- a consumer
+        # reading only the top-level field would be misled into the
+        # highest trust level. Branch refs get their own top-level
+        # basis value; the disambiguating git_basis label is kept too.
+        ref["identity_basis"] = "git-branch"
+    elif git_basis:
+        ref["identity_basis"] = "git"
     if git_basis:
         ref["git_basis"] = git_basis
     if git_basis_rejected:

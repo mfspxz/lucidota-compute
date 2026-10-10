@@ -86,7 +86,10 @@ DEFAULT_WITNESS_PATH = Path(__file__).resolve().parent.parent / \
 #: ledger consumer, unlike the silent single-file rewrite.
 LEDGER_PIN_CLAIM_ID = "falsification-legacy-pin"
 LEDGER_HEAD_CLAIM_ID = "falsification-chain-head"
-PL_BIN = Path(__file__).resolve().parent.parent.parent / "proof-ledger" / "pl"
+#: (Retired wave15 2026-10-10: PL_BIN was __file__-derived, so a copied
+#: module looked for the pl binary in the wrong place. _pl_bin()
+#: prefers the module-relative path and falls back to the canonical
+#: home-relative path.)
 
 
 def _pl_ledger_path(ledger_path: str | Path | None = None) -> Path:
@@ -104,11 +107,12 @@ def _run_pl(*argv: str, ledger_path: str | Path | None = None,
     """Run the pl binary. Returns (rc, stdout, stderr); rc None if missing."""
     env = dict(os.environ)
     env["PL_LEDGER"] = str(_pl_ledger_path(ledger_path))
+    pl_bin = _pl_bin()
     try:
-        proc = subprocess.run([str(PL_BIN), *argv], env=env,
+        proc = subprocess.run([str(pl_bin), *argv], env=env,
                               capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
-        return None, "", f"pl binary missing: {PL_BIN}"
+        return None, "", f"pl binary missing: {pl_bin}"
     except subprocess.TimeoutExpired:
         return None, "", "pl timed out"
     return proc.returncode, proc.stdout, proc.stderr
@@ -432,8 +436,15 @@ def append(path: str | Path, fields: dict,
 
 def verify(path: str | Path,
            witness_path: str | Path | None = None,
-           check_ledger: bool = True) -> list[str]:
+           check_ledger: bool = True,
+           anchor_report: list | None = None) -> list[str]:
     """Verify the hash chain. Returns violations (empty = valid).
+
+    anchor_report (optional list): when the ledger anchor is skipped
+    because it does not apply to this log, a note is appended here
+    (and always printed to stderr) -- the skip is never silent, and a
+    caller that seals verification outcomes can seal the note with
+    them. "Verify clean" must never imply the anchor was consulted.
 
     When a witness file is given (or the default sibling exists), the
     published chain head is compared against the log tail: truncation
@@ -456,9 +467,10 @@ def verify(path: str | Path,
     and "ledger deleted" are indistinguishable and equally
     unverifiable -- an absent anchor is as loud as a mismatched one
     (fail-closed). Fresh setups must run ``pin-legacy`` before verify
-    is meaningful. The anchor check is skipped silently only when it
-    does not apply to the log at all (scratch log with PL_LEDGER
-    unset).
+    is meaningful. When the anchor does not apply to the log at all
+    (scratch log with PL_LEDGER unset), the skip is LOUD: a stderr
+    warning plus an entry in ``anchor_report`` when provided -- never
+    a silent skip (wave15).
     """
     p = Path(path)
     violations: list[str] = []
@@ -553,10 +565,59 @@ def verify(path: str | Path,
                 f"of log tail seq={tail_seq} -- log truncated")
         # w_seq < tail_seq: stale witness (crash between writes); the
         # log itself verifies, so this is not a violation.
-    if check_ledger and _ledger_applies_to(path):
-        violations.extend(_verify_ledger_anchor(legacy_bytes, tail_seq,
-                                                tail_hash))
+    if check_ledger:
+        if _ledger_applies_to(path):
+            violations.extend(_verify_ledger_anchor(legacy_bytes, tail_seq,
+                                                    tail_hash))
+        else:
+            # LOW silent-skip (wave15 2026-10-10): the anchor decision
+            # is never silent. A scratch log legitimately has a
+            # different legacy prefix, so the production pin must not
+            # be consulted for it -- but "verify clean" must never
+            # imply the anchor was checked. Warn on stderr and record
+            # the skip for programmatic callers via anchor_report.
+            note = (
+                f"ledger anchor not applicable to {p}: not the canonical "
+                f"production log ({_canonical_production_log()}) and "
+                f"PL_LEDGER unset -- pre-chain history checked against "
+                f"the in-file GENESIS anchor only")
+            print(f"warning: falsification.verify: {note}", file=sys.stderr)
+            if anchor_report is not None:
+                anchor_report.append(note)
     return violations
+
+
+def _canonical_production_log() -> Path:
+    """Canonical identity of the production falsification log.
+
+    LOW verifier-location dependence (wave15 2026-10-10): the old
+    _ledger_applies_to compared the log path against DEFAULT_PATH,
+    which is derived from __file__ -- a copy of this module in /tmp
+    (routine red-team practice) computed a different default, so the
+    ledger anchor was silently skipped when verifying the production
+    log and "verify clean" gave no indication the anchor was never
+    consulted. The anchor decision is about the LOG's identity, not
+    the verifier's location: the canonical production log path is
+    home-relative and independent of where this module was imported
+    from. (The operational DEFAULT_PATH stays __file__-derived; only
+    the anchor-applicability decision uses the canonical identity.)
+    """
+    return Path.home() / "workspace" / "compute" / "falsification.jsonl"
+
+
+def _pl_bin() -> Path:
+    """Locate the pl binary, independent of verifier location.
+
+    The module-relative path is preferred (relocated trees keep
+    working); the canonical home-relative path is the fallback so a
+    copied module (e.g. /tmp) can still reach the real ledger
+    tooling instead of failing closed on a missing binary.
+    """
+    by_file = (Path(__file__).resolve().parent.parent.parent
+               / "proof-ledger" / "pl")
+    if by_file.exists():
+        return by_file
+    return Path.home() / "workspace" / "proof-ledger" / "pl"
 
 
 def _ledger_applies_to(path: str | Path) -> bool:
@@ -565,16 +626,19 @@ def _ledger_applies_to(path: str | Path) -> bool:
     The ledger pin anchors THE production falsification log's legacy
     prefix -- a scratch log legitimately has a different prefix, so
     consulting the production pin for it would be a false positive by
-    design. The anchor applies when verifying the default production
-    path, or when PL_LEDGER is explicitly set (tests and operators
-    verifying a specific log against a specific ledger).
+    design. The anchor applies when the log IS the canonical
+    production log (resolved absolute path comparison -- never the
+    verifier's location), or when PL_LEDGER is explicitly set
+    (explicit operator intent: tests and operators verifying a
+    specific log against a specific ledger).
     """
+    if "PL_LEDGER" in os.environ:
+        return True
     try:
-        if Path(path).resolve() == DEFAULT_PATH.resolve():
-            return True
+        return (Path(path).resolve()
+                == _canonical_production_log().resolve())
     except OSError:
-        pass
-    return "PL_LEDGER" in os.environ
+        return False
 
 
 def _verify_ledger_anchor(legacy_bytes: bytes, tail_seq: int | None,
