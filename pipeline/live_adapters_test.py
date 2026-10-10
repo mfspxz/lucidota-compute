@@ -323,3 +323,29 @@ def test_read_text_still_refuses_outside_raw_dir(tmp_path):
     with pytest.raises(AdapterError, match="outside the adapter raw dir"):
         _read_text({"raw_output_ref": str(outside)})
     assert _la._raw_dir().resolve() != tmp_path.resolve()
+
+
+def test_read_refused_still_logs_usage(tmp_path):
+    # Sibling of the 2026-10-10 usage-log defect (found in the same
+    # investigation): when _read_text refuses the raw ref, the provider
+    # call already happened — the usage log must keep its one-line-per-
+    # call promise (status "read_refused"), never silently understate.
+    from live_adapters import DeepSeekDirectAdapter, AdapterError
+    import json as _json
+    log = tmp_path / "usage.jsonl"
+
+    def _evil_generate(prompt, max_tokens):
+        return {"status": "success", "execution_id": "ds-evil1",
+                "raw_output_ref": "/etc/hostname",
+                "output_tokens": 5, "cost": {}, "latency_ms": 1,
+                "error": None}
+
+    a = DeepSeekDirectAdapter(_generate=_evil_generate,
+                              usage_log=str(log))
+    with pytest.raises(AdapterError, match="outside the adapter raw dir"):
+        a.execute(_env())
+    lines = [ _json.loads(l) for l in log.read_text().splitlines()
+              if l.strip() ]
+    assert len(lines) == 1
+    assert lines[0]["status"] == "read_refused"
+    assert lines[0]["execution_id"] == "ds-evil1"

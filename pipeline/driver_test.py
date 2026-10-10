@@ -517,3 +517,65 @@ def test_degen_kit_all_survive_passes():
     assert integrated["content"] == "alpha text\nbeta text"
     result = driver_guards.run_tier_check(1, kit_unit, integrated)
     assert result.passed is True
+
+
+# ---------------------------------------------------------------------------
+# MEDIUM 2026-10-10: work-order provider-call budget enforcement
+# ---------------------------------------------------------------------------
+
+WO_BUDGET = """Objective: Budget proof.
+
+Max-Provider-Calls: 2
+
+Development rules:
+- Deterministic only.
+
+Goal 1 [implement]: one.
+Done-When: one done
+
+Goal 2 [implement]: two.
+Done-When: two done
+
+Goal 3 [implement]: three.
+Done-When: three done
+"""
+
+
+def test_provider_call_budget_enforced(tmp_path, monkeypatch):
+    # The work order caps at 2 provider calls; the driver must never make
+    # a third — remaining units block with a named reason (the defect's
+    # run dispatched 13 against a budget of 4).
+    monkeypatch.chdir(tmp_path)
+    wo = tmp_path / "wo-budget.txt"
+    wo.write_text(WO_BUDGET)
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd)])
+    adapter = FakeAdapter()
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(), adapter=adapter)
+    assert rc == 0
+    run = json.loads((rd / "run-receipt.json").read_text())
+    assert run["provider_call_budget"] == {"max": 2, "used": 2}
+    assert len(adapter.calls) == 2, \
+        f"budget 2 but {len(adapter.calls)} provider calls made"
+    reasons = {b["reason"] for b in run["blocked"]}
+    assert reasons == {"provider-call budget exhausted (2/2)"}
+    assert {b["tier"] for b in run["blocked"]} == {1, 3}
+    # The two completed units are untouched by the budget trip.
+    assert sum(1 for c in run["checks"]
+               if c["tier"] == 3 and c["outcome"] == "pass") == 2
+
+
+def test_no_budget_is_unbounded(tmp_path, monkeypatch):
+    # Without the directive, all units dispatch (existing behavior).
+    monkeypatch.chdir(tmp_path)
+    wo = tmp_path / "wo-nobudget.txt"
+    wo.write_text(WO_BUDGET.replace("\nMax-Provider-Calls: 2\n", "\n"))
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd)])
+    adapter = FakeAdapter()
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(), adapter=adapter)
+    assert rc == 0
+    run = json.loads((rd / "run-receipt.json").read_text())
+    assert run["provider_call_budget"] == {"max": None, "used": 4}
+    assert len(adapter.calls) == 4  # 3 T3 + T1 kit
+    assert run["blocked"] == []

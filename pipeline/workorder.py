@@ -56,6 +56,12 @@ semantically validate it -- structural parsing + deterministic ops only.
 Format:
     Objective: <one or more lines, until the next section header>
 
+    Max-Provider-Calls: <positive integer>   (optional work-order-level
+        provider-call budget; structural directive between the Objective
+        body and 'Development rules:' — never inferred from prose. The
+        driver refuses new provider dispatches once this many calls have
+        been made in the run.)
+
     Development rules:
     - <rule line>
     - <rule line>
@@ -73,6 +79,10 @@ Rules:
 - 'Objective:' is the first section. Its body runs until the next recognized
   section header ('Development rules:' or a Goal header) or end of input.
 - 'Development rules:' holds one '- <rule>' line per rule.
+- 'Max-Provider-Calls:' is an optional work-order-level directive holding
+  one positive integer, placed between the Objective body and
+  'Development rules:'. Duplicate directives, non-integer values, and
+  non-positive values are errors (never silently ignored).
 - Goal headers match: Goal <N> [<type-id>]: <title>. The [<type-id>] is
   optional and defaults to 'generic'. <N> is a positive i64 integer.
 - Goal numbering starts at 1, is contiguous, and is unique.
@@ -130,7 +140,8 @@ REQUIRED_FIELDS: Dict[str, Tuple[str, ...]] = {
 }
 
 ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
-    "typed-work-order": REQUIRED_FIELDS["typed-work-order"],
+    "typed-work-order": REQUIRED_FIELDS["typed-work-order"]
+    + ("max_provider_calls",),
     "goal": REQUIRED_FIELDS["goal"],
 }
 
@@ -163,6 +174,7 @@ _RE_GOAL_LIKE = re.compile(r"^Goal(?:\s|$)")  # malformed-header detector
 _RE_RULE_LINE = re.compile(r"^\s*-\s+(.*)$")
 _RE_TRAILER_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:")
 _RE_HEADER_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.\-]*:$")
+_RE_MAX_CALLS = re.compile(r"^Max-Provider-Calls:\s*(\S+)\s*$")
 _RE_TYPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RE_WO_ID = re.compile(r"^wo-[0-9a-f]{12}$")
 _RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -255,6 +267,10 @@ class TypedWorkOrder:
     source_sha256: str
     created_by: str
     created_at: str
+    # Optional per-run provider-call budget (MEDIUM 2026-10-10): the
+    # driver refuses new provider dispatches once this many calls have
+    # been made. None = unbounded.
+    max_provider_calls: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -266,6 +282,7 @@ class TypedWorkOrder:
             "source_sha256": self.source_sha256,
             "created_by": self.created_by,
             "created_at": self.created_at,
+            "max_provider_calls": self.max_provider_calls,
         }
 
     def canonical_json(self) -> str:
@@ -389,6 +406,7 @@ def parse_workorder(
     objective_lines = [m.group(1)]
     idx += 1
     seen_rules = False
+    max_provider_calls: Optional[int] = None
     while idx < len(lines):
         line = lines[idx]
         stripped = line.strip()
@@ -398,6 +416,32 @@ def parse_workorder(
             break
         if _RE_GOAL.match(line):
             break  # rules section missing; handled below
+        bm = _RE_MAX_CALLS.match(stripped)
+        if bm:
+            # Work-order-level provider-call budget (MEDIUM 2026-10-10):
+            # "Max-Provider-Calls: N" between the Objective body and
+            # 'Development rules:'. Structural, never inferred from prose.
+            if max_provider_calls is not None:
+                errors.append(
+                    "workorder: duplicate 'Max-Provider-Calls:' directive")
+            else:
+                raw = bm.group(1)
+                try:
+                    v = int(raw, 10)
+                except ValueError:
+                    errors.append(
+                        "workorder: Max-Provider-Calls: not an integer "
+                        f"{_clip_echo(raw)!r}")
+                    v = None
+                if v is not None:
+                    if not _is_i64(v) or v < 1:
+                        errors.append(
+                            "workorder: Max-Provider-Calls: positive "
+                            "integer required")
+                    else:
+                        max_provider_calls = v
+            idx += 1
+            continue
         if stripped and _RE_HEADER_LIKE.match(stripped):
             errors.append(
                 f"workorder: unknown section header {_clip_echo(stripped)!r}")
@@ -609,6 +653,7 @@ def parse_workorder(
         source_sha256=digest,
         created_by=created_by,
         created_at=created_at or datetime.now(timezone.utc).isoformat(),
+        max_provider_calls=max_provider_calls,
     )
     return pw, []
 
@@ -738,6 +783,10 @@ def _validate_typed_work_order(record: Dict[str, Any], errors: List[str]) -> Non
     if not isinstance(record["created_at"], str) or not _RE_RFC3339.match(
             record["created_at"]):
         errors.append("workorder: malformed created_at (RFC3339 UTC required)")
+    mpc = record.get("max_provider_calls")
+    if mpc is not None and (not _is_i64(mpc) or mpc < 1):
+        errors.append(
+            "workorder: max_provider_calls must be a positive integer or null")
 
     goals = record["goals"]
     if not isinstance(goals, list) or not goals:

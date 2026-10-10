@@ -447,3 +447,67 @@ def test_no_model_call_imports():
             if re.search(r"\b" + re.escape(p) + r"\b", lowered)]
     assert not hits, f"model-call references in module: {hits}"
     assert "import requests" not in lowered  # no network calls at all
+
+
+# ---------------------------------------------------------------------------
+# MEDIUM 2026-10-10: Max-Provider-Calls work-order directive
+# ---------------------------------------------------------------------------
+
+_WO_BUDGET = """Objective: Budgeted work.
+
+Max-Provider-Calls: 4
+
+Development rules:
+- Deterministic only.
+
+Goal 1 [implement]: one.
+Done-When: one done
+"""
+
+
+def _parse(text):
+    from workorder import parse_workorder
+    return parse_workorder(text, created_by="test")
+
+
+def test_max_provider_calls_parsed():
+    pw, errors = _parse(_WO_BUDGET)
+    assert errors == []
+    assert pw is not None
+    assert pw.max_provider_calls == 4
+    assert pw.to_dict()["max_provider_calls"] == 4
+
+
+def test_max_provider_calls_absent_is_none():
+    text = _WO_BUDGET.replace("\nMax-Provider-Calls: 4\n", "\n")
+    pw, errors = _parse(text)
+    assert errors == []
+    assert pw is not None and pw.max_provider_calls is None
+
+
+def test_max_provider_calls_rejects_nonpositive():
+    for bad in ("0", "-3", "abc", "4.5", ""):
+        text = _WO_BUDGET.replace("Max-Provider-Calls: 4",
+                                  f"Max-Provider-Calls: {bad}")
+        pw, errors = _parse(text)
+        assert pw is None or errors, f"value {bad!r} must be rejected"
+
+
+def test_max_provider_calls_rejects_duplicate():
+    text = _WO_BUDGET.replace(
+        "Max-Provider-Calls: 4\n",
+        "Max-Provider-Calls: 4\nMax-Provider-Calls: 2\n")
+    pw, errors = _parse(text)
+    assert errors and any("duplicate" in e for e in errors)
+
+
+def test_max_provider_calls_validated():
+    from workorder import validate_parsed
+    pw, errors = _parse(_WO_BUDGET)
+    assert errors == []
+    ok, verrs = validate_parsed(pw)
+    assert ok and verrs == []
+    d = pw.to_dict()
+    d["max_provider_calls"] = -1
+    ok2, verrs2 = validate_parsed(d)
+    assert not ok2 and any("max_provider_calls" in e for e in verrs2)

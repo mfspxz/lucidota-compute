@@ -366,6 +366,7 @@ def _plan_core(wo_text: str, wo_sha256: str, run_id: str,
         "allocations": allocations,
         "runnable_at_t0": runnable_now,
         "refusals": refusals,
+        "max_provider_calls": pw_dict.get("max_provider_calls"),
         "provider_plan_used": (
             provider_plan if provider_plan is not None
             else coordinator.default_provider_plan
@@ -508,6 +509,8 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        attempts: list, checks: list, dead_letters: list,
                        blocked: list, guard_trips: list, quota_used: dict,
                        tamper_events: list | None = None,
+                       provider_call_budget: int | None = None,
+                       provider_calls_made: int = 0,
                        started_at: str, finished_at: str,
                        wall_seconds: float, aborted: bool) -> dict:
     sealed = [{"receipt_id": a.get("receipt_id", ""),
@@ -536,6 +539,8 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "guard_trips": list(guard_trips),
         "tamper_events": list(tamper_events or []),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
+        "provider_call_budget": {"max": provider_call_budget,
+                                 "used": provider_calls_made},
         "started_at": started_at,
         "finished_at": finished_at,
         "wall_seconds": round(wall_seconds, 3),
@@ -935,6 +940,11 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     guard_trips: list = []
     tamper_events: list = []
     quota_used: dict = {}
+    # MEDIUM 2026-10-10: the work order's provider-call budget. None =
+    # unbounded. Counted per dispatch_plan call in live mode (every
+    # adapter.execute, including failed attempts — a call is a call).
+    budget = plan.get("max_provider_calls")
+    provider_calls_made = 0
     terminal: dict = {}       # ref -> check/marker dict (ordering gates)
     t3_results: dict = {}
     unit_texts: dict = {}       # unit_ref/bundle_id -> artifact text
@@ -988,6 +998,24 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
             while True:
                 n = attempts_made.get(task_id, 0) + 1
                 attempt_id = f"{run_id}-a{n}"
+                # MEDIUM 2026-10-10: enforce the work order's
+                # provider-call budget BEFORE reserving or spending. When
+                # exhausted, this unit and everything still queued are
+                # blocked with a named reason — the driver never exceeds
+                # the WO contract (live mode only; shadow spends nothing).
+                if (mode == "live" and budget is not None
+                        and provider_calls_made >= budget):
+                    why = ("provider-call budget exhausted "
+                           f"({provider_calls_made}/{budget})")
+                    for a in [alloc] + remaining:
+                        blocked.append({"task_id": a["task_id"],
+                                        "tier": a.get("tier"),
+                                        "reason": why})
+                        settle(_terminal_ref(a.get("tier"), a),
+                               "blocked",
+                               {"terminal": "blocked", "reason": why})
+                    remaining.clear()
+                    break
                 try:
                     # Red-team 8E: the guard must see the effective provider
                     # (CLI override wins, else the adapter's own identity) so
@@ -1035,6 +1063,10 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                         deps.get(task_id, ()),
                         reason=f"dispatch_error: {exc}")
                 else:
+                    if mode == "live":
+                        # Every dispatch_plan call is one provider call,
+                        # including attempts the adapter then fails.
+                        provider_calls_made += 1
                     attempts_made[task_id] = n
                     entry = record_attempt(task_id, tier, n, record)
                     if record.terminal_state == "completed":
@@ -1202,6 +1234,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         dead_letters=dead_letters, blocked=blocked,
         guard_trips=guard_trips, tamper_events=tamper_events,
         quota_used=quota_used,
+        provider_call_budget=budget, provider_calls_made=provider_calls_made,
         started_at=started_at, finished_at=finished_at,
         wall_seconds=wall, aborted=aborted)
     report = _build_report(receipt, run_dir)

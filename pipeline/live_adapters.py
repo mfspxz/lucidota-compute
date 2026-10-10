@@ -117,7 +117,17 @@ class GeminiDirectAdapter:
             raise AdapterError(
                 f"gemini {status}: {(ex.get('error') or {}).get('message', '')[:200]}"
             )
-        text = _read_text(ex)
+        try:
+            text = _read_text(ex)
+        except AdapterError as exc:
+            # The provider call happened (tokens spent) but the raw ref
+            # was refused: log it so the usage log keeps its one-line-
+            # per-call promise — accounting must never silently
+            # understate spend (sibling of the 2026-10-10 usage-log
+            # defect, found in the same investigation).
+            self._log_usage(envelope, "read_refused", ex, elapsed,
+                            error=f"{type(exc).__name__}: {exc}"[:200])
+            raise
         if not text:
             self._log_usage(envelope, "empty", ex, elapsed)
             raise AdapterError("gemini success with empty artifact text")
@@ -345,7 +355,17 @@ class DeepSeekDirectAdapter:
                 f"deepseek {status}: "
                 f"{(ex.get('error') or {}).get('message', '')[:200]}"
             )
-        text = _read_text(ex)
+        try:
+            text = _read_text(ex)
+        except AdapterError as exc:
+            # The provider call happened (tokens spent) but the raw ref
+            # was refused: log it so the usage log keeps its one-line-
+            # per-call promise — accounting must never silently
+            # understate spend (sibling of the 2026-10-10 usage-log
+            # defect, found in the same investigation).
+            self._log_usage(envelope, "read_refused", ex, elapsed,
+                            error=f"{type(exc).__name__}: {exc}"[:200])
+            raise
         if not text.strip():
             self._log_usage(envelope, "empty", ex, elapsed)
             raise AdapterError("deepseek success with empty artifact text")
