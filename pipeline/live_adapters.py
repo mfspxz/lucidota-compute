@@ -271,6 +271,14 @@ def _build_prompt(envelope: dict) -> str:
         "objective": scope.get("objective") if isinstance(scope, dict)
         else None,
     }
+    # HIGH track-h T1 grounding: the T1 prompt carries the actual T3
+    # artifact texts (injected by the driver into the envelope). Without
+    # this the final tier integrates digests it cannot read and
+    # fabricates. Bounded by MAX_PROMPT_CHARS like everything else.
+    if isinstance(scope, dict) and tier == 1:
+        _t3t = scope.get("t3_artifact_texts")
+        if isinstance(_t3t, dict) and _t3t:
+            unit_ctx["t3_artifact_texts"] = _t3t
     # Drop None values for a compact, deterministic context block.
     unit_ctx = {k: v for k, v in unit_ctx.items() if v is not None}
     try:

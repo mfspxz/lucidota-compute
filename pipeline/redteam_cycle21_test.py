@@ -142,6 +142,23 @@ def test_t1_envelope_carries_t3_texts(tmp_path, monkeypatch):
         "grounding texts do not look like T3 artifacts"
 
 
+def test_t1_prompt_renders_grounding():
+    # Last-mile: the envelope carries t3_artifact_texts, but the live
+    # adapter's prompt builder allowlisted context keys and dropped it.
+    from live_adapters import _build_prompt
+    env = {"tier": 1, "kit_ref": "k1", "prompt_text": "Integrate.",
+           "context_scope": {
+               "objective": "obj",
+               "t3_artifact_texts": {"t3:u1": "note store artifact text"}}}
+    prompt = _build_prompt(env)
+    assert "t3_artifact_texts" in prompt
+    assert "note store artifact text" in prompt
+    # T3 prompts are unaffected.
+    env3 = {"tier": 3, "unit_ref": "u", "prompt_text": "Do.",
+            "context_scope": {"item": "x"}}
+    assert "t3_artifact_texts" not in _build_prompt(env3)
+
+
 # ---------------------------------------------------------------------------
 # track-b: composition check
 # ---------------------------------------------------------------------------
