@@ -360,10 +360,22 @@ class QuotaCoordinator:
                 now,
             )
         with self._lock:
+            # PH-C1-004: a non-string pool_id (None is the common case, but
+            # also unhashable junk) fails closed as UNAVAILABLE instead of
+            # escaping TypeError from the dict lookup.
+            if not isinstance(pool_id, str):
+                return self._refuse(pool_id, req, "UNAVAILABLE",
+                                    f"unknown pool_id={pool_id!r}", now)
             pool = self.pools.get(pool_id)
             if pool is None:
                 return self._refuse(pool_id, req, "UNAVAILABLE",
                                     f"unknown pool_id={pool_id}", now)
+            # PH-C1-003: a non-dict req (None, list, ...) fails closed as
+            # HARD_CONSTRAINT instead of escaping AttributeError on .get.
+            if not isinstance(req, dict):
+                return self._refuse(pool_id, req, "HARD_CONSTRAINT",
+                                    f"req must be a dict, got "
+                                    f"{type(req).__name__}", now)
             try:
                 units = _i64(req.get("units", 1), "units")
             except NumericContractViolation as exc:
@@ -859,6 +871,15 @@ def _ref_is_terminal(ref: str, terminal_results: dict) -> bool:
     return ref in terminal_results
 
 
+def _sched_unit_ref(alloc: dict) -> str:
+    """Terminal-ordering key for one allocation: unit_ref, else task_id.
+
+    Mirrors driver._terminal_ref — the key settle() registers and
+    schedule_order gates on. Kept in one place so the two cannot drift.
+    """
+    return str(alloc.get("unit_ref", "") or alloc.get("task_id", ""))
+
+
 def schedule_order(allocations: list, terminal_results: dict) -> list:
     """Schedule op: return the schedulable subset of allocations in
     deterministic order.
@@ -871,7 +892,10 @@ def schedule_order(allocations: list, terminal_results: dict) -> list:
         A depends_on_bundles entry naming a bundle absent from this batch
         blocks scheduling (fail-closed: unverifiable dependency).
       - Tier 1 kit: schedulable when ALL t2_result_refs are terminal AND
-        evidence_refs is non-empty.
+        evidence_refs is non-empty. Degenerate kit with no T2 tier (every
+        goal standalone): schedulable when ALL T3 unit refs are terminal
+        (completed OR dead_letter — partial composition); with neither T2
+        nor T3 refs, only bound evidence admits it.
     Within a tier, allocations sort by task_id for determinism.
 
     Canonical gate key: top-level "t3_result_refs", as emitted by
@@ -917,11 +941,29 @@ def schedule_order(allocations: list, terminal_results: dict) -> list:
             # Canonical keys per sec 21: "tier2_result_refs", "evidence_refs".
             refs = scope.get("tier2_result_refs", [])
             evidence = scope.get("evidence_refs", [])
-            if refs and all(_ref_is_terminal(r, terminal_results) for r in refs) and evidence:
-                ready.append(alloc)
-            elif not refs and evidence:
-                # Degenerate kit with no T2 refs but evidence present: schedulable.
-                ready.append(alloc)
+            if refs:
+                if (all(_ref_is_terminal(r, terminal_results) for r in refs)
+                        and evidence):
+                    ready.append(alloc)
+            else:
+                # Degenerate kit: no T2 tier (every goal standalone), so
+                # the kit integrates T3 units directly. HIGH 2026-10-10:
+                # gating this kit on evidence_refs (appended only by T2
+                # completion) left it structurally unschedulable — every
+                # no-T2 run ended "blocked: upstream never terminal" with
+                # surviving artifacts stranded. Schedulable once every T3
+                # unit is terminal (completed OR dead_letter):
+                # dead-lettered units contribute empty evidence and fail
+                # their checklist items — partial composition, never a
+                # blocked kit.
+                t3_refs = [_sched_unit_ref(a) for a in allocations
+                           if _check_tier(a.get("tier")) == 3]
+                if t3_refs and all(_ref_is_terminal(r, terminal_results)
+                                   for r in t3_refs):
+                    ready.append(alloc)
+                elif not t3_refs and evidence:
+                    # No T3 tier either: only bound evidence admits the kit.
+                    ready.append(alloc)
     # Deterministic order: structural T3 -> T2 -> T1, then task_id.
     order = {3: 0, 2: 1, 1: 2}
     ready.sort(key=lambda a: (order.get(a.get("tier"), 9), a.get("task_id", "")))

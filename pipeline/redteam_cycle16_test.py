@@ -236,7 +236,13 @@ def _write_wo(tmp_path, text, name="wo.txt"):
 def test_c16_driver_retry_seals(tmp_path, monkeypatch):
     """run_exec retry: attempt 1 fails (adapter_exception, retryable),
     attempt 2 completes. The two attempts land on distinct artifact paths
-    and every sealed attempt receipt matches its own file bytes."""
+    and every sealed attempt receipt matches its own file bytes.
+
+    HIGH 2026-10-10: the degenerate T1 kit (single standalone goal, no T2
+    tier) now runs after the T3 unit completes — previously it starved
+    ("blocked: upstream never terminal"). The kit's own attempt is
+    asserted too: it completes and its check passes (full composition).
+    """
     monkeypatch.chdir(tmp_path)
     wo = _write_wo(tmp_path, WO_RETRY)
     rd = tmp_path / "runs"
@@ -250,14 +256,21 @@ def test_c16_driver_retry_seals(tmp_path, monkeypatch):
     assert receipt.exists()
     run = json.loads(receipt.read_text(encoding="utf-8"))
     attempts = run["attempts"]
-    assert len(attempts) == 2, f"expected 2 attempts, got {len(attempts)}"
-    assert [a["attempt"] for a in attempts] == [1, 2]
-    assert attempts[0]["terminal_state"] == "failed"
-    assert attempts[1]["terminal_state"] == "completed"
-    refs = [a["attempt_receipt"]["artifact_ref"] for a in attempts]
+    assert len(attempts) == 3, f"expected 3 attempts, got {len(attempts)}"
+    t3 = [a for a in attempts if a["tier"] == 3]
+    t1 = [a for a in attempts if a["tier"] == 1]
+    assert [a["attempt"] for a in t3] == [1, 2]
+    assert t3[0]["terminal_state"] == "failed"
+    assert t3[1]["terminal_state"] == "completed"
+    refs = [a["attempt_receipt"]["artifact_ref"] for a in t3]
     assert refs[1] != "", "completed attempt must carry an artifact_ref"
     # Distinct paths: no overwrite across the retry.
     assert len(set(refs)) == 2 or refs[0] == ""
+    # The degenerate kit ran and passed (not blocked).
+    assert len(t1) == 1 and t1[0]["terminal_state"] == "completed"
+    kit_checks = [c for c in run["checks"] if c["tier"] == 1]
+    assert len(kit_checks) == 1 and kit_checks[0]["outcome"] == "pass"
+    assert run["blocked"] == []
     completed = attempts[1]["attempt_receipt"]
     data = Path(completed["artifact_ref"]).read_bytes()
     assert completed["artifact_sha256"] == hashlib.sha256(data).hexdigest()

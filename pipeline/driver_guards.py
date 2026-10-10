@@ -52,7 +52,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 try:  # pytest run from inside pipeline/ (bare-module convention)
     import allocate
@@ -228,13 +228,17 @@ def t2_check_ready(bundle: Dict[str, Any],
 
 
 def t1_check_ready(kit: Dict[str, Any],
-                   terminal_results: Dict[str, Any]) -> bool:
+                   terminal_results: Dict[str, Any],
+                   allocations: Sequence[Dict[str, Any]] = ()) -> bool:
     """T1 coherence check may run only after ALL T2 refs are terminal.
 
     Refs are gathered from kit["t2_result_refs"], the T1 scope's
     "tier2_result_refs", and the check_ids of kit["tier2_refs"]. Degenerate
-    kit with no T2 refs but bound evidence: ready (mirrors
-    allocate.schedule_order). Otherwise fail-closed."""
+    kit with no T2 tier: ready once every T3 unit ref (from allocations)
+    is terminal — completed OR dead_letter (partial composition; mirrors
+    allocate.schedule_order, HIGH 2026-10-10). With neither T2 nor T3
+    refs, bound evidence alone admits the kit. Otherwise fail-closed.
+    """
     scope = kit.get("context_scope", {})
     if not isinstance(scope, dict):
         scope = {}
@@ -245,6 +249,20 @@ def t1_check_ready(kit: Dict[str, Any],
         refs += [r.get("check_id") for r in t2_refs
                  if isinstance(r, dict) and r.get("check_id")]
     refs = [r for r in refs if r]
+    if refs:
+        return all(check_ref_terminal(r, terminal_results) for r in refs)
+    t3_refs = [str(a.get("unit_ref", "") or a.get("task_id", ""))
+               for a in (allocations or []) if a.get("tier") == 3]
+    t3_refs = [r for r in t3_refs if r]
+    if t3_refs:
+        return all(check_ref_terminal(r, terminal_results) for r in t3_refs)
+    evidence = scope.get("evidence_refs", []) or kit.get("evidence_refs", [])
+    return bool(evidence)
+
+
+# ---------------------------------------------------------------------------
+# Fixed retry loop (driver-bound max attempts)
+# ---------------------------------------------------------------------------
     if refs:
         return all(check_ref_terminal(r, terminal_results) for r in refs)
     evidence = scope.get("evidence_refs", []) or kit.get("evidence_refs", [])
@@ -371,9 +389,15 @@ class RetryLoop:
         failure_class = classify_check(result)
         if failure_class is None:
             return {"action": "ok", "check": result.to_dict()}
-        return self.handle_failure(
+        outcome = self.handle_failure(
             task_id, tier, failure_class, attempt, dependents,
             reason=f"check {result.op} outcome={result.passed}")
+        # The verdict is evidence even when the action isn't "ok": a
+        # check that ran and failed must leave its honest verdict sealed
+        # in the run receipt (HIGH 2026-10-10 — a failed T1 gate must
+        # name its missing pieces, not evaporate into "blocked").
+        outcome["check"] = result.to_dict()
+        return outcome
 
 
 # ---------------------------------------------------------------------------

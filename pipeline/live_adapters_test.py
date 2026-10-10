@@ -268,3 +268,58 @@ def test_ds_pacing_skips_when_due():
     now[0] += DEEPSEEK_MIN_INTERVAL_S + 1.0
     a._pace()
     assert slept == []
+
+
+# ---------------------------------------------------------------------------
+# HIGH 2026-10-10: raw-dir containment contract vs standalone adapters
+# ---------------------------------------------------------------------------
+
+def _repo_root():
+    import live_adapters as _la
+    return Path(_la.__file__).resolve().parent.parent
+
+
+def test_raw_dir_matches_standalone_adapter_convention():
+    # The C17-002 containment pinned adapters/raw/, but every standalone
+    # adapter (gemini/nvidia/ai_router/litebox/subprocess_adapter) writes
+    # Path(__file__).resolve().parent[.parent] / "raw" == compute/raw/.
+    # _read_text refused every successful real-adapter call. The root must
+    # be the writers' convention.
+    import live_adapters as _la
+    repo = _repo_root()
+    assert _la._raw_dir().resolve() == (repo / "raw").resolve()
+    for name in ("gemini.py", "nvidia.py", "ai_router.py", "litebox.py",
+                 "subprocess_adapter.py"):
+        src = repo / "adapters" / name
+        assert src.is_file(), f"standalone adapter missing: {name}"
+        # parent.parent / "raw" covers both spellings in-tree
+        # (ADAPTER_DIR.parent / "raw" and Path(__file__).parent.parent).
+        convention = src.resolve().parent.parent / "raw"
+        assert _la._raw_dir().resolve() == convention.resolve(), name
+
+
+def test_read_text_accepts_standalone_adapter_ref():
+    # Faithful replay of the defect: adapters/gemini.py writes
+    # ADAPTER_DIR.parent / "raw" / "<execution_id>.txt" and sets
+    # raw_output_ref to it. _read_text must read it, not refuse.
+    import live_adapters as _la
+    repo = _repo_root()
+    gemini_py = repo / "adapters" / "gemini.py"
+    raw_dir = gemini_py.resolve().parent.parent / "raw"
+    raw_dir.mkdir(exist_ok=True)
+    p = raw_dir / "c17t-standalone-replay.txt"
+    p.write_text("real adapter output")
+    _RAW_FIXTURES.append(p)
+    assert _la._read_text({"raw_output_ref": str(p)}) == "real adapter output"
+
+
+def test_read_text_still_refuses_outside_raw_dir(tmp_path):
+    # C17-002 containment survives the move: a ref outside compute/raw/
+    # is still a named AdapterError, never a silent "".
+    import live_adapters as _la
+    from live_adapters import _read_text, AdapterError
+    outside = tmp_path / "evil.txt"
+    outside.write_text("x")
+    with pytest.raises(AdapterError, match="outside the adapter raw dir"):
+        _read_text({"raw_output_ref": str(outside)})
+    assert _la._raw_dir().resolve() != tmp_path.resolve()

@@ -179,8 +179,19 @@ class GeminiDirectAdapter:
 
 
 def _raw_dir() -> Path:
-    """The only directory raw provider output may be read from."""
-    return ADAPTERS_DIR / "raw"
+    """The only directory raw provider output may be read from.
+
+    ~/workspace/compute/raw/ — the same directory every standalone adapter
+    (gemini, nvidia, ai_router, litebox, subprocess_adapter) writes via
+    ``Path(__file__).resolve().parent[.parent] / "raw"``. The C17-002
+    containment previously pinned adapters/raw/, which no standalone
+    adapter ever wrote to, so every successful real-adapter call was
+    refused by _read_text (HIGH 2026-10-10: Gemini path non-functional).
+    Containment properties are unchanged — only the root moved to the
+    writers' convention: resolve, parent-equality, no symlinks, regular
+    file only.
+    """
+    return ADAPTERS_DIR.parent / "raw"
 
 
 def _read_text(ex: dict) -> str:

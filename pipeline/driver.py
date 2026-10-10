@@ -694,15 +694,30 @@ def _terminal_ref(tier: int, alloc: dict) -> str:
     return str(alloc.get("unit_ref", "") or alloc.get("task_id", ""))
 
 
+def _checklist_item_goal_n(item) -> int | None:
+    """Goal number from a "n: title" checklist item; None if unparseable."""
+    if not isinstance(item, str):
+        return None
+    try:
+        return int(item.split(":", 1)[0].strip())
+    except (ValueError, TypeError):
+        return None
+
+
 def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
-                       unit_texts: dict, t2_texts: dict):
+                       unit_texts: dict, t2_texts: dict, terminal: dict):
     """Build (unit, artifact) inputs for run_tier_check from raw plan data.
 
     T3: the unit's completion condition over its own artifact.
     T2: consistency over the bundle's T3 result refs PLUS the bundle's own
         artifact (the bundle's output is itself an item it must have
         consumed; a bundle with no T3 refs still binds its own evidence).
-    T1: coherence over the integrated T2 outputs.
+    T1: coherence over the integrated T2 outputs; degenerate kit (no T2
+        tier) integrates T3 unit artifacts directly, with dead-lettered
+        units contributing empty evidence and failing their checklist
+        items (partial composition — HIGH 2026-10-10).
+    terminal: ref -> settle payload; completed units carry {"check":
+        check_dict} with the T3 check's pass verdict.
     """
     task_id = alloc["task_id"]
     unit_ref = alloc.get("unit_ref", "")
@@ -727,25 +742,59 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
     kit = plan["kit_raw"]
     scope = kit.get("context_scope", {}) or {}
     all_bids = list(scope.get("tier2_result_refs") or [])
-    t2_refs = [{"check_id": bid,
-                "outcome": ("pass"
-                            if t2_texts.get(bid, (None, "fail"))[1] == "pass"
-                            else "fail")}
-               for bid in all_bids]
+    checklist = list(scope.get("full_checklist") or [])
+    if all_bids:
+        t2_refs = [{"check_id": bid,
+                    "outcome": ("pass"
+                                if t2_texts.get(bid, (None, "fail"))[1] == "pass"
+                                else "fail")}
+                   for bid in all_bids]
+        integrated_text = "\n".join(t[0] for t in t2_texts.values())
+        evidence_per_item = {item: [checks.content_hash(integrated_text)]
+                             for item in checklist}
+    else:
+        # Degenerate kit (no T2 tier): integrate T3 unit artifacts
+        # directly. Only units whose T3 check passed contribute text;
+        # dead-lettered/failed units contribute nothing and fail their
+        # checklist items — the kit composes what survived instead of
+        # blocking on what didn't.
+        t3_units = [u for u in (plan.get("raw_units") or [])
+                    if isinstance(u, dict) and u.get("unit_id")]
+
+        def _t3_passed(uid: str) -> bool:
+            chk = (terminal.get(uid) or {}).get("check") or {}
+            return chk.get("pass") is True
+
+        passed_ids = [u["unit_id"] for u in t3_units
+                      if _t3_passed(u["unit_id"])]
+        t2_refs = [{"check_id": u["unit_id"],
+                    "outcome": ("pass" if _t3_passed(u["unit_id"])
+                                else "fail")}
+                   for u in t3_units]
+        integrated_text = "\n".join(unit_texts.get(uid, "")
+                                    for uid in passed_ids)
+        by_goal: dict = {}
+        for u in t3_units:
+            by_goal.setdefault(u.get("goal_n"), []).append(u["unit_id"])
+        evidence_per_item = {}
+        for item in checklist:
+            n = _checklist_item_goal_n(item)
+            evidence_per_item[item] = [
+                checks.content_hash(unit_texts[uid])
+                for uid in by_goal.get(n, [])
+                if _t3_passed(uid) and uid in unit_texts
+            ]
     kit_unit = {
         "task_id": task_id,
         "tier2_refs": t2_refs,
-        "checklist": list(scope.get("full_checklist") or []),
+        "checklist": checklist,
         "acceptance": {},
         "context_scope": dict(scope),
     }
-    integrated = {"task_id": task_id,
-                  "content": "\n".join(t[0] for t in t2_texts.values())}
+    integrated = {"task_id": task_id, "content": integrated_text}
     # The integrated artifact is the bound evidence for every checklist
     # item: T1 owns the whole work order, one integrated output.
-    kit_unit["evidence_per_item"] = {
-        item: [checks.content_hash(integrated["content"])]
-        for item in kit_unit["checklist"]}
+    kit_unit["evidence_per_item"] = evidence_per_item
     return kit_unit, integrated
 
 
@@ -799,6 +848,12 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     dispatch_client: shadow defaults to FakeDispatchClient (hermetic);
     live defaults to the real dispatch module.
     """
+    # PH-C1-002: a programmatic caller passing args=None gets a plain
+    # error, never a raw AttributeError deep in the run.
+    if args is None:
+        print("error: run_exec: args is required (got None); refusing",
+              file=sys.stderr)
+        return EXIT_RUN_FAILED
     if mode == "live" and adapter is None:
         print("error: --live requires an injected provider adapter "
               "(adapter=None); refusing to run a silent dry-run",
@@ -970,6 +1025,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                         [alloc], None, adapter, run_dir, mode=mode,
                         t3_results=t3_results,
                         attempt_index_map={task_id: n - 1},
+                        timeout_seconds=getattr(args, "timeout_secs", None),
                         dispatch_client=dispatch_client)
                     record = records[0]
                 except driver_dispatch.DispatchError as exc:
@@ -1012,7 +1068,8 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                             unit_texts[unit_ref] = text
                             try:
                                 check_unit, check_art = _check_unit_shapes(
-                                    tier, alloc, plan, unit_texts, t2_texts)
+                                    tier, alloc, plan, unit_texts, t2_texts,
+                                    terminal)
                                 check = driver_guards.run_tier_check(
                                     tier, check_unit, check_art)
                             except Exception as exc:  # check itself broke
@@ -1075,6 +1132,23 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                         kit_scope.setdefault("evidence_refs", []).append(
                             entry["receipt_digest"])
                     break
+                if action != "ok" and outcome.get("check") is not None:
+                    # A check ran and its verdict failed (or was unknown):
+                    # seal the honest verdict even though the task is now
+                    # dead-lettered/blocked/failed. Without this, a failed
+                    # T1 gate evaporates into a bare "blocked" with no
+                    # record of what it actually verified.
+                    check = outcome["check"]
+                    checks.append({
+                        "task_id": task_id, "tier": tier,
+                        "op": check.get("op", ""),
+                        "outcome": ("pass" if check.get("pass") is True
+                                    else "fail" if check.get("pass") is False
+                                    else "unknown"),
+                        "evidence_refs": list(check.get("evidence_refs", [])),
+                        "measured": dict(check.get("measured", {})),
+                        "terminal_action": action,
+                    })
                 if action == "dead_letter":
                     dl_receipt = outcome["receipt"]
                     dead_letters.append({

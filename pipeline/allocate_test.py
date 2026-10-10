@@ -475,3 +475,47 @@ def test_seed_pools_labels_provenance():
     for p in pools.values():
         assert p["tpm_in_limit"] is UNMEASURED
         assert p["concurrency_limit"] is UNMEASURED
+
+
+# ---------------------------------------------------------------------------
+# HIGH 2026-10-10: degenerate T1 kit (no T2 tier) must not starve
+# ---------------------------------------------------------------------------
+
+def _degen_allocs():
+    t3 = [
+        {"tier": 3, "task_id": "task-t3a", "unit_ref": "t3-aaa"},
+        {"tier": 3, "task_id": "task-t3b", "unit_ref": "t3-bbb"},
+    ]
+    kit = {
+        "tier": 1, "task_id": "task-k1", "unit_ref": "was-k1",
+        "assignment": {"context_scope": {"tier2_result_refs": [],
+                                        "evidence_refs": [],
+                                        "full_checklist": ["1: a", "2: b"]}},
+    }
+    return t3 + [kit]
+
+
+def test_schedule_order_degen_kit_held_until_t3_terminal():
+    allocs = _degen_allocs()
+    ready = schedule_order(allocs, {})
+    assert [a["task_id"] for a in ready] == ["task-t3a", "task-t3b"]
+    ready = schedule_order(allocs, {"t3-aaa": {"check": {"pass": True}}})
+    assert [a["task_id"] for a in ready] == ["task-t3a", "task-t3b"]
+
+
+def test_schedule_order_degen_kit_releases_on_dead_letter():
+    # dead_letter is terminal: the kit releases for partial composition
+    # instead of ending "blocked: upstream never terminal".
+    allocs = _degen_allocs()
+    terminal = {"t3-aaa": {"check": {"pass": True}},
+                "t3-bbb": {"terminal": "dead_letter"}}
+    ready = schedule_order(allocs, terminal)
+    assert [a["task_id"] for a in ready] == ["task-t3a", "task-t3b", "task-k1"]
+
+
+def test_schedule_order_degen_kit_all_completed():
+    allocs = _degen_allocs()
+    terminal = {"t3-aaa": {"check": {"pass": True}},
+                "t3-bbb": {"check": {"pass": True}}}
+    ready = schedule_order(allocs, terminal)
+    assert [a["task_id"] for a in ready] == ["task-t3a", "task-t3b", "task-k1"]

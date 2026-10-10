@@ -456,3 +456,64 @@ def test_live_cli_without_adapter_is_plain_error(tmp_path, capsys):
     rc = driver.main([wo, "--live", "--run-dir", rd])
     assert rc == 1
     assert "adapter" in capsys.readouterr().err.lower()
+
+
+# ---------------------------------------------------------------------------
+# HIGH 2026-10-10: degenerate T1 kit partial composition
+# ---------------------------------------------------------------------------
+
+def _degen_plan():
+    return {
+        "kit_raw": {
+            "assignment_id": "was-k1",
+            "context_scope": {
+                "full_checklist": ["1: Alpha", "2: Beta"],
+                "objective": "degenerate kit proof",
+                "tier2_result_refs": [],
+                "evidence_refs": [],
+            },
+        },
+        "raw_units": [
+            {"unit_id": "t3-aaa", "goal_n": 1},
+            {"unit_id": "t3-bbb", "goal_n": 2},
+        ],
+        "raw_bundles": [],
+    }
+
+
+def test_degen_kit_integrates_surviving_t3_units():
+    plan = _degen_plan()
+    unit_texts = {"t3-aaa": "alpha artifact text"}
+    terminal = {"t3-aaa": {"check": {"pass": True}},
+                "t3-bbb": {"terminal": "dead_letter"}}
+    alloc = {"task_id": "task-k1", "tier": 1}
+    kit_unit, integrated = driver._check_unit_shapes(
+        1, alloc, plan, unit_texts, {}, terminal)
+    # Surviving unit composed; dead unit contributes nothing.
+    assert integrated["content"] == "alpha artifact text"
+    assert kit_unit["tier2_refs"] == [
+        {"check_id": "t3-aaa", "outcome": "pass"},
+        {"check_id": "t3-bbb", "outcome": "fail"},
+    ]
+    import checks
+    assert kit_unit["evidence_per_item"]["1: Alpha"] == [
+        checks.content_hash("alpha artifact text")]
+    assert kit_unit["evidence_per_item"]["2: Beta"] == []
+    # The verdict is an honest fail naming the dead unit — not a block.
+    result = driver_guards.run_tier_check(1, kit_unit, integrated)
+    assert result.passed is False
+    assert result.measured["t2_nonpass_refs"] == ["t3-bbb"]
+    assert result.measured["uncovered_items"] == ["2: Beta"]
+
+
+def test_degen_kit_all_survive_passes():
+    plan = _degen_plan()
+    unit_texts = {"t3-aaa": "alpha text", "t3-bbb": "beta text"}
+    terminal = {"t3-aaa": {"check": {"pass": True}},
+                "t3-bbb": {"check": {"pass": True}}}
+    alloc = {"task_id": "task-k1", "tier": 1}
+    kit_unit, integrated = driver._check_unit_shapes(
+        1, alloc, plan, unit_texts, {}, terminal)
+    assert integrated["content"] == "alpha text\nbeta text"
+    result = driver_guards.run_tier_check(1, kit_unit, integrated)
+    assert result.passed is True

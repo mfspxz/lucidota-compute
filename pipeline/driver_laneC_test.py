@@ -397,3 +397,16 @@ def test_pool_for_bad_tier(tmp_path):
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     with pytest.raises(allocate.AllocatorError):
         guard.pool_for(9)
+
+
+def test_t1_degenerate_kit_ready_on_t3_terminal():
+    # HIGH 2026-10-10 mirror of allocate.schedule_order: a degenerate kit
+    # (no T2 tier) is ready once every T3 unit ref is terminal —
+    # dead_letter counts, so partial composition proceeds.
+    kit = {"task_id": "k", "context_scope": {"tier2_result_refs": []}}
+    allocs = [{"tier": 3, "task_id": "t-a", "unit_ref": "u-a"},
+              {"tier": 3, "task_id": "t-b", "unit_ref": "u-b"}]
+    assert not t1_check_ready(kit, {}, allocs)
+    assert not t1_check_ready(kit, {"u-a": {}}, allocs)
+    assert t1_check_ready(
+        kit, {"u-a": {}, "u-b": {"terminal": "dead_letter"}}, allocs)

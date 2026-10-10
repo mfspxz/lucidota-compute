@@ -156,9 +156,14 @@ def test_c17f_read_text_null_byte(tmp_path):
 
 def test_c17g_read_text_legit_path(tmp_path):
     """The legitimate flow still works: a real raw file written by the
-    adapter's own convention reads back."""
-    from live_adapters import _read_text, ADAPTERS_DIR
-    raw_dir = ADAPTERS_DIR / "raw"
+    adapter's own convention reads back.
+
+    HIGH 2026-10-10: the convention moved from adapters/raw/ to
+    compute/raw/ (the dir every standalone adapter actually writes).
+    The test tracks _raw_dir(), not a hardcoded path.
+    """
+    from live_adapters import _read_text, _raw_dir
+    raw_dir = _raw_dir()
     raw_dir.mkdir(exist_ok=True)
     legit = raw_dir / "c17-legit-check.txt"
     try:
