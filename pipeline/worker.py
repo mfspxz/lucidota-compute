@@ -61,7 +61,19 @@ from typing import Any
 _COMPUTE_DIR = Path(__file__).resolve().parent.parent
 if str(_COMPUTE_DIR) not in sys.path:
     sys.path.insert(0, str(_COMPUTE_DIR))
-import dispatch as _dispatch_module  # noqa: E402  (compute/dispatch.py, kept)
+# Deterministic module identity: pipeline/ also ships a dispatch.py, and a
+# plain `import dispatch` resolves to whichever copy won the sys.path /
+# sys.modules race first (pipeline/dispatch_test.py deliberately puts
+# pipeline/ first). The supervision protocol is compute/dispatch.py —
+# identified by create_dispatch — so load it by file location under a
+# private name. Never touches sys.modules["dispatch"]; other consumers
+# keep their own binding.
+import importlib.util as _ilu  # noqa: E402
+_dispatch_spec = _ilu.spec_from_file_location(
+    "_supervision_dispatch", _COMPUTE_DIR / "dispatch.py")  # noqa: E402
+_dispatch_module = _ilu.module_from_spec(_dispatch_spec)  # noqa: E402
+sys.modules["_supervision_dispatch"] = _dispatch_module  # noqa: E402
+_dispatch_spec.loader.exec_module(_dispatch_module)  # noqa: E402
 
 try:  # package import (pipeline.worker)
     from .prompts import (

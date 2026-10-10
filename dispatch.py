@@ -110,10 +110,19 @@ def _load_events() -> list[dict]:
 
 
 def _fold_state() -> dict[str, dict]:
-    """Fold the append-only event log into current per-dispatch state."""
+    """Fold the append-only event log into current per-dispatch state.
+
+    Records without dispatch_id are foreign to the supervision log (e.g.
+    the legacy trial-5 synthetic fold records sharing this file before
+    fold-file separation) and are skipped: the fold is keyed on
+    dispatch_id and cannot fold a record that lacks it. Skipping is
+    fail-closed — a hard crash here would take down all supervision reads.
+    """
     state: dict[str, dict] = {}
     for ev in _load_events():
-        did = ev["dispatch_id"]
+        did = ev.get("dispatch_id")
+        if not did:
+            continue
         e = ev["event"]
         if e == "dispatched":
             state[did] = {

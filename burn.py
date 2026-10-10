@@ -32,6 +32,12 @@ from pathlib import Path
 
 CDIR = Path("/home/hatch/workspace/compute")
 
+# Fold-file separation: the synthetic dispatch fold (engine actuals) lives in
+# its own file. It MUST NOT share dispatch.py's supervision event log
+# (dispatches.jsonl); two writers on one file crashed _fold_state() with
+# KeyError on records lacking dispatch_id (fold-separation lane, trial 5).
+DISPATCH_FOLD_PATH = CDIR / "dispatch-fold.jsonl"
+
 # *** MUST BE FIRST: sys.path[0] is CDIR (script dir) and CDIR contains its
 # own queue.py (the production queue). Any `import queue` — notably inside
 # concurrent.futures.thread — would otherwise bind compute's queue.py and
@@ -723,9 +729,15 @@ def _synth_quota():
 
 
 def _append_dispatch_fold(actual: dict) -> None:
-    """Append one synthetic actual to the dispatch fold (engine-locked)."""
+    """Append one synthetic actual to the dispatch fold (engine-locked).
+
+    Writes ONLY to DISPATCH_FOLD_PATH — never to dispatch.py's supervision
+    event log (dispatches.jsonl). Fold-file separation is load-bearing:
+    the supervision fold is keyed on dispatch_id and cannot fold foreign
+    records.
+    """
     with _lock:
-        with open(CDIR / "dispatches.jsonl", "a",
+        with open(DISPATCH_FOLD_PATH, "a",
                   encoding="utf-8") as fh:
             fh.write(json.dumps(actual, sort_keys=True) + "\n")
 

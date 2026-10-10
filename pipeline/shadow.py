@@ -76,6 +76,10 @@ PLANS_PATH = CDIR / "pipeline-plans.jsonl"
 RECEIPTS_PATH = CDIR / "pipeline-shadow-receipts.jsonl"
 EXECUTIONS_PATH = CDIR / "executions.jsonl"
 DISPATCHES_PATH = CDIR / "dispatches.jsonl"
+# Fold-file separation: synthetic dispatch-fold actuals live here, NOT in
+# dispatch.py's supervision event log. The writer (burn._append_dispatch_fold)
+# and this reader must agree on the path; the default below is the contract.
+DISPATCH_FOLD_PATH = CDIR / "dispatch-fold.jsonl"
 SHADOW_DIR = CDIR / "pipeline-shadow"
 
 ACTOR = "pipeline-shadow"
@@ -657,9 +661,16 @@ def build_shadow_plan(*, queue_records, quota_observation, govern_fn,
 # ---------------------------------------------------------------------------
 
 def actuals_from_dispatch_fold(*, since_ts: str,
-                               dispatches_path: Path = DISPATCHES_PATH):
-    """Actual dispatches from the dispatch.py fold: append-only events with
-    task_id + source + ts. Returns (actuals, skipped_lines)."""
+                               dispatches_path: Path = DISPATCH_FOLD_PATH):
+    """Actual dispatches from the synthetic dispatch fold: append-only
+    actuals with task_id + source + ts (+slot_id). Returns
+    (actuals, skipped_lines).
+
+    Reads the dedicated fold file (dispatch-fold.jsonl), NOT dispatch.py's
+    supervision event log (dispatches.jsonl) — fold-file separation. The
+    legacy trial-5 fold records still inside dispatches.jsonl remain
+    readable by passing dispatches_path explicitly.
+    """
     return _read_actuals(dispatches_path, since_ts, _fold_row)
 
 
