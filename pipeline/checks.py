@@ -91,7 +91,14 @@ def content_hash(content: Any) -> str:
 # CheckResult
 # ---------------------------------------------------------------------------
 
-_CHECKRESULT_FIELDS = ("task_id", "tier", "op", "pass", "evidence_refs", "measured")
+_CHECKRESULT_FIELDS = ("task_id", "tier", "op", "pass", "evidence_refs",
+                       "measured", "severity")
+
+# Severity vocabulary for check failures (adoption sprint 2026-10-10,
+# cf. Dagster @asset_check severities). "fail" = dead-letter (current
+# behavior, the default); "warn" = record in the falsification log and
+# continue (no dead-letter). Only meaningful when passed is False.
+SEVERITIES = frozenset({"fail", "warn"})
 
 
 @dataclass(frozen=True)
@@ -101,6 +108,11 @@ class CheckResult:
     `passed` is tri-state: True (pass), False (fail), None (unknown).
     Field serializes as "pass" (brief field name); `pass` is a Python
     keyword so the attribute is `passed`.
+
+    `severity` describes what a *failure* does: "fail" dead-letters the
+    unit (the historical behavior, and the default), "warn" records the
+    failure in the falsification log without dead-lettering. Ignored
+    unless passed is False.
     """
 
     task_id: str
@@ -109,6 +121,7 @@ class CheckResult:
     passed: Optional[bool]
     evidence_refs: List[str] = field(default_factory=list)
     measured: Dict[str, Any] = field(default_factory=dict)
+    severity: str = "fail"
 
     def __post_init__(self) -> None:
         if not isinstance(self.task_id, str) or not self.task_id:
@@ -145,6 +158,21 @@ class CheckResult:
                 raise ValueError(
                     f"measured[{key!r}]: non-finite float would emit invalid JSON"
                 )
+        if self.severity not in SEVERITIES:
+            raise ValueError(
+                f"severity: {self.severity!r} not in {sorted(SEVERITIES)}"
+            )
+
+    def gate_action(self) -> str:
+        """What the driver gate should do: "pass", "warn", "fail", "unknown".
+
+        warn = record in the falsification log, do NOT dead-letter.
+        """
+        if self.passed is True:
+            return "pass"
+        if self.passed is None:
+            return "unknown"
+        return "warn" if self.severity == "warn" else "fail"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -154,6 +182,7 @@ class CheckResult:
             "pass": self.passed,
             "evidence_refs": list(self.evidence_refs),
             "measured": dict(self.measured),
+            "severity": self.severity,
         }
 
     @classmethod
@@ -173,6 +202,7 @@ class CheckResult:
             passed=data["pass"],
             evidence_refs=data.get("evidence_refs", []),
             measured=data.get("measured", {}),
+            severity=data.get("severity", "fail"),
         )
 
 
