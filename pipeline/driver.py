@@ -41,6 +41,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -637,6 +638,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
                        composition: dict | None = None,
                        provider_call_budget: int | None = None,
                        provider_calls_made: int = 0,
+                       pipeline_code_ref: dict | None = None,
                        started_at: str, finished_at: str,
                        wall_seconds: float, aborted: bool) -> dict:
     sealed = [{"receipt_id": a.get("receipt_id", ""),
@@ -681,6 +683,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "provider_call_budget": {"max": provider_call_budget,
                                  "used": provider_calls_made},
+        "pipeline_code_ref": dict(pipeline_code_ref or {}),
         "started_at": started_at,
         "finished_at": finished_at,
         "wall_seconds": round(wall_seconds, 3),
@@ -1161,6 +1164,54 @@ def _sleep_kill_aware(sleep_fn, total_s: float, step_s: float = 1.0) -> bool:
     return True
 
 
+def _pipeline_code_ref(pdir=None) -> dict:
+    """Identify the pipeline code that produced a run (MEDIUM wave7
+    torn-read 2026-10-10).
+
+    Run receipts attested work_order_sha256 but nothing about the code
+    that ran: a run launched during a hardening edit window could
+    execute a torn-but-valid module state and seal a receipt
+    unattributable to any committed code. The receipt now carries a
+    tree hash over pipeline/*.py (the actual bytes imported, including
+    uncommitted edits) plus the git HEAD and dirty flag when the tree
+    is a git repo. Two receipts from different code states are
+    distinguishable by tree_sha256.
+
+    pdir is injectable for tests (default: this file's directory).
+    """
+    pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    n = 0
+    for f in sorted(pdir.glob("*.py")):
+        try:
+            digest = hashlib.sha256(f.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        h.update(f.name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(digest.encode("utf-8"))
+        h.update(b"\x00")
+        n += 1
+    ref: dict = {"kind": "pipeline-tree/1", "tree_sha256": h.hexdigest(),
+                 "files": n}
+    # git HEAD is best-effort context, never a run failure.
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(pdir.parent), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10)
+        if head.returncode == 0 and head.stdout.strip():
+            ref["git_head"] = head.stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(pdir.parent), "status", "--porcelain",
+             "--", "pipeline/"],
+            capture_output=True, text=True, timeout=10)
+        if dirty.returncode == 0:
+            ref["git_dirty"] = bool(dirty.stdout.strip())
+    except Exception:
+        pass
+    return ref
+
+
 def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
              wo_bytes: bytes, adapter=None, quota_guard=None,
              dispatch_client=None, sleep_fn=None) -> int:
@@ -1215,6 +1266,10 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         return EXIT_RUN_FAILED
     started_at = _utc_iso()
     t0 = time.monotonic()
+    # MEDIUM wave7 torn-read 2026-10-10: seal the pipeline code identity
+    # (tree hash over pipeline/*.py + git HEAD/dirty) into the run
+    # receipt, so receipts from different code states are distinguishable.
+    pipeline_code_ref = _pipeline_code_ref()
 
     # Plan with a dry (non-spending) coordinator; quota is reserved per
     # dispatch by the guard below — planning never spends.
@@ -1678,6 +1733,7 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
         kill_events=kill_events, composition=composition,
         quota_used=quota_used,
         provider_call_budget=budget, provider_calls_made=provider_calls_made,
+        pipeline_code_ref=pipeline_code_ref,
         started_at=started_at, finished_at=finished_at,
         wall_seconds=wall, aborted=aborted)
     report = _build_report(receipt, run_dir)
@@ -1742,6 +1798,7 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
         work_order_sha256=wo_sha, mode="dry-run", provider=args.provider,
         plan=plan, attempts=[], checks=[], dead_letters=[], blocked=[],
         guard_trips=[], quota_used={}, started_at=started_at,
+        pipeline_code_ref=_pipeline_code_ref(),
         finished_at=_utc_iso(), wall_seconds=0.0, aborted=False)
     report = _build_report(receipt, run_dir)
     try:

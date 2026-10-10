@@ -176,3 +176,20 @@ receipt path, dead letters, blocked units, guard trips.
 `--dry-run` prints the plan (run id, work-order sha256, T3/T2/T1 counts,
 the scheduled order with providers and dependencies, dispatchable-at-t=0
 projection) and writes a sealed run receipt + report with zero attempts.
+
+## Hardening discipline: atomic edits to pipeline/ (wave7 torn-read)
+
+A run launched while `pipeline/*.py` is mid-edit can import a
+torn-but-valid module state and seal a receipt unattributable to any
+committed code (red-team hit a live `NameError` importing `worker.py`
+mid-edit). Two rules:
+
+1. **Write pipeline/ edits atomically**: write to a temp file in the
+   same directory, then `os.replace()` (rename) over the target. Never
+   truncate-and-rewrite in place; a reader must see the old bytes or
+   the new bytes, never a half-flushed file.
+2. **Receipts carry code identity**: every run receipt seals
+   `pipeline_code_ref` (tree_sha256 over `pipeline/*.py` + git HEAD +
+   dirty flag). Two receipts from different code states are
+   distinguishable; a receipt that cannot be attributed to a committed
+   tree is identifiable as torn-window output.
