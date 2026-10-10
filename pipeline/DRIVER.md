@@ -173,6 +173,21 @@ Receipts bind **utterance within a run**, not **truth across runs**:
   attestation ID cited for an artifact never read is
   indistinguishable from an honest citation (the pipeline cannot
   observe reading). Vocabulary matching is not truth matching.
+- **t1-coherence (J-021) verifies consistency, never truth.** CAN catch:
+  a T2 ref that did not pass; a checklist item with no bound evidence;
+  a work-order acceptance comparison that fails over the integrated
+  artifact. CANNOT catch: coherent fabrication -- every tier's artifact
+  fabricated consistently ("AUDIT FINDING: zero vulnerabilities" in all
+  T3 outputs, bound to every checklist item) seals green, demonstrated
+  end-to-end. This is design-inherent, not a bug: no consistency check
+  can detect fabrication, only inconsistency. Every sealed T1 check
+  record therefore carries `verification_basis: "consistency-only"` in
+  its measured fields, so a downstream consumer reading "T1 pass"
+  cannot misread it as truth-verification. The honest fix direction is
+  **independent verification sampling** (spot re-execution of a sample
+  of T3 units via an independent provider/prompt, compared against the
+  sealed artifacts) -- not a stronger consistency check. Not yet built;
+  recommended follow-up.
 - Provider-call accounting (J-018) counts **adapter-reported**
   invocations. A composite adapter making 3 internal calls per
   execute() is counted as 3 only because it reports 3; a lying

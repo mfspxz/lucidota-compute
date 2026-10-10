@@ -759,6 +759,17 @@ def check_t1_coherence(kit: Dict[str, Any],
     evidence.extend(acc_evidence)
     measured["acceptance"] = acc_measured
 
+    # J-021 (cycle 42 2026-10-10): honest labeling. This check verifies
+    # internal consistency only -- T2 refs pass, checklist bound,
+    # acceptance comparisons hold. It has no independent source of truth
+    # and cannot detect coherent fabrication (a lying provider that
+    # fabricates consistently across all tiers seals green). The label
+    # is sealed in measured so "T1 pass" cannot be misread as
+    # truth-verification. Independent verification sampling (spot
+    # re-execution) is the documented follow-up, not a stronger
+    # consistency check.
+    measured["verification_basis"] = "consistency-only"
+
     return CheckResult(task_id=task_id, tier=1, op="t1-coherence",
                        passed=_combine(outcomes), evidence_refs=evidence,
                        measured=measured)
