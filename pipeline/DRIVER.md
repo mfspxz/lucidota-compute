@@ -210,16 +210,49 @@ independent party:
 - The falsification legacy pin is published to the **proof-ledger**
   (`pl claim`/`pl assert`, claim `falsification-legacy-pin`) with
   **first-write-wins** semantics: the earliest pin assertion is
-  authoritative; a second pin is conflicting-anchor tamper evidence.
-  An attacker who rewrites log + witness cannot move the pin without
-  rewriting the shared ledger chain (detectable by any independent
-  `pl audit`) or publishing a visibly conflicting second pin.
-  `verify()` checks the log against the ledger pin (batch8-cycle22).
+  authoritative; a second DISTINCT pin is conflicting-anchor tamper
+  evidence (identical re-publishes are a no-op, not a conflict).
+  `verify()` checks the log against the ledger pin
+  (batch8-cycle22) and fails CLOSED with `ledger_anchor_missing`
+  when the anchor applies but no pin exists -- a deleted ledger
+  must not verify clean (batch10-cycle28; HIGH ledger-deletion
+  fail-open, wave13).
 - The code-identity `identity_basis: git` is granted only for a commit
-  the operator pinned (`PIPELINE_EXPECTED_REF`) or that carries a good
-  signature; otherwise the basis is `tree` with an honest
-  `git_basis_rejected` label (batch8-cycle23). No silent highest-trust
-  attestation.
+  the operator pinned (`PIPELINE_EXPECTED_REF` as a full 40-hex SHA)
+  or that carries a good signature; a branch/tag name that resolves
+  to HEAD is labeled `branch-ref` (lower trust -- the name is
+  mutable); otherwise the basis is `tree` with an honest
+  `git_basis_rejected` label (batch8-cycle23, batch10-cycle29). No
+  silent highest-trust attestation.
+
+### Same-domain honesty (wave13 correction, 2026-10-10)
+
+Wave 13 demonstrated that the batch-8 "detectable by any independent
+`pl audit`" claim was **false**: a forged log + forged ledger
+(0.57s) passes both `F.verify()` and `pl audit` rc=0, because `pl
+audit` checks internal consistency only. Detection would require
+out-of-band head-hash comparison that nothing performs.
+
+The honest statement of what the ledger anchor buys:
+
+- On a single-user VM, the proof-ledger is the **same write domain**
+  as the falsification log (same user, same filesystem). Against an
+  attacker with full VM write access, the anchor is tamper-EVIDENCE,
+  not tamper-proofness: a dual rewrite is *cheap* (sub-second) and
+  *silent to all in-VM tooling*.
+- Its value is for **independent auditors holding out-of-band
+  heads**: anyone who recorded a chain-head hash outside the VM (or
+  before the attack window) can compare and detect the rewrite. The
+  anchor moves the attack from "undetectable, always" to
+  "detectable by an auditor with an out-of-band head" -- and only
+  if such an auditor exists.
+- **Operator guidance:** back up chain-head hashes out-of-band on a
+  schedule the pipeline cannot reach (the witness the pipeline can
+  never write). Concretely: after `publish-head`, copy the printed
+  `seq` + `head_hash` (and the `legacy_prefix_sha256` pin) to an
+  append-only store outside this VM -- a notebook, a second machine,
+  the operations ledger. An anchor nobody independently holds is a
+  tripwire with no one watching.
 
 Remaining in-domain anchors, named honestly:
 
@@ -231,11 +264,12 @@ Remaining in-domain anchors, named honestly:
 - A dirty tree's `tree_sha256` is self-attested (the measurer is part
   of the measured set). It catches accidental tears and uncommitted
   edits, not a malicious measurer.
-- An attacker with full VM write access who rewrites the ledger chain
-  too forges consistently — but that attack breaks the chain for every
-  other ledger consumer, unlike the silent single-file rewrite. The
-  bar moved from "undetectable" to "detectable by any independent
-  audit".
+- The ledger-deletion prelude (`rm` the ledger, then forge) is now
+  fail-closed (`ledger_anchor_missing`), but the dual rewrite
+  (log + ledger) remains silent to in-VM tooling -- see the
+  same-domain honesty section above. This is the residual the red
+  team keeps correctly re-finding: no in-VM anchor survives the VM's
+  own user.
 
 ## Report
 
