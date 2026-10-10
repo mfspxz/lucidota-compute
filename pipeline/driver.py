@@ -1459,6 +1459,29 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     if seal_keyed is None:
         seal_keyed = "PIPELINE_SEAL_KEY" in os.environ
     ref["seal_keyed"] = bool(seal_keyed)
+    # LOW wave11 code-ref env gaps (batch8-cycle24): PIPELINE_MODE
+    # (off/shadow/enforced -- determines whether the pipeline enforces
+    # anything at all) and PIPELINE_CANARY_SCOPE (read by
+    # compute/dispatch.py) change security properties without changing
+    # bytes. Recorded alongside, not hashed -- same treatment as
+    # adapter/provider/seal_keyed.
+    ref["pipeline_mode"] = os.environ.get("PIPELINE_MODE")
+    ref["canary_scope"] = os.environ.get("PIPELINE_CANARY_SCOPE")
+    # LOW wave11 rpm-state invisibility (batch8-cycle24): the Gemini
+    # token-bucket state gates whether provider calls are allowed but
+    # was invisible on all three axes (git-ignored, unhashed,
+    # unrecorded). Record its content hash when present -- state, not
+    # code, so it is recorded alongside, never mixed into
+    # tree_sha256 (which would make every run's hash unique).
+    rpm_state = pdir.parent / "adapters" / "gemini_rpm_state.json"
+    try:
+        if rpm_state.is_file():
+            ref["gemini_rpm_state_sha256"] = hashlib.sha256(
+                rpm_state.read_bytes()).hexdigest()
+        else:
+            ref["gemini_rpm_state_sha256"] = None
+    except OSError:
+        ref["gemini_rpm_state_sha256"] = None
     return ref
 
 

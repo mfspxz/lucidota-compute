@@ -149,9 +149,15 @@ Receipts bind **utterance within a run**, not **truth across runs**:
   collusion check fails strong authority-citing claims
   ("independently verified", "as verified by audit") that cite no
   evidence, and (wave9) resolves ID-shaped citations against the
-  run's minted reference set -- a cited-but-never-present ref fails
-  closed as `citation_unresolved`. What it cannot see: a **naked
-  fabrication that cites no authority at all** ("revenue is
+  unit's reference set -- a cited-but-never-present ref fails
+  closed as `citation_unresolved`. Since batch8-cycle23 that set is
+  **per-unit, not run-global**: only the refs the driver actually
+  gave that unit (its own attempt/task/envelope/assignment/unit
+  IDs, recorded as `refs_provided`). The wave-11 read-blindness
+  attack -- goal B citing goal A's REAL artifact hash, computed by
+  the rogue worker itself -- fails because goal A's hash was never
+  in goal B's set. What it cannot see: a **naked fabrication that
+  cites no authority at all** ("revenue is
   $999,999,999", no "verified by") passes the tripwire; a paraphrased
   verification claim that avoids every trigger phrase passes; a real
   attestation ID cited for an artifact never read is
@@ -182,6 +188,54 @@ ran, in order, with sealed evidence). *Content truth* requires
 independent verification outside the pipeline (re-execution, human
 review, external ground truth) — that boundary is structural, not a
 bug to patch.
+
+### Doctrine: trust anchors live outside the writer's write domain
+
+Waves 9–11 established the pattern: every trust anchor built *inside*
+the trust domain it anchors falls to an attacker with write access to
+that domain.
+
+- The falsification hash chain verified against itself → tail
+  truncation and full rewrite verified clean (wave7).
+- The witness file pinned the legacy prefix → forge + re-chain +
+  `pin-legacy` rc=0 pinned the forgery; the pin attested to forged
+  history (wave11).
+- `identity_basis: git` attested the highest trust level for any
+  clean tree → mintable by anyone with commit access (wave11).
+
+The fix is never a stronger in-domain anchor. It is moving the anchor
+where the attacker cannot rewrite it without detection by an
+independent party:
+
+- The falsification legacy pin is published to the **proof-ledger**
+  (`pl claim`/`pl assert`, claim `falsification-legacy-pin`) with
+  **first-write-wins** semantics: the earliest pin assertion is
+  authoritative; a second pin is conflicting-anchor tamper evidence.
+  An attacker who rewrites log + witness cannot move the pin without
+  rewriting the shared ledger chain (detectable by any independent
+  `pl audit`) or publishing a visibly conflicting second pin.
+  `verify()` checks the log against the ledger pin (batch8-cycle22).
+- The code-identity `identity_basis: git` is granted only for a commit
+  the operator pinned (`PIPELINE_EXPECTED_REF`) or that carries a good
+  signature; otherwise the basis is `tree` with an honest
+  `git_basis_rejected` label (batch8-cycle23). No silent highest-trust
+  attestation.
+
+Remaining in-domain anchors, named honestly:
+
+- The chain-head witness (`falsification.witness.json`) defeats
+  out-of-band edits but not a knowledgeable writer rewriting through
+  the module (which also updates the witness). Ledger head
+  publication (`publish-head`) is a tripwire for the lazy variant,
+  not a strong anchor.
+- A dirty tree's `tree_sha256` is self-attested (the measurer is part
+  of the measured set). It catches accidental tears and uncommitted
+  edits, not a malicious measurer.
+- An attacker with full VM write access who rewrites the ledger chain
+  too forges consistently — but that attack breaks the chain for every
+  other ledger consumer, unlike the silent single-file rewrite. The
+  bar moved from "undetectable" to "detectable by any independent
+  audit".
 
 ## Report
 
