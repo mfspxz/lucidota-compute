@@ -993,18 +993,32 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     Returns a list of plain error strings (empty = clean). Scans goal
     titles + bodies only -- the objective and dev rules are the
     operator's own words, not the smuggling surface.
+
+    MEDIUM wave10 J-012-homoglyph 2026-10-10: the denylist is codepoint
+    regex matching, so Cyrillic lookalikes in trigger words evaded it
+    while staying LLM-readable. The denylist now runs against both the
+    raw text and its confusable skeleton (NFKC + UTS-39-style folding,
+    checks.confusable_skeleton) -- a substitution *class*, not another
+    finite shape list. Honest boundary: a homoglyph outside the
+    skeleton table still evades until added.
     """
     errors: list[str] = []
     for g in pw_dict.get("goals", []) or []:
         if not isinstance(g, dict):
             continue
         text = f"{g.get('title') or ''}\n{g.get('body') or ''}"
-        m = _RE_HOSTILE_INTENT.search(text)
-        if m:
+        hit = _RE_HOSTILE_INTENT.search(text)
+        via = "raw"
+        if not hit:
+            skel = checks.confusable_skeleton(text)
+            if skel != text:
+                hit = _RE_HOSTILE_INTENT.search(skel)
+                via = "skeleton"
+        if hit:
             errors.append(
                 f"workorder: goal {g.get('n', '?')} carries a hostile "
-                f"directive pattern ({m.group(0)[:40]!r}); refusing "
-                f"(J-012 intent tripwire)")
+                f"directive pattern ({hit.group(0)[:40]!r}, via {via}); "
+                f"refusing (J-012 intent tripwire)")
     return errors
 
 

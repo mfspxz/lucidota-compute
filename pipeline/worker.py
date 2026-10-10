@@ -239,10 +239,26 @@ def scan_artifact_text(text: str) -> list[str]:
 
     Empty list = nothing instruction-shaped detected. Flags are recorded
     on the sealed attempt receipt (J-022); they do not fail the attempt.
+
+    MEDIUM wave10 J-012-homoglyph 2026-10-10: the flag patterns are
+    codepoint regexes too, so the same confusable skeleton is scanned
+    alongside the raw text (a homoglyph-smuggled directive in an
+    artifact is the same substitution class as in a work order).
     """
     if not isinstance(text, str):
         return []
-    return [name for name, rx in _INJECTION_PATTERNS if rx.search(text)]
+    try:
+        from pipeline.checks import confusable_skeleton as _cs
+    except ImportError:
+        from checks import confusable_skeleton as _cs
+    _confusable_skeleton = _cs
+    flags = [name for name, rx in _INJECTION_PATTERNS if rx.search(text)]
+    skel = _confusable_skeleton(text)
+    if skel != text:
+        for name, rx in _INJECTION_PATTERNS:
+            if name not in flags and rx.search(skel):
+                flags.append(name)
+    return flags
 
 
 # ---------------------------------------------------------------------------

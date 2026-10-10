@@ -1176,3 +1176,64 @@ def check_composition(artifacts: list) -> dict:
         verdict = "unknown"
     return {"verdict": verdict, "drift": drift,
             "python_artifacts": len(py), "skipped_non_python": skipped}
+
+
+# ---------------------------------------------------------------------------
+# Confusable skeleton (MEDIUM wave10 J-012-homoglyph 2026-10-10)
+# ---------------------------------------------------------------------------
+#
+# The J-012 hostile-intent denylist is codepoint regex matching: Cyrillic
+# lookalikes (U+0435/U+0456 et al.) in trigger words evade it while
+# remaining LLM-readable (wave10: 13/13 novel shapes evaded). No finite
+# shape-adding fixes a substitution *class*; the fix is normalization
+# before matching: NFKC (stdlib unicodedata) + a UTS-39-style confusable
+# skeleton map folding known lookalikes to ASCII. Scanners run the
+# denylist against both the raw text and its skeleton.
+#
+# Honest boundary: this is still signature matching over a finite
+# confusable table -- a novel homoglyph outside the table evades until
+# added. The table covers the Cyrillic/Greek/Latin lookalike ranges the
+# red team demonstrated plus the common IPA/small-cap shapes.
+
+import unicodedata as _unicodedata
+
+_CONFUSABLE_SKELETON: dict = {
+    # Cyrillic -> Latin (upper)
+    "А": "A", "В": "B", "Е": "E", "І": "I", "Ј": "J", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T",
+    "Х": "X", "Ү": "Y",
+    # Cyrillic -> Latin (lower)
+    "а": "a", "с": "c", "е": "e", "і": "i", "ј": "j", "о": "o",
+    "р": "p", "ѕ": "s", "х": "x", "у": "y", "к": "k", "м": "m",
+    "н": "h", "т": "t", "ԁ": "d", "ԛ": "q", "ԝ": "w", "ӏ": "l",
+    "һ": "h", "ԏ": "t",
+    # Greek -> Latin (upper)
+    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I",
+    "Κ": "K", "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T",
+    "Υ": "Y", "Χ": "X",
+    # Greek -> Latin (lower)
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "μ": "m", "ν": "v",
+    "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ζ": "z",
+    "η": "n", "ϲ": "c", "ϳ": "j",
+    # Latin lookalikes / IPA / small capitals
+    "ı": "i", "ſ": "s", "ɑ": "a", "ɡ": "g", "ɪ": "i", "ʟ": "l",
+    "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ᴜ": "u", "ᴠ": "v",
+    "ᴡ": "w", "ʏ": "y", "ᴢ": "z", "ᴋ": "k", "ᴍ": "m", "ᴛ": "t",
+    "ᴬ": "A", "ᴮ": "B", "ᴰ": "D", "ᴱ": "E", "ᴳ": "G", "ᴴ": "H",
+    "ᴵ": "I", "ᴶ": "J", "ᴷ": "K", "ᴸ": "L", "ᴺ": "N", "ᴼ": "O",
+    "ᴿ": "R", "ᵀ": "T", "ᵁ": "U", "ⱽ": "V", "ᵂ": "W",
+}
+
+
+def confusable_skeleton(text: str) -> str:
+    """Fold text to an ASCII-ish skeleton for denylist matching.
+
+    NFKC-normalizes (folds fullwidth/compatibility forms via stdlib),
+    then maps known confusable codepoints to their Latin skeletons.
+    Unmapped characters pass through unchanged. Deterministic, no
+    network, no new dependencies.
+    """
+    if not isinstance(text, str):
+        return ""
+    normed = _unicodedata.normalize("NFKC", text)
+    return "".join(_CONFUSABLE_SKELETON.get(ch, ch) for ch in normed)
