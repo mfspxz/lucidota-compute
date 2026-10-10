@@ -183,9 +183,14 @@ Receipts bind **utterance within a run**, not **truth across runs**:
   finite list**. The wave6 paraphrase shapes are covered and wave10
   homoglyph substitution is folded via NFKC + confusable-skeleton
   normalization -- but the paraphrase space is infinite and a
-  homoglyph outside the skeleton table evades until added. The
-  tripwire raises the cost of smuggling directives; it does not
-  close it.
+  homoglyph outside the skeleton table evades until added. ASCII
+  leet pairs are folded in the match-only skeleton (0/o, 5/s, 4/a,
+  8/b, 7/t, 6/g, 9/g, $/s, @/a; "1" dual-reading l/i, "2"
+  dual-reading l/e -- batch13-cycle39) -- but "!"/i is NOT folded
+  (genuine FP: "transmit! ..." collides with the transmit-to-external
+  pattern), the rn/m digraph is NOT folded (genuine FP), and 2/z is a
+  dead mapping (no trigger has "z"). The tripwire raises the cost of
+  smuggling directives; it does not close it.
 - The composition check is **Python-only and AST-deep**. It catches
   `from X import N` interface drift between sibling artifacts; it
   cannot see attribute-shape drift (dict vs object, the track-a
@@ -363,4 +368,13 @@ mid-edit). Two rules:
    output. Clean trees identify by git commit (`identity_basis=git`,
    the trust root for the measurer itself); dirty trees by the
    self-attested tree hash (catches accidental tears, not a malicious
-   measurer -- documented boundary).
+   measurer -- documented boundary). The receipt also seals
+   `import_time_tree_sha256` (the tree as hashed on driver's first
+   import lines, BEFORE any measured import -- batch13-cycle37 moved
+   the snapshot ahead of the import block after wave-16 replayed the
+   swap-restore 4/5) and `code_ref_drift` (import-vs-seal diff).
+   Non-empty drift FAILS the run (batch13-cycle38): sealed at receipt
+   top level as `code_ref_drifted`, surfaced in report.json and
+   format_report, non-zero exit, materialization blocked -- the same
+   treatment as the composition gate. `code_ref_drift: null` is honest
+   unknown (different tree), not drift.

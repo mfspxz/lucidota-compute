@@ -31,8 +31,11 @@ def test_skeleton_folds_fullwidth():
 
 def test_skeleton_leaves_plain():
     # Batch11-cycle32: single-char leet pairs ARE folded now (wave14);
-    # "123" -> "l23" in the match-only skeleton (2/3 have no fold).
-    assert checks.confusable_skeleton("plain ascii 123") == "plain ascii l23"
+    # batch13-cycle39: "2" folds too (two_fold "l"/"e").
+    # "123" -> "ll3" in the match-only skeleton (3 has no fold).
+    assert checks.confusable_skeleton("plain ascii 123") == "plain ascii ll3"
+    assert checks.confusable_skeleton("plain ascii 123", two_fold="e") == \
+        "plain ascii le3"
     assert checks.confusable_skeleton("plain ascii xyz") == "plain ascii xyz"
 
 

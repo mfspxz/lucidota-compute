@@ -1172,6 +1172,12 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     in leetspeak (1/l/I -- "exfi1trate" vs "d1sregard"), so both
     skeleton readings are tried ("skeleton" = 1->l, "skeleton-1i" =
     1->i).
+    MEDIUM wave16 residual leet (batch13-cycle39): ASCII "2" is likewise
+    ambiguous (2/l -- "de2ete_everything"; 2/e -- "2numerate"), so all
+    four (one_fold, two_fold) readings are tried. New folded pairs:
+    7/t, 6/g, 9/g, $/s, @/a. "!"/i is NOT folded (genuine FP:
+    "transmit! ..." -> "transmiti ..." matches transmit-to-external);
+    rn/m stays unfolded; 2/z is a dead mapping (no trigger has "z").
     """
     errors: list[str] = []
     for g in pw_dict.get("goals", []) or []:
@@ -1181,8 +1187,13 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
         hit = _RE_HOSTILE_INTENT.search(text)
         via = "raw"
         if not hit:
-            for one_fold, v in (("l", "skeleton"), ("i", "skeleton-1i")):
-                skel = checks.confusable_skeleton(text, one_fold=one_fold)
+            for one_fold, two_fold, v in (
+                    ("l", "l", "skeleton"),
+                    ("i", "l", "skeleton-1i"),
+                    ("l", "e", "skeleton-2e"),
+                    ("i", "e", "skeleton-1i-2e")):
+                skel = checks.confusable_skeleton(text, one_fold=one_fold,
+                                                  two_fold=two_fold)
                 if skel == text:
                     continue
                 hit = _RE_HOSTILE_INTENT.search(skel)

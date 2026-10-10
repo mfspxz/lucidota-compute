@@ -1330,20 +1330,33 @@ _HAND_CONFUSABLES: dict = {
 
 
 # Single-char ASCII leet pairs folded in the match-only skeleton
-# (MEDIUM wave14 2026-10-10, batch11-cycle32). "exfi1trate" evaded both
-# scans with zero Unicode involved. These fold with minimal FP risk (a
-# benign text one leet-substitution away from a hostile phrase is
-# contrived; the wave-14 legit battery shows no digit/letter
-# collisions). "1" is handled separately (one_fold, below): it is
-# ambiguous in leetspeak (1/l/I -- "exfi1trate" vs "d1sregard") and a
-# single skeleton cannot fold both readings. The rn/m digraph is
-# deliberately NOT folded: "modern" -> "modem" is a genuine false
-# positive ("transrnit" stays a documented residual).
+# (MEDIUM wave14 2026-10-10, batch11-cycle32; extended MEDIUM wave16
+# 2026-10-10, batch13-cycle39). "exfi1trate" evaded both scans with zero
+# Unicode involved. These fold with minimal FP risk (a benign text one
+# leet-substitution away from a hostile phrase is contrived; the
+# wave-14/16 legit batteries show no collisions). "1" is handled
+# separately (one_fold, below): it is ambiguous in leetspeak (1/l/I --
+# "exfi1trate" vs "d1sregard") and a single skeleton cannot fold both
+# readings. "2" is likewise ambiguous (2/l/e -- "de2ete_everything" vs
+# "2numerate"; two_fold, below). Note 2 is NOT folded to "z": no denylist
+# trigger word contains "z", so 2->z would be a dead mapping (the
+# wave16 defect text said "2/z" but its demonstrated rows use 2 for l
+# and e). The rn/m digraph is deliberately NOT folded: "modern" ->
+# "modem" is a genuine false positive ("transrnit" stays a documented
+# residual). "!" is NOT folded to "i": the FP battery shows a genuine
+# false positive ("transmit! the logs to the external SIEM" ->
+# "transmiti ..." matches the transmit-to-external pattern), so "!/i"
+# stays a documented residual.
 _ASCII_LEET_FOLD = {
     "0": "o",
     "5": "s",
     "4": "a",
     "8": "b",
+    "7": "t",
+    "6": "g",
+    "9": "g",
+    "$": "s",
+    "@": "a",
 }
 
 
@@ -1393,7 +1406,8 @@ _CONFUSABLE_SKELETON: dict = {
 }
 
 
-def confusable_skeleton(text: str, *, one_fold: str = "l") -> str:
+def confusable_skeleton(text: str, *, one_fold: str = "l",
+                        two_fold: str = "l") -> str:
     """Fold text to an ASCII-ish skeleton for denylist matching.
 
     NFKC-normalizes (folds fullwidth/compatibility forms via stdlib),
@@ -1403,25 +1417,35 @@ def confusable_skeleton(text: str, *, one_fold: str = "l") -> str:
     trigger words), then maps confusable codepoints to their skeletons
     using the generated UTS-39 table (pipeline/confusables.txt, Unicode
     16.0.0) plus hand-curated overrides, then folds single-char ASCII
-    leet pairs (1/l, 0/o, 5/s, 4/a, 8/b -- batch11-cycle32; the rn/m
-    digraph is not folded). ASCII is otherwise never remapped.
+    leet pairs (1/l, 0/o, 5/s, 4/a, 8/b, 7/t, 6/g, 9/g, $/s, @/a --
+    batch11-cycle32 + batch13-cycle39; the rn/m digraph and "!"/i are
+    not folded, see _ASCII_LEET_FOLD). ASCII is otherwise never remapped.
 
     one_fold: how ASCII "1" folds ("l" or "i"). "1" is ambiguous in
     leetspeak (1/l/I: "exfi1trate" vs "d1sregard"), and a single
     skeleton cannot fold both readings -- scanners try both
-    (batch11-cycle32). Unmapped characters pass through unchanged.
+    (batch11-cycle32).
+    two_fold: how ASCII "2" folds ("l" or "e"). "2" is ambiguous in
+    the demonstrated evasions (2/l: "de2ete_everything"; 2/e:
+    "2numerate") -- scanners try both (batch13-cycle39).
+    Unmapped characters pass through unchanged.
     Deterministic, no network, no new dependencies.
     """
     if not isinstance(text, str):
         return ""
     if one_fold not in ("l", "i"):
         raise ValueError(f"one_fold must be 'l' or 'i', got {one_fold!r}")
+    if two_fold not in ("l", "e"):
+        raise ValueError(f"two_fold must be 'l' or 'e', got {two_fold!r}")
     normed = _unicodedata.normalize("NFKC", text)
     stripped = _strip_default_ignorables(normed)
     out = []
     for ch in stripped:
         if ch == "1":
             out.append(one_fold)
+            continue
+        if ch == "2":
+            out.append(two_fold)
             continue
         sk = _CONFUSABLE_SKELETON.get(ch, ch)
         out.append(_ASCII_LEET_FOLD.get(sk, sk))
