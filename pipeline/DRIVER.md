@@ -334,6 +334,18 @@ Remaining in-domain anchors, named honestly:
   team keeps correctly re-finding: no in-VM anchor survives the VM's
   own user.
 
+### RIGOR R-2 freeze (2026-10-10) — seal-time live-module audit
+Honest bound: this audit catches accidental tears and uncommitted
+edits, not a malicious measurer (J-019 stands). Waves 22-26 filed 31
+defects against the audit machinery itself (15 HIGH) with the threat
+model (in-process attacker) modeled but never evidenced. Per RIGOR
+R-2 the seal-time audit is FROZEN at this documented bound: no
+further hardening waves on the audit machinery, no new bypass-shape
+coverage. Red-team capacity on this layer is redirected to the
+mechanical layer where the loop demonstrably converges (process bugs:
+kill gaps, TTL, composition gate). A future unfreeze requires an
+evidenced in-process tamper threat, not a modeled one.
+
 ## Report
 
 `<run-dir>/report.json` plus a human-readable printout to stdout: totals

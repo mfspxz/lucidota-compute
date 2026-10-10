@@ -253,3 +253,122 @@ def test_pin_legacy_cli_refuses_forged_prefix(tmp_path, capsys):
                              "--witness", str(wp)])
     assert rc == 1
     assert "REFUSED" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# RIGOR R-9/R-1/R-4: frozen entry schema via rigor_policy (2026-10-10)
+#
+# Schema authority is rigor_policy.yaml (pipeline/rigor_policy.py):
+# evidence_verdict [PROVEN, DISPROVEN, UNKNOWN], work_status [DONE,
+# IN_FLIGHT, QUEUED, BLOCKED]; fix claims via kind=fix-claim with
+# scope defaulting to INSTANCE_ONLY; bypasses via kind=claim-supersede.
+# These tests pin the gate behavior on the append() path.
+# ---------------------------------------------------------------------------
+
+def test_policy_prose_status_rejected(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    try:
+        _append(p, wp, {"claim_id": "P1", "status": "fixed"})
+    except ValueError as exc:
+        assert "frozen" in str(exc)
+    else:
+        raise AssertionError("prose status must be rejected fail-closed")
+
+
+def test_policy_typed_verdicts_accepted(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    e = _append(p, wp, {"claim_id": "P2", "evidence_verdict": "UNKNOWN",
+                        "work_status": "DONE"})
+    assert e["entry"]["evidence_verdict"] == "UNKNOWN"
+    assert e["entry"]["work_status"] == "DONE"
+
+
+def test_policy_verdictless_entry_allowed(tmp_path):
+    # R-9 grandfathering in practice: the gate checks keys present, so a
+    # minimal entry with no verdict keys is not verdict-less-and-broken,
+    # it is simply untyped (historical entries are grandfathered).
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    e = _append(p, wp, {"claim_id": "P3"})
+    assert "evidence_verdict" not in e["entry"]
+
+
+def test_policy_fix_claim_defaults_instance_only(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    e = _append(p, wp, {"claim_id": "P4", "kind": "fix-claim",
+                        "evidence": ["proof script all green"]})
+    assert e["entry"]["scope"] == "INSTANCE_ONLY"
+
+
+def test_policy_fix_claim_requires_id_and_evidence(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    for bad in ({"kind": "fix-claim"},
+                {"kind": "fix-claim", "claim_id": "  "},
+                {"kind": "fix-claim", "claim_id": "P5"}):
+        try:
+            _append(p, wp, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"fix-claim without id/evidence must fail: {bad}")
+
+
+def test_policy_class_scope_requires_all_gates(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    try:
+        _append(p, wp, {"claim_id": "P6", "kind": "fix-claim",
+                        "scope": "CLASS",
+                        "evidence": ["x"],
+                        "class_closure_evidence": {
+                            "original_reproducer": "x"}})
+    except ValueError as exc:
+        assert "class_closure_evidence" in str(exc)
+    else:
+        raise AssertionError("CLASS scope without all gates must fail")
+
+
+def test_policy_supersede_requires_links(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    try:
+        _append(p, wp, {"claim_id": "P7", "kind": "claim-supersede"})
+    except ValueError as exc:
+        assert "supersedes_claim_id" in str(exc)
+    else:
+        raise AssertionError("supersede without links must fail")
+    e = _append(p, wp, {"claim_id": "P7", "kind": "claim-supersede",
+                        "supersedes_claim_id": "J-008-batch21-fix",
+                        "defeating_probe_ref":
+                            "track-j/scratch/wave25/p1_repro.py"})
+    assert e["entry"]["supersedes_claim_id"] == "J-008-batch21-fix"
+
+
+def test_policy_detector_requires_consumer_and_gate(tmp_path):
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    try:
+        _append(p, wp, {"claim_id": "P8", "kind": "detector"})
+    except ValueError as exc:
+        assert "consumer" in str(exc)
+    else:
+        raise AssertionError(
+            "detector without consumer/enforcement must fail")
+
+
+def test_policy_chain_fields_rejected(tmp_path):
+    # A caller setting sealer-owned chain fields is a history rewrite:
+    # fail-closed (R-3, R-9).
+    p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
+    p.write_text("", encoding="utf-8")
+    try:
+        _append(p, wp, {"claim_id": "P9", "seq": 999})
+    except ValueError as exc:
+        assert "sealer-owned" in str(exc)
+    else:
+        raise AssertionError("chain-field injection must fail")

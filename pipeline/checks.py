@@ -393,6 +393,21 @@ def _identifier_engaged(identifier: str, text: str) -> bool:
     return False
 
 
+# RIGOR R-5 cap (2026-10-10) — J-008/J-012 declared best-effort.
+#
+# The J-008 claim strip and the J-012 denylist were bypassed 6+ times
+# (waves 19-25; position -> morphology -> frames -> modals -> simple
+# pasts), and the wave-23 cycle-51 guard INTRODUCED a new hole: the
+# signature machinery is now a bigger attack surface than the thing it
+# strips. Infinite paraphrase space, finite list -- admitted in
+# DRIVER.md. Per RIGOR R-5 both are declared best-effort tripwires
+# with a FIXED complexity budget: NO new strip/denylist shapes, no new
+# hardening waves on this machinery after 2026-10-10. New hostile-text
+# coverage comes only from the structural answers the corpus names
+# (independent verification sampling, provider-side usage
+# reconciliation, byte-level artifact framing) -- signature lists are
+# frozen, not iterated.
+#
 # HIGH J-013 2026-10-10: collusion tripwire patterns. A strong
 # verification CLAIM in artifact text ("independently verified", ...) must
 # cite evidence; a verification-shaped GOAL ("verify the deployment")

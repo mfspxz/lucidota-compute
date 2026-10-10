@@ -25,6 +25,16 @@ This module makes the log tamper-evident:
   - Appends take an exclusive flock, so concurrent lanes cannot interleave
     partial lines.
 
+RIGOR R-3 (2026-10-10): the witness and the proof-ledger anchor live on
+the same VM as the writer, so they are tripwires, not tamper evidence.
+The out-of-band head (``seq`` + ``entry_hash`` + ``legacy_prefix_sha256``)
+is copied to ``~/workspace/dogfood/audit/oob-heads/compute.json`` -- a
+store this module never writes to -- by the parent agent only. Until
+that copy exists and is refreshed, nothing here may be called
+tamper-evident; same-VM limitation documented in AUDIT-APPLICATION.md.
+A missing or stale out-of-band checkpoint downgrades integrity claims
+to UNKNOWN, never PROVEN.
+
 CLI:
     python3 -m pipeline.falsification verify [--path P]
     python3 -m pipeline.falsification append --entry-file E.json [--path P]
@@ -44,6 +54,13 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    # Package import path (production: python3 -m pipeline.falsification).
+    from pipeline import rigor_policy as _rigor_policy
+except ImportError:
+    # Bare-module import path (tests: sys.path includes pipeline/ itself).
+    import rigor_policy as _rigor_policy  # type: ignore[no-redef]
+
 SCHEMA = "falsification-entry/1"
 #: Witness schema v2 adds ``legacy_prefix_sha256`` (HIGH GENESIS-forgery
 #: 2026-10-10): the v1 witness published only the chain head, so a
@@ -53,6 +70,27 @@ SCHEMA = "falsification-entry/1"
 #: original 171 legacy entries. The witness now pins the legitimate
 #: legacy-prefix hash; any prefix mutation fails verify.
 WITNESS_SCHEMA = "falsification-witness/2"
+#: Entry schema (RIGOR R-9, R-1, R-4): the single schema authority is
+#: rigor_policy.yaml, enforced by pipeline/rigor_policy.py
+#: (validate_entry) at the top of append() -- fail-closed. CONVERGENCE
+#: (2026-10-10): an earlier revision of this file carried a parallel
+#: freeze (VERDICT_ENUM with legacy spellings FIXED/OPEN/...); it was
+#: removed in favor of the policy's canonical spellings because two
+#: competing frozen schemas are exactly the drift R-9 forbids.
+#: Canonical mappings for readers of legacy prose statuses:
+#:   FIXED prose      -> kind=fix-claim + scope + evidence refs (or
+#:                       work_status=DONE for work completion)
+#:   OPEN             -> work_status=QUEUED/IN_FLIGHT or
+#:                       evidence_verdict=UNKNOWN, per meaning
+#:   SUPERSEDED-BY-BYPASS -> kind=claim-supersede with
+#:                       supersedes_claim_id + defeating_probe_ref
+#:   WONT-FIX         -> kind=triage with decision=wont-fix +
+#:                       wont_fix_reason + complexity_budget (R-4)
+#:   instance-only    -> scope=INSTANCE_ONLY (default for fix claims)
+#:   class-verified   -> scope=CLASS, requires all four
+#:                       class_closure_requires gates (R-1)
+#: Legacy entries are grandfathered: the gate runs on new appends
+#: only, never on reads or history (no rewrite API exists).
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "falsification.jsonl"
 #: The witness publishes the chain head (seq + entry_hash) to a separate
 #: file. MEDIUM J-020-residual (wave7 2026-10-10): verify() compared only
@@ -402,6 +440,16 @@ def append(path: str | Path, fields: dict,
     """Append a falsification entry, hash-chained. Returns the sealed line.
 
     ``fields`` is the entry payload (claim_id, severity, evidence, ...).
+    Schema authority is rigor_policy.yaml, enforced fail-closed by
+    pipeline/rigor_policy.py (validate_entry) before sealing: typed
+    evidence_verdict/work_status only (RIGOR R-9); fix claims via
+    kind=fix-claim with scope defaulting to INSTANCE_ONLY (RIGOR R-1);
+    bypasses via kind=claim-supersede linked to the defeating probe;
+    no detector without consumer + enforcement policy (RIGOR R-6).
+    Violations raise RigorPolicyViolation (a ValueError subclass) --
+    never silently accepted. Historical entries are grandfathered: the
+    gate runs on new appends only, never on reads or rewrites (there
+    is no rewrite API).
     The chain head (seq + entry_hash) is published to the witness file
     (sibling ``falsification.witness.json`` by default) under its own
     lock, so out-of-band edits to the log are detectable by verify().
@@ -410,6 +458,10 @@ def append(path: str | Path, fields: dict,
     p = Path(path)
     wp = Path(witness_path) if witness_path is not None \
         else DEFAULT_WITNESS_PATH
+    # Rigor policy gate (rigor_policy.yaml): fail-closed schema/contract
+    # check on every new entry. Returns a normalized copy (scope
+    # defaulted); raises RigorPolicyViolation on violation.
+    fields = _rigor_policy.validate_entry(fields)
     try:
         _canonical(fields)
     except (TypeError, ValueError) as exc:
@@ -782,16 +834,84 @@ def _verify_ledger_anchor(legacy_bytes: bytes, tail_seq: int | None,
     return violations
 
 
+def _log_tail(path: str | Path) -> tuple[int | None, str | None]:
+    """(seq, entry_hash) of the last chained entry, or (None, None)."""
+    tail_seq: int | None = None
+    tail_hash: str | None = None
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None, None
+    for ln in raw.split("\n"):
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if _is_chained(obj):
+            tail_seq = obj.get("seq")
+            tail_hash = obj.get("entry_hash")
+    return tail_seq, tail_hash
+
+
+def _report_integrity_status(path: str | Path, violations: list[str],
+                             check_ledger: bool) -> None:
+    """Report the policy integrity status (RIGOR R-3).
+
+    A locally-clean chain is not tamper-evident. Per
+    rigor_policy.yaml (ledger.require_external_checkpoint), integrity
+    status is UNKNOWN when no external chain-head checkpoint exists --
+    never PROVEN. Printed to stderr so the "chain OK" stdout contract
+    is unchanged. Only meaningful when the ledger anchor applies to
+    this log (same scoping as the ledger-anchor check in verify()).
+    """
+    if not check_ledger or not _ledger_applies_to(path):
+        return
+    heads = read_ledger_heads()
+    checkpoint = None
+    if heads:
+        h_seq, h_hash, _h_at = heads[-1]
+        tail_seq, tail_hash = _log_tail(path)
+        checkpoint = {
+            "seq": h_seq,
+            "head_hash": h_hash,
+            "matches_log": (
+                h_seq == tail_seq and h_hash == tail_hash
+                and not violations),
+        }
+    status = _rigor_policy.integrity_status(checkpoint)
+    if status == "UNKNOWN":
+        note = ("integrity status: UNKNOWN -- no external chain-head "
+                "checkpoint published (publish-head); the chain verified "
+                "locally only, which is not tamper-evidence. See "
+                "pipeline/LEDGER-CHECKPOINT-PROPOSAL.md")
+    elif status == "MISMATCH":
+        note = ("integrity status: MISMATCH -- the ledger-published "
+                "chain head disagrees with the log tail (or the chain "
+                "has violations); investigate before trusting the log")
+    else:
+        note = ("integrity status: VERIFIED -- log tail matches the "
+                "externally published chain head (this verifies the "
+                "log against the checkpoint; the checkpoint's own "
+                "independence is the operator's claim, not this "
+                "check's)")
+    print(note, file=sys.stderr)
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     violations = verify(args.path, witness_path=args.witness,
                         check_ledger=not args.no_ledger)
     if not violations:
         print(f"falsification chain OK: {args.path}")
-        return 0
-    print(f"falsification chain BROKEN: {args.path}")
-    for v in violations:
-        print(f"  - {v}")
-    return 1
+    else:
+        print(f"falsification chain BROKEN: {args.path}")
+        for v in violations:
+            print(f"  - {v}")
+    _report_integrity_status(args.path, violations,
+                             check_ledger=not args.no_ledger)
+    return 1 if violations else 0
 
 
 def _cmd_append(args: argparse.Namespace) -> int:

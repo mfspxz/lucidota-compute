@@ -12,6 +12,14 @@ standard) digests. `signatureScheme: "ed25519"` is emitted now as a
 discriminator so a future hybrid ML-DSA migration needs no format break.
 
 Deterministic, stdlib only. Never mutates the sealed receipt.
+
+RIGOR R-8 (2026-10-10) / machine doctrine: this export is UNSIGNED.
+It carries zero verification power beyond the sealed house receipt --
+no signature, no keys, no Rekor anchor (cosign/Rekor queued behind
+Zack's approval; appearance integrations are out of scope). The export
+says so itself: ``verificationPower: "NONE"`` and ``signed: false``
+in buildDefinition.internalParameters. Do not cite this file as
+provenance; it is interop packaging.
 """
 
 import hashlib
@@ -99,6 +107,11 @@ def export_intoto_statement(receipt: Dict[str, Any],
             "internalParameters": {
                 "signatureScheme": SIGNATURE_SCHEME,
                 "exportVersion": EXPORT_VERSION,
+                # RIGOR R-8: honestly-unsigned export. verificationPower
+                # NONE -- this file proves nothing a reader cannot prove
+                # from the sealed receipt; it is interop packaging.
+                "signed": False,
+                "verificationPower": "NONE",
                 "mode": receipt.get("mode"),
                 "codeRefDrifted": receipt.get("code_ref_drifted"),
                 "sealChainHead": seal.get("chain_head"),

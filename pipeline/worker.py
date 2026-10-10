@@ -240,6 +240,11 @@ def scan_artifact_text(text: str) -> list[str]:
     Empty list = nothing instruction-shaped detected. Flags are recorded
     on the sealed attempt receipt (J-022); they do not fail the attempt.
 
+    R-6 detector audit (2026-10-10): named consumer = the sealed attempt
+    receipt + run report.json (operator-visible); enforcement = none.
+    Declared AUDIT TRAIL, not a control -- falsification entries about
+    flags tripping must not be filed as if a control fired.
+
     MEDIUM wave10 J-012-homoglyph 2026-10-10: the flag patterns are
     codepoint regexes too, so the same confusable skeleton is scanned
     alongside the raw text (a homoglyph-smuggled directive in an

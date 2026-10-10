@@ -1242,6 +1242,12 @@ def _scan_mixed_script_spans(pw_dict: dict) -> list[str]:
     text keeps scripts in separate tokens and never flags
     (checks.mixed_script_spans). A WARNING, not a refusal: the work
     order proceeds, and each hit is recorded in the falsification log.
+
+    R-6 detector audit (2026-10-10): named consumer = the falsification
+    log (plan-warning entries) + the plan's warning list
+    (operator-visible); enforcement = warn policy (sealed, non-blocking).
+    Declared AUDIT TRAIL, not a control -- a mixed-script warn must not
+    be cited as a blocked attack.
     """
     warnings: list[str] = []
     for g in pw_dict.get("goals", []) or []:
