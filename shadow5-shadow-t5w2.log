@@ -1,0 +1,28 @@
+[2026-10-09T23:31:08Z] BURN ENGINE starting
+[2026-10-09T23:31:08Z] corpus: nvidia=153 gemini=30
+[2026-10-09T23:31:08Z] BUDGET-GUARD: nvidia lane PAUSED at startup (startup: persisted utilization 0.592 >= guard 0.55)
+[2026-10-09T23:31:08Z] preflight: synthetic mode -- real smoke checks skipped
+[2026-10-09T23:31:08Z] synthetic dispatch mode: real lanes down, fake provider up
+[2026-10-09T23:31:08Z] pacer synthetic start (cadence 1.00s, synchronous)
+[2026-10-09T23:31:08Z] --- supervisor cycle 1 ---
+[2026-10-09T23:31:16Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T23:31:16Z] ai-router-free OFF (already absent): health unreachable
+[2026-10-09T23:31:18Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 0, 'verify_fail': 0, 'overrides': 0, 'blocked': 0, 'rate_limited': 0, 'synthetic_ok': 10} nvidia_paused=True
+[2026-10-09T23:31:21Z] shadow: plan shplan-shadow-t5w2-1 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T23:31:28Z] verify pl-cargo-test: error
+[2026-10-09T23:36:28Z] --- supervisor cycle 2 ---
+[2026-10-09T23:36:30Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T23:36:30Z] ai-router-free stays OFF: health unreachable
+[2026-10-09T23:36:32Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 0, 'verify_fail': 1, 'overrides': 0, 'blocked': 0, 'rate_limited': 0, 'synthetic_ok': 323} nvidia_paused=True
+[2026-10-09T23:36:34Z] shadow: plan shplan-shadow-t5w2-2 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T23:36:35Z] shadow: compared plan shplan-shadow-t5w2-1: 337 receipts
+[2026-10-09T23:36:43Z] verify canon-cargo-test: success
+[2026-10-09T23:41:43Z] --- supervisor cycle 3 ---
+[2026-10-09T23:41:49Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T23:41:49Z] ai-router-free stays OFF: health unreachable
+[2026-10-09T23:41:51Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 1, 'verify_fail': 1, 'overrides': 0, 'blocked': 0, 'rate_limited': 0, 'synthetic_ok': 642} nvidia_paused=True
+[2026-10-09T23:41:54Z] shadow: plan shplan-shadow-t5w2-3 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T23:41:55Z] shadow: compared plan shplan-shadow-t5w2-2: 345 receipts
+[2026-10-09T23:41:56Z] pacer synthetic stop
+[2026-10-09T23:41:57Z] verify governor-tests: error
+[2026-10-09T23:41:58Z] BURN ENGINE stopped counts={'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 1, 'verify_fail': 2, 'overrides': 0, 'blocked': 0, 'rate_limited': 0, 'synthetic_ok': 647}

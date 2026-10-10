@@ -1,0 +1,21 @@
+[23:30:35] window shadow-t5w1: start
+  engine pid=2572 log=/home/hatch/workspace/compute/shadow5-shadow-t5w1.log (synthetic mode)
+  3 plans seen, creating STOPFILE
+  engine exited rc=0
+[23:31:08] window shadow-t5w2: start
+  stale STOPFILE removed
+  engine pid=3042 log=/home/hatch/workspace/compute/shadow5-shadow-t5w2.log (synthetic mode)
+  3 plans seen, creating STOPFILE
+  engine exited rc=0
+[23:41:58] window shadow-t5w3: start
+  stale STOPFILE removed
+  engine pid=15160 log=/home/hatch/workspace/compute/shadow5-shadow-t5w3.log (synthetic mode)
+  3 plans seen, creating STOPFILE
+  engine exited rc=0
+trial 5 driver done
+[23:56:18] window shadow-t5w4: start
+  stale STOPFILE removed
+  engine pid=20958 log=/home/hatch/workspace/compute/shadow5-shadow-t5w4.log (synthetic mode)
+  3 plans seen, creating STOPFILE
+  engine exited rc=0
+trial 5 driver done
