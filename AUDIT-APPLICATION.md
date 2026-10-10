@@ -144,8 +144,8 @@ this pass.
 - Full compute suite: NOT run (large; targeted crates only, per task).
 
 ## Commits
-- (this pass) compute: schema-gate convergence + R-2/R-5/R-6/R-7/R-8
-  + oob-heads + TESTING-DOCTRINE.md — hash on commit.
+- 0ac5274 — schema-gate convergence + R-2/R-5/R-6/R-7/R-8 +
+  oob-heads + TESTING-DOCTRINE.md + AUDIT-APPLICATION.md (this pass).
 
 ## Cross-lane notes
 - rigor_policy.py / rigor_policy.yaml / rigor_policy_test.py are
