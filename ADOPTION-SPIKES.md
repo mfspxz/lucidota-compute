@@ -115,48 +115,43 @@ stale). Keep; refresh per Unicode version with the documented generator.
 
 ---
 
-## Phase B — driver.py work, QUEUED behind batch 21 (in-flight as of 17:15 UTC)
+## Phase B — driver.py work, DONE (batch 21 landed as 8a737c1 ~17:20 UTC; shipped in 589ecd0)
 
-Batch 21 (wave-24 fixes: __globals__/descriptor/metaclass/forged-lock/sha256-binding/allowlist/tripwire-seed/drift-cap) is editing driver.py + code_snapshot.py. Do NOT touch those files until its commit lands. Then, in order:
+### B1. Receipt envelope: signature_scheme + in-toto export — SHIPPED
+- `"signature_scheme": "ed25519"` added to the canonical run-receipt
+  schema (discriminator for future hybrid ML-DSA; no format break later).
+- `_write_run_files` auto-emits `run-receipt.intoto.json` at seal via
+  `pipeline/receipt_export.py` (in-toto Statement v1 + SLSA provenance v1,
+  dual sha256+blake2b-256 subjects, bespoke fields under namespaced
+  `custom` key). Symlink-defended like the other run files. EXPORT ONLY.
+- Proven: shadow e2e run sealed both files; receipt carries
+  signature_scheme; plan warnings sealed in receipt plan section.
 
-### B1. Receipt envelope: sha256 + signature_scheme + in-toto export
-- At the seal point in driver.py: compute sha256 digests alongside the
-  existing blake2b for artifact subjects (hashlib.sha256, stdlib).
-- Add `"signature_scheme": "ed25519"` to the run-receipt schema —
-  discriminator for the future hybrid ML-DSA path (no format break later).
-- Write `run-receipt.intoto.json` next to `run-receipt.json`: in-toto
-  Statement v1 (`_type`, `predicateType:
-  https://slsa.dev/provenance/v1`, subjects = sha256 digests, predicate
-  = existing receipt fields). EXPORT ONLY — `lucidota-receipt/1` stays
-  canonical per the no-second-envelope doctrine.
-- Prove: --shadow run seals both files; export parses; subjects match
-  receipt artifacts. Regression: full suite green.
+### B2. Deterministic-unit cache hook — SHIPPED
+- `_DeterministicFileAdapter` now takes goal_text + code_ref_digest; the
+  cache key binds (goal, artifact relpath, code-ref tree sha, artifact
+  content sha256). Identical inputs → cache hit (result carries
+  `cache_hit`); changed file → different key → miss. Stale bytes
+  impossible by construction.
+- Proven: miss→hit→changed-file-miss in adopt_phaseB_test.py (13/13).
 
-### B2. Deterministic-unit cache hook
-- In the deterministic dispatch path: `key =
-  artifact_cache.cache_key(goal_text, artifact_relpath, code_ref_digest)`.
-  Hit → skip execution, seal cached bytes, receipt records
-  `cache_hit: true`. Miss → execute, `artifact_cache.store(...)`,
-  `cache_hit: false`.
-- Prove: two identical deterministic runs through the driver; second
-  seals from cache (receipt says so, bytes identical). Test file:
-  adopt_cache_hook_test.py.
+### B3. Severity gate wiring — SHIPPED
+- `driver_guards.handle_check` returns `{"action": "warn"}` for
+  warn-severity failures (no dead-letter, no dl.jsonl write). The driver
+  loop seals the verdict with outcome="warn", records it in the
+  falsification log via `_record_check_warning`, settles completed, and
+  continues — dependents proceed. Fail/unknown paths unchanged.
+- Proven: guard-level tests (warn→warn, fail→dead_letter,
+  unknown→dead_letter). Note: the driver's warn *loop branch* is
+  code-reviewed but not e2e-exercised — no production check emits warn
+  severity yet, and the seal-time live-object audit rejects the
+  monkeypatch needed to force one. First check to use severity="warn"
+  should add the loop-level integration test.
 
-### B3. Severity gate wiring
-- In the check-failure handler: use `CheckResult.gate_action()`.
-  "warn" → append the failure to the falsification log and CONTINUE
-  (no dead-letter); "fail" → current dead-letter behavior; "unknown" →
-  current handling.
-- Prove with a synthetic warn-severity check in a test (do NOT
-  re-grade existing checks without a red-team wave behind the decision).
-  Existing checks keep severity="fail": zero behavior change until a
-  wave promotes one.
-
-### B4. mixed_script_spans wiring
-- In the denylist scan: run `checks.mixed_script_spans` over goal
-  title+body; spans → annotate the finding with severity "warn" (new
-  model), NOT a hard failure — mixed script alone is not hostile
-  (legit multilingual text), but it is the homoglyph attack shape and
-  belongs in the evidence.
-- Prove: wave-10-style homoglyph goal annotates; pure-Latin and
-  legit-multilingual goals do not. Zero regressions on ph_cycle suites.
+### B4. mixed_script_spans wiring — SHIPPED
+- `_scan_mixed_script_spans` scans goal titles+bodies at plan time;
+  hits are warn annotations (non-blocking) recorded in the falsification
+  log (`plan-warn/mixed-script`) and carried in `plan["warnings"]`,
+  sealed in the receipt.
+- Proven: shadow e2e with a Cyrillic-homoglyph goal — falsification
+  seq 241 recorded the hit, run proceeded, receipt sealed warnings.
