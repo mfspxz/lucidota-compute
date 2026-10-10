@@ -1351,7 +1351,9 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
     h = hashlib.sha256()
     n = 0
+    measured_rels: list[str] = []
     for rel, f in _code_ref_files(pdir):
+        measured_rels.append(rel)
         try:
             digest = hashlib.sha256(f.read_bytes()).hexdigest()
         except OSError:
@@ -1364,6 +1366,11 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     ref: dict = {"kind": "pipeline-tree/2", "tree_sha256": h.hexdigest(),
                  "files": n}
     # git HEAD is best-effort context, never a run failure.
+    # git_dirty is scoped to the MEASURED code files (batch8-cycle23):
+    # untracked runtime state (runs/, *.jsonl, reservations) is not a
+    # code change and must not force every production run to "tree".
+    # A new untracked .py in the measured set still shows as dirty
+    # (it is in measured_rels and hashed above).
     git_head = None
     git_dirty = None
     try:
@@ -1374,7 +1381,7 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
             git_head = head.stdout.strip()
         dirty = subprocess.run(
             ["git", "-C", str(pdir.parent), "status", "--porcelain",
-             "--", "pipeline/", "dispatch.py", "envelope.py", "adapters/"],
+             "--", *measured_rels],
             capture_output=True, text=True, timeout=10)
         if dirty.returncode == 0:
             git_dirty = bool(dirty.stdout.strip())
@@ -1389,8 +1396,7 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
         if not git_dirty:
             hid = subprocess.run(
                 ["git", "-C", str(pdir.parent), "ls-files", "-v",
-                 "--", "pipeline/", "dispatch.py", "envelope.py",
-                 "adapters/"],
+                 "--", *measured_rels],
                 capture_output=True, text=True, timeout=10)
             if hid.returncode == 0:
                 git_dirty = any(
