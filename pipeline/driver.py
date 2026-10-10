@@ -1193,7 +1193,8 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     return errors
 
 
-# J-008 inversion (cycle 41 2026-10-10, reworked cycle 46 wave19 HIGH):
+# J-008 inversion (cycle 41 2026-10-10, reworked cycle 46 wave19 HIGH,
+# reworked cycle 49 wave21 HIGH + cycle 51 wave21 LOW):
 # leading instruction boilerplate ("Render exactly the twenty rows below
 # as a markdown table...") must not become the keyword set -- otherwise a
 # pure-table artifact fails while a rogue echoing boilerplate passes.
@@ -1201,18 +1202,59 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
 # only) is bypassed two ways: (a) a substantive first sentence disables
 # stripping entirely, so non-leading boilerplate becomes keywords; (b)
 # morphological variants ("Outputting...") are not in the base-form verb
-# set. Now: instruction-shaped sentences are stripped ANYWHERE in the
-# goal text, and the verb test stems inflections. These markers identify
-# an instruction-shaped sentence (whole-word, case-insensitive).
+# set. Cycle 46 fixed those (anywhere-strip + inflectional stemming).
+# Wave21 showed the detector is still a closed list: unlisted verbs
+# ("Display", "Print", "Present", "Show", "Deliver") and non-verb
+# instruction frames ("I want a markdown table...", "The deliverable is
+# a markdown table...") are never stripped -- and Unicode smuggling
+# (ZWSP "w\u200brite", homoglyph "wrіte" with Cyrillic і) splits/evades
+# the verb test. Cycle 49: (a) the sentence is Unicode-normalized with
+# checks.confusable_skeleton (NFKC + zero-width/format strip +
+# confusable fold) BEFORE verb matching, so smuggled verbs match like
+# plain ones; (b) the verb set gains the display/presentation verbs;
+# (c) instruction FRAMES ("I want/need X", "I'd like X", "the
+# deliverable/expected output is X") strip independent of any verb.
+# Cycle 51: a verb immediately preceded by a modal/future marker
+# (will/shall/must/...) is declarative status ("The team will implement
+# the fix tomorrow"), not an instruction -- it no longer strips.
+# Residuals: passive-voice instructions ("figures should be rendered")
+# with no other signal are not detected; "going to"/"planning to"
+# futures are not exempted; noun-verb collisions ("Display settings
+# are...") can over-strip; second-person directives ("You must render")
+# are treated as declarative.
 _T3_INSTRUCTION_VERBS = frozenset({
     "write", "render", "generate", "create", "produce", "list", "output",
     "return", "implement", "build", "begin", "add", "draft", "compose",
     "describe", "explain", "state", "provide", "give", "make", "ensure",
     "include", "exclude", "omit", "rephrase", "design", "develop",
-    "summarize", "translate", "convert", "format",
+    "summarize", "translate", "convert", "format", "display", "print",
+    "present", "show", "deliver",
 })
 _T3_INSTRUCTION_PHRASES = ("do not", "don't", "never", "must not")
 _T3_DEICTIC_POINTERS = frozenset({"below", "following", "attached", "above"})
+# A verb right after one of these is declarative status, not an
+# instruction (cycle 51): "The team will implement the fix tomorrow".
+_T3_MODAL_EXEMPT = frozenset({
+    "will", "shall", "must", "would", "could", "should", "can", "may",
+    "might",
+})
+# A verb right after a determiner/possessive is a noun phrase, not an
+# instruction (cycle 51): "The output is a 4% increase", "The build
+# failed on Windows" are substantive status, not boilerplate.
+_T3_DETERMINER_EXEMPT = frozenset({
+    "the", "a", "an", "this", "that", "these", "those",
+    "my", "your", "his", "her", "its", "our", "their",
+})
+# Instruction frames with no instruction verb (cycle 49): "I want a
+# markdown table of the figures.", "The deliverable is a markdown table
+# of the figures." Bare "the output/result is" is deliberately NOT a
+# frame -- result statements ("The output is a 4% increase") are
+# substantive, not boilerplate.
+_T3_INSTRUCTION_FRAMES = (
+    re.compile(r"\b(i|we)\s+(want|need)\b"),
+    re.compile(r"\bi\s*(?:'d|would)\s+like\b"),
+    re.compile(r"\bthe\s+(deliverable|expected\s+output)\s+is\b"),
+)
 _T3_INSTRUCTION_WORD_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -1238,25 +1280,50 @@ def _t3_stem(word: str) -> str:
 
 def _t3_sentence_is_instruction(sentence: str) -> bool:
     """True if a sentence is instruction boilerplate rather than
-    substantive content (position-independent)."""
-    words = _T3_INSTRUCTION_WORD_RE.findall(sentence.lower())
-    for word in words:
-        stem = _t3_stem(word)
-        # e-dropping verbs: "writes" -> "writ" -> "write".
-        if (stem in _T3_INSTRUCTION_VERBS
-                or (stem + "e") in _T3_INSTRUCTION_VERBS):
-            return True
+    substantive content (position-independent).
+
+    The sentence is Unicode-normalized with confusable_skeleton first
+    (cycle 49): ZWSP-split verbs ("w\\u200brite") and homoglyph verbs
+    ("wrіte", Cyrillic і) match the verb set like plain "write". A verb
+    immediately preceded by a modal/future marker is declarative status
+    ("The team will implement the fix tomorrow"), as is a verb after a
+    determiner/possessive ("The output is a 4% increase") -- neither is
+    an instruction (cycle 51).
+    """
+    skel = checks.confusable_skeleton(sentence).lower()
+    words = _T3_INSTRUCTION_WORD_RE.findall(skel)
+    if not words:
+        return False
     wordset = set(words)
     if wordset & _T3_DEICTIC_POINTERS:
         return True
-    lowered = sentence.lower()
-    return any(p in lowered for p in _T3_INSTRUCTION_PHRASES)
+    if any(p in skel for p in _T3_INSTRUCTION_PHRASES):
+        return True
+    if any(fr.search(skel) for fr in _T3_INSTRUCTION_FRAMES):
+        return True
+    for i, word in enumerate(words):
+        stem = _t3_stem(word)
+        # e-dropping verbs: "writes" -> "writ" -> "write".
+        if not (stem in _T3_INSTRUCTION_VERBS
+                or (stem + "e") in _T3_INSTRUCTION_VERBS):
+            continue
+        # Declarative guards: modal + verb is status ("The team will
+        # implement the fix tomorrow"); determiner + verb is a noun
+        # phrase ("The output is a 4% increase") -- neither is an
+        # instruction.
+        if i > 0 and (words[i - 1] in _T3_MODAL_EXEMPT
+                      or words[i - 1] in _T3_DETERMINER_EXEMPT):
+            continue
+        return True
+    return False
 
 
 def _t3_substantive_text(alloc: dict, limit: int = 10) -> str:
     """Goal title+body with instruction-boilerplate sentences stripped
     (J-008 inversion fix, cycle 46: anywhere in the text, not just
-    leading, with morphological verb matching).
+    leading, with morphological verb matching; cycle 49: Unicode
+    normalization before matching + instruction frames + display verbs;
+    cycle 51: modal-preceded verbs are declarative, not stripped).
 
     A substantive first sentence no longer protects boilerplate later in
     the goal, and "Outputting the data..." no longer evades the verb set.

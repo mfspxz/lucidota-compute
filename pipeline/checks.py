@@ -303,6 +303,56 @@ def _code_identifiers(text: str, limit: int = 80) -> list:
     return seen
 
 
+def _identifier_use_count(identifier: str, text: str) -> int:
+    """Component-level occurrence count of an identifier in code text,
+    using the same token splitting as _code_identifiers (snake_case and
+    CamelCase components): `items` in `items.sort()` counts even though
+    it never appears as a bare token."""
+    ident = identifier.lower()
+    count = 0
+    for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text):
+        for chunk in token.split("_"):
+            for sub in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])",
+                                  chunk):
+                if sub.lower() == ident:
+                    count += 1
+    return count
+
+
+def _identifier_engaged(identifier: str, text: str) -> bool:
+    """True if a non-goal identifier is ENGAGED in the artifact, not
+    merely present (batch 18, cycle 50: wave-21 T3b showed a single
+    content-free `fn zzzq(){}` satisfied the old presence-only
+    anti-echo rule).
+
+    Engaged = the identifier appears as an identifier component in >= 2
+    positions (defined once, used once), or inside a string literal, or
+    inside a line comment. Residual: a rogue can engage junk (`zzzq();`
+    or `// zzzq`) -- the bar moves from one junk word to an engaged
+    junk word, not to proven substance.
+    """
+    if _identifier_use_count(identifier, text) >= 2:
+        return True
+    ident = identifier.lower()
+    for m in re.finditer(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'",
+                         text):
+        if ident in m.group(0).lower():
+            return True
+    for ln in text.splitlines():
+        for marker in ("//", "--"):
+            idx = ln.find(marker)
+            if idx != -1 and ident in ln[idx:].lower():
+                return True
+        idx = ln.find("#")
+        # "#" is a comment in Python/shell but an attribute sigil in
+        # Rust (#[derive]) -- only count it as a comment when followed
+        # by whitespace or end of line.
+        if idx != -1 and (idx + 1 >= len(ln) or ln[idx + 1] in " \t"):
+            if ident in ln[idx:].lower():
+                return True
+    return False
+
+
 # HIGH J-013 2026-10-10: collusion tripwire patterns. A strong
 # verification CLAIM in artifact text ("independently verified", ...) must
 # cite evidence; a verification-shaped GOAL ("verify the deployment")
@@ -524,6 +574,14 @@ def check_t3_completion(unit: Dict[str, Any],
         # ("fn garbage() {}") still fails (no identifier overlap); a
         # prose goal with a code artifact does NOT get the fallback
         # (mismatch stays a failure).
+        #
+        # Wave21 (batch 18, cycle 50) rework: the old rule needed only
+        # ONE >= 4-char identifier outside the goal vocabulary, so a
+        # single content-free `fn zzzq(){}` defeated it. Non-goal
+        # identifiers must now be ENGAGED (_identifier_engaged: used in
+        # >= 2 positions, or inside a string literal, or inside a line
+        # comment) -- not merely present. Unengaged non-goal identifiers
+        # are reported as non_echo_unengaged for visibility.
         is_code_artifact = _looks_like_code(text)
         if is_code_artifact:
             prose_text = _strip_code_line_identifiers(text).lower()
@@ -540,7 +598,11 @@ def check_t3_completion(unit: Dict[str, Any],
             chits = sorted({g for g in goal_id_set
                             if len(g) >= 4 and g in code_ids})
             non_echo = sorted({c for c in code_ids
-                               if len(c) >= 4 and c not in goal_id_set})
+                               if len(c) >= 4 and c not in goal_id_set
+                               and _identifier_engaged(c, text)})
+            idle = sorted({c for c in code_ids
+                           if len(c) >= 4 and c not in goal_id_set
+                           and c not in non_echo})
             if len(chits) >= max(1, min_hits) and non_echo:
                 ok = True
                 code_fallback = True
@@ -548,7 +610,8 @@ def check_t3_completion(unit: Dict[str, Any],
                 "want": max(1, min_hits), "have": len(chits),
                 "hits": chits, "pass": code_fallback,
                 "non_echo_identifiers": non_echo[:10],
-                "non_echo_ok": bool(non_echo)}
+                "non_echo_ok": bool(non_echo),
+                "non_echo_unengaged": idle[:10]}
         measured["code_artifact"] = is_code_artifact
         outcomes.append(ok)
         measured["keyword_hits"] = {"want": max(1, min_hits),
