@@ -118,8 +118,8 @@ def test_usage_log_written(tmp_path):
     # no credential material in the usage log
     blob = json.dumps(rec)
     assert "GEMINI" not in blob and "sk-" not in blob
-    assert set(rec) == {"ts", "envelope_id", "tier", "provider", "model",
-                        "status", "prompt_tokens", "output_tokens",
+    assert set(rec) == {"ts", "envelope_id", "run_id", "tier", "provider",
+                        "model", "status", "prompt_tokens", "output_tokens",
                         "latency_ms", "elapsed_s", "execution_id"}
 
 

@@ -91,12 +91,13 @@ class RecClient(FakeDispatchClient):
 
     def create_dispatch(self, decision, task_id="",
                         expected_artifact="", deadline_seconds=0,
-                        source=""):
+                        source="", run_id=""):
         self.deadlines.append(deadline_seconds)
         return super().create_dispatch(
             decision, task_id=task_id,
             expected_artifact=expected_artifact,
-            deadline_seconds=deadline_seconds, source=source)
+            deadline_seconds=deadline_seconds, source=source,
+            run_id=run_id)
 
 
 # -- PH-C1-002: run_exec with None args -------------------------------

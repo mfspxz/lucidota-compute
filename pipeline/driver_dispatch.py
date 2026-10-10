@@ -189,12 +189,13 @@ class FakeDispatchClient:
         self._seq = 0
 
     def create_dispatch(self, decision, task_id="", expected_artifact="",
-                        deadline_seconds=0, source=""):
+                        deadline_seconds=0, source="", run_id=""):
         self._seq += 1
         dispatch_id = f"dsp-fake-{self._seq:04d}"
         self.created.append({"dispatch_id": dispatch_id,
                              "task_id": task_id,
-                             "source": source})
+                             "source": source,
+                             "run_id": run_id})
         from types import SimpleNamespace
         return SimpleNamespace(dispatch_id=dispatch_id)
 

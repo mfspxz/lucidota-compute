@@ -773,10 +773,17 @@ def run_unit(envelope: dict, allocation: dict, adapter,
     artifact_path = _contained_artifact_path(
         artifact_dir, f"{attempt_id}{_ARTIFACT_SUFFIX}")
     expected_artifact = str(artifact_path)
+    # HIGH 2026-10-10 (run isolation): the shared dispatches.jsonl is
+    # written by every concurrent driver. Thread the envelope's per-run
+    # binding into the dispatch record so records stay attributable per
+    # run. Tier envelopes carry it as run_nonce (J-007; the driver sets
+    # run_nonce=run_id); assignment envelopes carry run_id directly.
+    env = envelope or {}
     record = disp.create_dispatch(
         decision, task_id=task_id, expected_artifact=expected_artifact,
         deadline_seconds=timeout,
-        source=f"pipeline-worker/t{tier}")
+        source=f"pipeline-worker/t{tier}",
+        run_id=str(env.get("run_nonce") or env.get("run_id") or ""))
     dispatch_id = record.dispatch_id
     try:
         disp.mark_executing(dispatch_id)

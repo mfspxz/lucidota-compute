@@ -59,7 +59,7 @@ class FakeDispatch:
 
     def create_dispatch(self, decision, task_id="",
                         expected_artifact="", deadline_seconds=0,
-                        source=""):
+                        source="", run_id=""):
         self._seq += 1
         dispatch_id = f"dsp-t{self._seq:04d}"
         self.created.append({"dispatch_id": dispatch_id,

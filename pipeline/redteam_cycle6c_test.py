@@ -74,7 +74,7 @@ class FakeDispatch:
         self.failed = []
 
     def create_dispatch(self, decision, task_id="", expected_artifact="",
-                        deadline_seconds=0, source=""):
+                        deadline_seconds=0, source="", run_id=""):
         self.created.append(expected_artifact)
         return types.SimpleNamespace(dispatch_id="dsp-fake")
 

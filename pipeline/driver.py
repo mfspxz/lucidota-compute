@@ -989,6 +989,16 @@ def _write_run_files(run_dir: Path, receipt: dict, report: dict) -> None:
         target.write_text(
             json.dumps(obj, indent=2, sort_keys=True) + "\n",
             encoding="utf-8")
+    # HIGH 2026-10-10 (run isolation): the formatted summary is printed
+    # to stdout, which interleaves when concurrent drivers share a
+    # terminal/tee (track-a cycle 9: another run's sealed summary landed
+    # in this run's log). Seal the same text per-run so the human-readable
+    # summary stays attributable without stdout.
+    rpt_txt = run_dir / "report.txt"
+    if rpt_txt.is_symlink() or (rpt_txt.exists() and not rpt_txt.is_file()):
+        raise RunDirError(
+            f"refusing to write through non-regular file: {rpt_txt}")
+    rpt_txt.write_text(format_report(report) + "\n", encoding="utf-8")
 
 
 def format_report(report: dict) -> str:
@@ -2314,6 +2324,8 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     except RunDirError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_RUN_FAILED
+    # Run sealed: release our run-dir claim (cycle 40 run isolation).
+    _release_run_claim(run_dir)
     print(format_report(report))
     if composition_failed:
         drift = (composition or {}).get("drift") or []
@@ -2377,6 +2389,8 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
     except RunDirError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_RUN_FAILED
+    # Run sealed: release our run-dir claim (cycle 40 run isolation).
+    _release_run_claim(run_dir)
     print(f"run receipt: {run_dir}/run-receipt.json (sealed)")
     print(f"report: {run_dir}/report.json")
     return EXIT_OK
@@ -2653,7 +2667,100 @@ def _open_run_dir(run_dir_arg, run_id, wo_sha, force: bool = False) -> Path:
                 f"--run-dir holds a SEALED run-receipt.json (run "
                 f"{prior.get('run_id', '?')}); refusing to overwrite "
                 f"history: {resolved} (use --force-run-dir to rewrite it)")
+    # HIGH 2026-10-10 (run isolation, cycle 40): the checks above are
+    # TOCTOU -- two concurrent drivers pointed at the same (empty or
+    # unsealed) dir both pass them, then interleave writes (track-a
+    # cycle 9: foreign artifact bytes + another run's sealed summary
+    # in this run's dir/log). Claim the dir atomically: O_CREAT|O_EXCL
+    # (+O_NOFOLLOW) on a fixed-name claim file. A second driver finding
+    # a foreign LIVE claim refuses; a stale claim (claimant pid dead)
+    # is taken over loudly; --force-run-dir takes over explicitly. The
+    # claim is released when the run seals; a crashed run leaves a
+    # stale claim for the next opener.
+    _claim_run_dir(resolved, run_id, wo_sha, force)
     return resolved
+
+
+_RUN_CLAIM_NAME = ".run-claim.json"
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists; we may not signal it
+    except OSError:
+        return False
+    return True
+
+
+def _claim_run_dir(resolved: Path, run_id: str, wo_sha: str,
+                   force: bool) -> None:
+    """Atomically claim a run dir for this run. Raises RunDirError on a
+    foreign live claim (unless force)."""
+    claim = resolved / _RUN_CLAIM_NAME
+    payload = {"run_id": run_id, "pid": os.getpid(),
+               "claimed_at": _utc_iso(), "work_order_sha256": wo_sha}
+    body = json.dumps(payload, sort_keys=True) + "\n"
+    try:
+        fd = os.open(str(claim),
+                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                     0o644)
+    except FileExistsError:
+        pass  # a claim exists: adjudicate below
+    except OSError as exc:
+        # ELOOP (planted symlink) or anything else: fail closed, never
+        # follow a redirection into the claim file.
+        raise RunDirError(
+            f"--run-dir claim file cannot be created safely: {exc}; "
+            f"refusing: {resolved}") from exc
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        return
+    try:
+        prior = json.loads(claim.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prior = None
+    if isinstance(prior, dict) and prior.get("run_id") == run_id:
+        return  # re-entrant: same run claiming twice
+    cpid = prior.get("pid") if isinstance(prior, dict) else None
+    prid = prior.get("run_id") if isinstance(prior, dict) else "?"
+    if not force and _pid_alive(cpid):
+        raise RunDirError(
+            f"--run-dir is claimed by a live run (run_id={prid}, "
+            f"pid={cpid}); refusing concurrent use: {resolved} "
+            f"(use --force-run-dir to take over explicitly)")
+    # Stale claim (claimant dead) or explicit --force: take over loudly.
+    print(f"warning: taking over run-dir claim (prior run_id={prid}, "
+          f"pid={cpid} not alive or --force-run-dir): {resolved}",
+          file=sys.stderr)
+    claim.write_text(body, encoding="utf-8")
+
+
+def _release_run_claim(run_dir: Path) -> None:
+    """Best-effort release of our run-dir claim after sealing. Only
+    removes a claim owned by this process; never another run's. Never
+    raises -- a release failure must not fail a sealed run."""
+    try:
+        claim = Path(run_dir) / _RUN_CLAIM_NAME
+        try:
+            prior = json.loads(claim.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(prior, dict) and prior.get("pid") == os.getpid():
+            claim.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"warning: could not release run-dir claim: {exc}",
+              file=sys.stderr)
 
 
 if __name__ == "__main__":

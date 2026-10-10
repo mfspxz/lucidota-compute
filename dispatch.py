@@ -80,6 +80,17 @@ def _append_event(event: str, dispatch_id: str, **kw) -> dict:
     rec = {"event": event, "dispatch_id": dispatch_id,
            "at": _now_iso(), "epoch": time.time()}
     rec.update(kw)
+    if "run_id" not in rec:
+        # HIGH 2026-10-10 (run isolation): attribute lifecycle events
+        # (executing/completed/failed) to the run that created the
+        # dispatch, so the shared ledger stays attributable per run
+        # without every caller threading run_id.
+        try:
+            st = _fold_state().get(dispatch_id) or {}
+        except Exception:
+            st = {}
+        if st.get("run_id"):
+            rec["run_id"] = st["run_id"]
     # Crash-atomic append (factory-fix-002 F1): tmp + fsync + rename under
     # an inter-process lock. A SIGKILL mid-append leaves the old file or
     # the new file — never a torn line, never a lost middle record.
@@ -133,6 +144,10 @@ def _fold_state() -> dict[str, dict]:
                 "dispatched_at": ev.get("epoch", 0),
                 "deadline": ev.get("deadline", 0),
                 "expected_artifact": ev.get("expected_artifact", ""),
+                # HIGH 2026-10-10 (run isolation): keep the creating
+                # run's id on the folded state so lifecycle events can
+                # be attributed without every caller threading it.
+                "run_id": ev.get("run_id", ""),
                 "status": "dispatched",
                 "completed_at": None,
                 "artifact_path": "",
@@ -173,9 +188,16 @@ def get_dispatch(dispatch_id: str) -> dict | None:
 def create_dispatch(decision, task_id: str = "",
                     expected_artifact: str = "",
                     deadline_seconds: int = DEFAULT_DEADLINE_SECONDS,
-                    source: str = "") -> DispatchRecord:
+                    source: str = "", run_id: str = "") -> DispatchRecord:
     """Create a supervised dispatch. Called when the governor allocates work
-    that a worker must complete asynchronously (operator dispatch)."""
+    that a worker must complete asynchronously (operator dispatch).
+
+    run_id: the pipeline run this dispatch belongs to (HIGH 2026-10-10,
+    run isolation). The shared dispatches.jsonl is written by every
+    concurrent driver; without run_id, records from two runs are
+    attributable only by expected_artifact path parsing. Empty preserves
+    legacy callers.
+    """
     now = time.time()
     rec = DispatchRecord(
         dispatch_id=f"dsp-{uuid.uuid4().hex[:12]}",
@@ -189,7 +211,7 @@ def create_dispatch(decision, task_id: str = "",
     _append_event("dispatched", rec.dispatch_id,
                   decision_hash=rec.decision_hash, task_id=task_id,
                   source=rec.source, deadline=rec.deadline,
-                  expected_artifact=expected_artifact)
+                  expected_artifact=expected_artifact, run_id=run_id)
     return rec
 
 

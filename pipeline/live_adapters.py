@@ -172,6 +172,10 @@ class GeminiDirectAdapter:
         line = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "envelope_id": envelope.get("envelope_id"),
+            # HIGH 2026-10-10 (run isolation): the shared live-usage.jsonl
+            # is written by every concurrent driver; tag each row with the
+            # run so usage stays attributable per run.
+            "run_id": envelope.get("run_id"),
             "tier": envelope.get("tier"),
             "provider": PROVIDER_ID,
             "model": MODEL,
@@ -450,6 +454,10 @@ class DeepSeekDirectAdapter:
         line = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "envelope_id": envelope.get("envelope_id"),
+            # HIGH 2026-10-10 (run isolation): the shared live-usage.jsonl
+            # is written by every concurrent driver; tag each row with the
+            # run so usage stays attributable per run.
+            "run_id": envelope.get("run_id"),
             "tier": envelope.get("tier"),
             "provider": DEEPSEEK_PROVIDER_ID,
             "model": DEEPSEEK_MODEL,
