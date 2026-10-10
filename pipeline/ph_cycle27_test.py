@@ -82,5 +82,5 @@ def test_clean_tree_is_not_dirty():
     ref = _ref(pdir)
     assert ref.get("git_dirty") is False, ref
     # tree hash still covers the file bytes
-    assert ref["kind"] == "pipeline-tree/3"
+    assert ref["kind"] == "pipeline-tree/4"
     assert ref["files"] >= 1

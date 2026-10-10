@@ -1326,6 +1326,62 @@ def _code_ref_files(pdir: Path) -> list:
     return out
 
 
+def _snapshot_import_time_digests(pdir=None) -> dict:
+    """Capture {rel: sha256} of the measured files at import time.
+
+    MEDIUM import-vs-seal TOCTOU (wave14 2026-10-10): _pipeline_code_ref
+    hashes file bytes at SEAL time, but Python loads modules at IMPORT
+    time. A swap-restore around the victim's import (neuter a measured
+    file, let the victim import, restore the pristine bytes) left the
+    seal-time tree hash pristine while the operative code was tampered
+    -- the receipt attested a tree that never ran. This snapshot is
+    taken at driver import (the earliest moment the driver can observe
+    the tree); _pipeline_code_ref seals it ALONGSIDE the seal-time
+    digests, and any import-time vs seal-time mismatch is sealed as
+    code_ref_drift evidence. Closes the third-party swap-restore class
+    for all measured files. Does NOT close the malicious-measurer case
+    (J-019 boundary stands): the snapshot code itself runs at import
+    and could be tampered pre-import -- but then the seal-time hash
+    also differs from any honest baseline, so the tamper remains
+    distinguishable, just not self-flagged.
+    """
+    pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
+    digests: dict[str, str] = {}
+    for rel, f in _code_ref_files(pdir):
+        try:
+            digests[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return {"pdir": str(pdir.resolve()), "digests": digests}
+
+
+# Import-time snapshot: the earliest observable tree state. Taken once
+# at driver import, compared against seal-time bytes in
+# _pipeline_code_ref (below). Only meaningful when the sealed run used
+# this same tree (pdir match); otherwise the import-time fields seal
+# as None (honest unknown, not false-clean).
+_IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
+
+
+def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
+    """Rels whose bytes changed between import and seal.
+
+    Returns sorted ["changed:<rel>", "added:<rel>", "removed:<rel>"].
+    Empty list = no drift. Pure function, unit-testable.
+    """
+    drift: list[str] = []
+    for rel, sd in seal_digests.items():
+        id_ = import_digests.get(rel)
+        if id_ is None:
+            drift.append(f"added:{rel}")
+        elif id_ != sd:
+            drift.append(f"changed:{rel}")
+    for rel in import_digests:
+        if rel not in seal_digests:
+            drift.append(f"removed:{rel}")
+    return sorted(drift)
+
+
 def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
                        seal_keyed=None) -> dict:
     """Identify the pipeline code that produced a run (MEDIUM wave7
@@ -1339,6 +1395,16 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     _code_ref_files) plus the git HEAD and dirty flag when the tree
     is a git repo. Two receipts from different code states are
     distinguishable by tree_sha256.
+
+    MEDIUM import-vs-seal TOCTOU (wave14 2026-10-10): the tree hash
+    binds SEAL-time bytes, but Python loads modules at IMPORT time --
+    a swap-restore around the victim's import defeated the
+    attribution. The receipt now also seals import_time_tree_sha256
+    (the _IMPORT_TIME_DIGESTS snapshot folded in seal-time file
+    order, so it equals tree_sha256 exactly when nothing drifted)
+    and code_ref_drift (itemized changed/added/removed rels;
+    non-empty = the violation, sealed as evidence; None = import-time
+    state unknown because pdir is not the import tree).
 
     Runtime config that changes security properties without changing
     bytes is recorded alongside (not hashed): the adapter/provider
@@ -1373,18 +1439,20 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     h = hashlib.sha256()
     n = 0
     measured_rels: list[str] = []
+    seal_digests: dict[str, str] = {}
     for rel, f in _code_ref_files(pdir):
         measured_rels.append(rel)
         try:
             digest = hashlib.sha256(f.read_bytes()).hexdigest()
         except OSError:
             continue
+        seal_digests[rel] = digest
         h.update(rel.encode("utf-8"))
         h.update(b"\x00")
         h.update(digest.encode("utf-8"))
         h.update(b"\x00")
         n += 1
-    ref: dict = {"kind": "pipeline-tree/3", "tree_sha256": h.hexdigest(),
+    ref: dict = {"kind": "pipeline-tree/4", "tree_sha256": h.hexdigest(),
                  "files": n}
     # git HEAD is best-effort context, never a run failure.
     # git_dirty is scoped to the MEASURED code files (batch8-cycle23):
@@ -1513,6 +1581,32 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
     # bucket is live, so the start hash is qualified as-of-run-start;
     # run_exec seals the end-of-run hash alongside (see below).
     ref["gemini_rpm_state_sha256_at_start"] = _rpm_state_sha256(pdir)
+    # MEDIUM import-vs-seal TOCTOU (wave14 2026-10-10, batch11): seal
+    # the import-time digests alongside the seal-time tree hash. When
+    # the snapshot's tree is this tree (pdir match), import_time_
+    # tree_sha256 folds the import-time digests in seal-time file
+    # order, so it equals tree_sha256 exactly when nothing drifted;
+    # any drift is itemized in code_ref_drift (non-empty list = the
+    # violation, sealed as evidence). When pdir is a different tree
+    # (tests, scratch copies), import-time state is unknown and both
+    # fields seal as None -- honest, not false-clean.
+    import_tree_sha256 = None
+    code_ref_drift: list | None = None
+    snap = _IMPORT_TIME_DIGESTS
+    if snap and snap.get("pdir") == str(pdir.resolve()):
+        ih = hashlib.sha256()
+        for rel, f in _code_ref_files(pdir):
+            d = snap["digests"].get(rel)
+            if d is None:
+                continue
+            ih.update(rel.encode("utf-8"))
+            ih.update(b"\x00")
+            ih.update(d.encode("utf-8"))
+            ih.update(b"\x00")
+        import_tree_sha256 = ih.hexdigest()
+        code_ref_drift = _diff_code_ref_digests(seal_digests, snap["digests"])
+    ref["import_time_tree_sha256"] = import_tree_sha256
+    ref["code_ref_drift"] = code_ref_drift
     return ref
 
 

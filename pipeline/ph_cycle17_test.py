@@ -49,7 +49,7 @@ def test_c17_code_ref_covers_compute_files(tmp_path):
     assert "envelope.py" in rels      # receipt envelope
     assert "adapters/x.py" in rels    # provider boundary
     ref = _pipeline_code_ref(pdir)
-    assert ref["kind"] == "pipeline-tree/3"
+    assert ref["kind"] == "pipeline-tree/4"
     assert ref["files"] == 4
     base = ref["tree_sha256"]
     # Each compute-level file is load-bearing in the hash.
@@ -152,7 +152,7 @@ def test_c17_receipt_carries_expanded_ref(tmp_path, monkeypatch):
     receipt = json.loads((rd / "run-receipt.json").read_text(
         encoding="utf-8"))
     ref = receipt["pipeline_code_ref"]
-    assert ref["kind"] == "pipeline-tree/3"
+    assert ref["kind"] == "pipeline-tree/4"
     assert ref["provider"] == "deepseek"
     assert ref["seal_keyed"] is False
     assert ref["tree_sha256"] == _pipeline_code_ref(
