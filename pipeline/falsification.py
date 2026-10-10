@@ -202,14 +202,23 @@ def publish_pin_to_ledger(pin: str, seq: int | None,
                           ) -> tuple[bool, str]:
     """Publish the legacy-prefix pin to the proof-ledger (first-write-wins).
 
-    Runs ``pl claim`` (idempotent) then ``pl assert``. Refuses when a pin
-    is already published: the earliest pin is authoritative and a second
-    pin is conflicting-anchor tamper evidence, never an update.
+    Runs ``pl claim`` (idempotent) then ``pl assert``. Refuses when a
+    DIFFERING pin is already published: the earliest pin is
+    authoritative and a second pin is conflicting-anchor tamper
+    evidence, never an update. Re-publishing the IDENTICAL pin is a
+    no-op (LOW pin-publish race, wave13 2026-10-10: the old
+    check-then-act refused even identical re-publishes, so a publisher
+    that crashed between assert and ack could never retry -- permanent
+    CONFLICT, a fail-closed DoS on verification).
     """
     if len(pin) != 64:
         return False, "pin must be 64 hex chars"
     existing = read_ledger_pins(ledger_path)
     if existing:
+        if existing[0][0] == pin:
+            return True, (f"ledger pin already published at "
+                          f"{existing[0][1]} (identical pin -- no-op, "
+                          f"not a conflict)")
         return False, (f"REFUSED: ledger pin already published at "
                        f"{existing[0][1]} (first-write-wins); a second pin "
                        f"would be conflicting-anchor tamper evidence")
@@ -434,22 +443,22 @@ def verify(path: str | Path,
     crash between writes) is not a violation either -- only a witness
     AHEAD of or DIVERGING from the log tail breaks.
 
-    External anchoring (HIGH GENESIS-pin-bypass 2026-10-10, wave11):
-    when check_ledger is true (default), the proof-ledger is consulted
-    for the legacy-pin claim. The EARLIEST pin assertion is
-    authoritative (first-write-wins); a second pin is conflicting
-    tamper evidence. A log whose legacy prefix disagrees with the
-    ledger pin is forged -- this catches the wave-11 bypass (forge +
-    re-chain + pin-legacy rc=0), which the in-domain witness pin could
-    not. A missing ledger pin is not a violation (anchor not yet
-    published); a missing/unavailable pl binary degrades to the
-    witness-only check, documented here rather than failing closed,
-    because failing closed on missing external infra would break
-    fresh setups and offline verification. The ledger anchor is
-    per-log: it applies to the default production log path, or when
-    PL_LEDGER is explicitly set (a scratch log legitimately has a
-    different prefix; consulting the production pin for it would be a
-    false positive by design).
+    External anchoring (HIGH GENESIS-pin-bypass 2026-10-10, wave11;
+    HIGH ledger-deletion fail-open 2026-10-10, wave13): when
+    check_ledger is true (default), the proof-ledger is consulted for
+    the legacy-pin claim. The EARLIEST pin assertion is authoritative
+    (first-write-wins); a second DISTINCT pin is conflicting tamper
+    evidence (identical re-publishes are a no-op, not a conflict). A
+    log whose legacy prefix disagrees with the ledger pin is forged.
+    A MISSING pin is a ``ledger_anchor_missing`` violation, never a
+    silent skip: the anchor applies to the production log path or when
+    PL_LEDGER is explicitly set, and in both cases "never published"
+    and "ledger deleted" are indistinguishable and equally
+    unverifiable -- an absent anchor is as loud as a mismatched one
+    (fail-closed). Fresh setups must run ``pin-legacy`` before verify
+    is meaningful. The anchor check is skipped silently only when it
+    does not apply to the log at all (scratch log with PL_LEDGER
+    unset).
     """
     p = Path(path)
     violations: list[str] = []
@@ -570,31 +579,64 @@ def _ledger_applies_to(path: str | Path) -> bool:
 
 def _verify_ledger_anchor(legacy_bytes: bytes, tail_seq: int | None,
                           tail_hash: str | None) -> list[str]:
-    """Check the log against the proof-ledger external anchor."""
+    """Check the log against the proof-ledger external anchor.
+
+    HIGH ledger-deletion fail-open (wave13 2026-10-10): the old code
+    silently skipped the pin check when the ledger carried no pin, so
+    ``rm ledger.jsonl`` + the 0.08s re-chain forgery verified CLEAN and
+    ``pl audit`` reported "OK: 0 records checked". This function now
+    fails CLOSED: when the anchor applies to the log being verified, a
+    missing pin -- ledger file absent, or present without the pin
+    claim -- is a ``ledger_anchor_missing`` violation, never a silent
+    skip. An absent anchor is as loud as a mismatched one. Fresh
+    setups must run ``pin-legacy`` before verify is meaningful.
+    """
     violations: list[str] = []
     pins = read_ledger_pins()
-    if len(pins) >= 2:
+    # LOW pin-publish race (wave13 2026-10-10): identical re-published
+    # pins are redundant, not conflicting -- only DISTINCT pin values
+    # are conflicting-anchor tamper evidence.
+    distinct: list[tuple[str, str]] = []
+    for _pin, _at in pins:
+        if _pin not in [d[0] for d in distinct]:
+            distinct.append((_pin, _at))
+    if len(distinct) >= 2:
         violations.append(
-            f"ledger anchor CONFLICT: {len(pins)} legacy pins published "
-            f"under '{LEDGER_PIN_CLAIM_ID}' (first {pins[0][1]}, latest "
-            f"{pins[-1][1]}) -- conflicting anchors are tamper evidence; "
-            f"the earliest pin {pins[0][0][:12]}... is authoritative")
+            f"ledger anchor CONFLICT: {len(distinct)} distinct legacy pins "
+            f"published under '{LEDGER_PIN_CLAIM_ID}' (first "
+            f"{distinct[0][1]}, latest {distinct[-1][1]}) -- conflicting "
+            f"anchors are tamper evidence; the earliest pin "
+            f"{distinct[0][0][:12]}... is authoritative")
         return violations
-    if len(pins) == 1:
+    if len(distinct) == 1:
         if not ledger_chain_ok():
             violations.append(
                 "proof-ledger chain integrity failure (pl audit != 0) -- "
                 "the external anchor is untrustworthy; investigate before "
                 "trusting any pin")
             return violations
-        if _sha256_hex(legacy_bytes) != pins[0][0]:
+        if _sha256_hex(legacy_bytes) != distinct[0][0]:
             violations.append(
                 "legacy prefix mismatch vs LEDGER-published pin "
-                f"({pins[0][0][:12]}... published {pins[0][1]}): pre-chain "
-                "history was modified after the external anchor was "
-                "established -- the wave-11 GENESIS-pin bypass shape "
+                f"({distinct[0][0][:12]}... published {distinct[0][1]}): "
+                "pre-chain history was modified after the external anchor "
+                "was established -- the wave-11 GENESIS-pin bypass shape "
                 "(forge + re-chain + pin-legacy rc=0) is caught here "
                 "because the attacker cannot move the first-written pin")
+    else:
+        lp = _pl_ledger_path()
+        if not lp.exists():
+            violations.append(
+                f"ledger_anchor_missing: proof-ledger file absent at {lp} "
+                "-- the legacy pin cannot be checked; a deleted ledger "
+                "must not verify clean (fail-closed: the wave-13 "
+                "deletion prelude)")
+        else:
+            violations.append(
+                f"ledger_anchor_missing: no '{LEDGER_PIN_CLAIM_ID}' "
+                f"assertion in {lp} -- the legacy pin was never published "
+                "or was removed; pre-chain history is unverifiable "
+                "(fail-closed)")
     heads = read_ledger_heads()
     if heads and tail_seq is not None and tail_hash:
         h_seq, h_hash, h_at = heads[-1]

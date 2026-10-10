@@ -128,11 +128,85 @@ def test_head_truncation_caught(ledger_env):
     assert any("truncated" in x for x in v)
 
 
-def test_no_pin_no_violation(ledger_env):
-    """Fresh setup without a ledger pin: degraded, not failed."""
+def test_no_pin_is_a_violation_fail_closed(ledger_env):
+    """HIGH ledger-deletion fail-open (wave13 2026-10-10): a missing pin
+    is a violation, never a silent skip. Fresh setups must run
+    pin-legacy before verify is meaningful."""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
+    v = falsification.verify(log, witness_path=wp)
+    assert any("ledger_anchor_missing" in x for x in v), v
+
+
+def test_deleted_ledger_is_a_violation(ledger_env):
+    """The wave-13 deletion prelude: rm the ledger file after a pin was
+    published, then re-chain a forgery. verify must NOT come back clean."""
+    td = ledger_env.parent
+    log, wp = _scratch_log(td)
+    assert falsification.main(["pin-legacy", "--path", str(log),
+                               "--witness", str(wp)]) == 0
     assert falsification.verify(log, witness_path=wp) == []
+    # attacker deletes the ledger, then forges + re-chains (0.08s)
+    ledger_env.unlink()
+    lines = log.read_text(encoding="utf-8").split("\n")
+    first = next(i for i, ln in enumerate(lines)
+                 if ln.strip() and json.loads(ln).get("entry_hash"))
+    forged = ['{"seq": 900, "note": "forged"}']
+    legacy_only = [ln for ln in lines[:first] + forged
+                   if ln.strip() and not json.loads(ln).get("entry_hash")]
+    log.write_text("\n".join(legacy_only) + "\n", encoding="utf-8")
+    for i in range(2):
+        falsification.append(log, {"defect": f"D-{i}"}, witness_path=wp)
+    v = falsification.verify(log, witness_path=wp)
+    assert v, "forged log with deleted ledger must not verify clean"
+    assert any("ledger_anchor_missing" in x for x in v), v
+
+
+def test_identical_republish_is_noop_not_refused(ledger_env):
+    """LOW pin-publish race (wave13): re-publishing the identical pin
+    (crashed publisher retrying) is a no-op, not a REFUSAL and not a
+    conflict."""
+    td = ledger_env.parent
+    log, wp = _scratch_log(td)
+    assert falsification.main(["pin-legacy", "--path", str(log),
+                               "--witness", str(wp)]) == 0
+    pins = falsification.read_ledger_pins()
+    assert len(pins) == 1
+    ok, msg = falsification.publish_pin_to_ledger(pins[0][0], None)
+    assert ok and "no-op" in msg, msg
+    # still exactly one pin assertion; verify stays clean
+    assert len(falsification.read_ledger_pins()) == 1
+    assert falsification.verify(log, witness_path=wp) == []
+
+
+def test_distinct_republish_still_refused(ledger_env):
+    """A DIFFERING second pin is still refused as conflicting-anchor
+    tamper evidence (first-write-wins)."""
+    td = ledger_env.parent
+    log, wp = _scratch_log(td)
+    assert falsification.main(["pin-legacy", "--path", str(log),
+                               "--witness", str(wp)]) == 0
+    ok, msg = falsification.publish_pin_to_ledger("ab" * 32, 99)
+    assert not ok and "REFUSED" in msg, msg
+
+
+def test_identical_duplicate_pins_are_not_conflict(ledger_env):
+    """Two identical pin assertions (crashed-publisher race that both
+    wrote) are redundant, not conflicting tamper evidence."""
+    td = ledger_env.parent
+    log, wp = _scratch_log(td)
+    assert falsification.main(["pin-legacy", "--path", str(log),
+                               "--witness", str(wp)]) == 0
+    pins = falsification.read_ledger_pins()
+    env = dict(os.environ)
+    subprocess.run([str(PL_BIN), "assert", "id=falsification-legacy-pin",
+                    "state=proven",
+                    "evidence=legacy_prefix_sha256=" + pins[0][0]],
+                   env=env, capture_output=True, check=False)
+    assert len(falsification.read_ledger_pins()) == 2
+    v = falsification.verify(log, witness_path=wp)
+    assert not any("CONFLICT" in x for x in v), v
+    assert v == []
 
 
 def test_live_log_ledger_anchored():
