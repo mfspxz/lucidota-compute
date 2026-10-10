@@ -1355,6 +1355,24 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
             capture_output=True, text=True, timeout=10)
         if dirty.returncode == 0:
             git_dirty = bool(dirty.stdout.strip())
+        # LOW wave10 git_dirty-suppressible (batch 7, cycle 21):
+        # `git update-index --assume-unchanged` (or --skip-worktree)
+        # on a modified file makes `status --porcelain` report clean,
+        # so the sealed receipt declared git_dirty=false on a dirty
+        # tree. `git ls-files -v` prints a lowercase tag for such
+        # files -- any lowercase tag in the measured set means the
+        # dirty flag was suppressed. (Label-level only: tree_sha256
+        # hashes actual bytes and still moves on any edit.)
+        if not git_dirty:
+            hid = subprocess.run(
+                ["git", "-C", str(pdir.parent), "ls-files", "-v",
+                 "--", "pipeline/", "dispatch.py", "envelope.py",
+                 "adapters/"],
+                capture_output=True, text=True, timeout=10)
+            if hid.returncode == 0:
+                git_dirty = any(
+                    line[:1].islower()
+                    for line in hid.stdout.splitlines() if line)
     except Exception:
         pass
     if git_head:

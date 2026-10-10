@@ -66,6 +66,17 @@ RESERVATION_TTL_S = 120
 FAIR_WINDOW_S = 600.0
 FAIR_MAX_RESERVES = 10
 
+#: LOW wave10 FAIRNESS_LIMIT-rotation (batch 7, cycle 21): concurrent
+#: active holds per (pool_id, task_id). A task never legitimately holds
+#: more than 1-2 concurrent reservations (the driver dispatches
+#: sequentially per task; retries are idempotency-deduped, never
+#: double-held). Sized with slack for release-timing overlap across
+#: concurrent driver processes. This bounds single-identity stacking;
+#: it does not close rotation across task_ids (see the reserve-path
+#: comment -- the allocator has no per-claimant identity in its
+#: protocol, so that residual is documented, not pretended away).
+FAIR_MAX_ACTIVE_PER_TASK = 4
+
 I64_MIN = -(2 ** 63)
 I64_MAX = 2 ** 63 - 1
 
@@ -459,6 +470,36 @@ class QuotaCoordinator:
                 self._fair_log = {
                     k: v for k, v in self._fair_log.items()
                     if any(fair_now - t <= FAIR_WINDOW_S for t in v)}
+            # LOW wave10 FAIRNESS_LIMIT-rotation (batch 7, cycle 21):
+            # the rate cap above killed the cheap single-identity
+            # release+re-reserve loop, but rotating task_ids (one goal
+            # per identity) still exhausts the pool inside 120s TTL
+            # windows -- the allocator's protocol has no per-claimant
+            # identity (minter is constant "pipeline-driver"; task_id
+            # is per-goal by design), so no per-identity key can close
+            # rotation without breaking legitimate large work orders.
+            # What IS enforceable: a single task_id never needs
+            # concurrent active holds (sequential dispatch per task;
+            # retries dedupe by idempotency key). Cap them; the sweep
+            # above already marked expired holds, so "reserved" here
+            # means live. Honest residual: cross-task_id rotation stays
+            # possible, bounded by the 120s TTL, MAX_GOALS=500, and pool
+            # limits; true per-claimant fairness needs claimant identity
+            # in the reservation protocol (a protocol change, not a
+            # cap tweak).
+            _active = sum(
+                1 for _r in self.reservations.values()
+                if _r.get("pool_id") == pool_id
+                and str(_r.get("task_id", "")) == str(req.get("task_id", ""))
+                and _r.get("state") == "reserved")
+            if _active >= FAIR_MAX_ACTIVE_PER_TASK:
+                return self._refuse(
+                    pool_id, req, "FAIRNESS_LIMIT",
+                    f"task {req.get('task_id', '')!r} holds {_active} "
+                    f"concurrent reservations (max "
+                    f"{FAIR_MAX_ACTIVE_PER_TASK})",
+                    now,
+                )
             reservation = {
                 "schema": RESERVATION_SCHEMA,
                 "reservation_id": _new_id("rsv"),

@@ -163,6 +163,19 @@ Receipts bind **utterance within a run**, not **truth across runs**:
   adapter under-reports. The driver cannot independently verify
   internal call counts -- the budget is enforced against reported
   numbers, and that boundary is structural.
+- The hostile-intent denylist (J-012) is **signature matching over a
+  finite list**. The wave6 paraphrase shapes are covered and wave10
+  homoglyph substitution is folded via NFKC + confusable-skeleton
+  normalization -- but the paraphrase space is infinite and a
+  homoglyph outside the skeleton table evades until added. The
+  tripwire raises the cost of smuggling directives; it does not
+  close it.
+- The composition check is **Python-only and AST-deep**. It catches
+  `from X import N` interface drift between sibling artifacts; it
+  cannot see attribute-shape drift (dict vs object, the track-a
+  case), non-Python artifacts (skipped, never failed), or runtime
+  behavior. A "pass" means the static imports agree, not that the
+  app runs.
 
 Design rule: the pipeline proves *process integrity* (the right steps
 ran, in order, with sealed evidence). *Content truth* requires
@@ -174,8 +187,10 @@ bug to patch.
 
 `<run-dir>/report.json` plus a human-readable printout to stdout: totals
 (planned / dispatched / attempts / completed / failed / dead-letter /
-blocked / checks pass-fail), per-tier breakdown, quota used, wall-clock,
-receipt path, dead letters, blocked units, guard trips.
+blocked / checks pass-fail), per-tier breakdown, composition verdict
+(batch 7: a failed composition fails the run -- see below), quota
+used, wall-clock, receipt path, dead letters, blocked units, guard
+trips.
 
 ## Run directory layout
 
