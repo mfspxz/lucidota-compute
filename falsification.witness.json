@@ -1,1 +1,1 @@
-{"chained_at": "2026-10-10T11:31:12.055769+00:00", "entry_hash": "ab8e44d2d7e679bb4d26c6332451f247532c59509b2b42d139c508d2537f5daa", "log": "falsification.jsonl", "schema": "falsification-witness/1", "seq": 184}
+{"chained_at": "2026-10-10T11:38:42.792750+00:00", "entry_hash": "36f85886a97d13d3ea3b359f974b7716e11cac64b575fb8f0b763e7e0897fc7b", "legacy_prefix_sha256": "44dcdeca5b234d1e66f2691179315601559390002398659e1a9405c3adc69776", "log": "/home/hatch/workspace/compute/falsification.jsonl", "schema": "falsification-witness/2", "seq": 185}

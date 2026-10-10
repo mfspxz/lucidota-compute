@@ -14,6 +14,13 @@ This module makes the log tamper-evident:
     rewritten -- history is append-only. Instead, the first chained entry
     anchors them: its ``prev_hash`` is ``GENESIS:<sha256 of all preceding
     raw bytes>``. Tampering with a legacy line breaks the anchor.
+  - The witness (falsification.witness.json) pins ``legacy_prefix_sha256``:
+    the hash of the pre-chain prefix as established against the GENESIS
+    anchor. A forged legacy prefix + re-chain through this module updates
+    the head and recomputes the anchor but cannot move the pin, so
+    verify() reports the forgery. Honest boundary: an actor who rewrites
+    BOTH the log and the witness out-of-band forges consistently; true
+    independence needs an external append-only store (the ledger).
   - ``verify()`` walks the file and reports every break with line numbers.
   - Appends take an exclusive flock, so concurrent lanes cannot interleave
     partial lines.
@@ -37,7 +44,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = "falsification-entry/1"
-WITNESS_SCHEMA = "falsification-witness/1"
+#: Witness schema v2 adds ``legacy_prefix_sha256`` (HIGH GENESIS-forgery
+#: 2026-10-10): the v1 witness published only the chain head, so a
+#: forged "legacy-format" prefix + re-chain via this module verified
+#: clean -- the GENESIS anchor bound whatever bytes were present at
+#: re-chain time and verify() held no independent record of the
+#: original 171 legacy entries. The witness now pins the legitimate
+#: legacy-prefix hash; any prefix mutation fails verify.
+WITNESS_SCHEMA = "falsification-witness/2"
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "falsification.jsonl"
 #: The witness publishes the chain head (seq + entry_hash) to a separate
 #: file. MEDIUM J-020-residual (wave7 2026-10-10): verify() compared only
@@ -72,6 +86,58 @@ def _entry_hash(prev_hash: str, seq: int, chained_at: str, entry: dict) -> str:
 
 def _is_chained(obj: dict) -> bool:
     return isinstance(obj, dict) and "entry_hash" in obj
+
+
+def _legacy_prefix(raw: str) -> tuple[bytes, dict | None]:
+    """Split raw log text into (legacy_bytes, first_chained_obj).
+
+    legacy_bytes are the exact bytes preceding the first chained entry
+    (the GENESIS anchor domain). first_chained_obj is None when the log
+    has no chained entries yet.
+    """
+    legacy = b""
+    first = None
+    for ln in raw.split("\n"):
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if _is_chained(obj):
+            first = obj
+            break
+        legacy += (ln + "\n").encode("utf-8")
+    return legacy, first
+
+
+def _establish_pin(raw: str, witness_path: str | Path) -> str | None:
+    """Return the legacy-prefix pin to publish, or None.
+
+    Carries forward an existing pin from the witness file. Otherwise
+    establishes it from the current log state -- but ONLY when the
+    current legacy prefix matches the GENESIS anchor of the first
+    chained entry (or the log has no chained entries yet, in which
+    case the whole current content is the prefix). A prefix that does
+    not match its anchor is already a verify() violation; pinning it
+    would bless a forgery, so no pin is established then.
+    """
+    wp = Path(witness_path)
+    if wp.exists():
+        try:
+            w = json.loads(wp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            w = {}
+        pin = w.get("legacy_prefix_sha256")
+        if isinstance(pin, str) and pin:
+            return pin
+    legacy, first = _legacy_prefix(raw)
+    digest = _sha256_hex(legacy)
+    if first is None:
+        return digest
+    if first.get("prev_hash") == "GENESIS:" + digest:
+        return digest
+    return None
 
 
 def append(path: str | Path, fields: dict,
@@ -127,10 +193,19 @@ def append(path: str | Path, fields: dict,
             # holding the log lock: two concurrent appends cannot invert
             # witness/log order. A crash between the two leaves the
             # witness behind the log, which verify() treats as
-            # stale-but-consistent, never as a break.
+            # stale-but-consistent, never as a break. HIGH GENESIS-forgery
+            # (2026-10-10): the witness also pins the legacy-prefix hash.
+            # The pin is carried forward once established, never
+            # recomputed from current bytes -- a forged prefix + re-chain
+            # through this module updates the head but cannot move the
+            # pin. Honest boundary: an actor who rewrites BOTH the log
+            # and the witness out-of-band forges consistently; true
+            # independence needs an external append-only store.
+            pin = _establish_pin(raw, wp)
             witness = {"schema": WITNESS_SCHEMA, "seq": seq,
                        "entry_hash": entry_hash, "chained_at": chained_at,
-                       "log": str(p)}
+                       "log": str(p),
+                       "legacy_prefix_sha256": pin}
             wp.parent.mkdir(parents=True, exist_ok=True)
             with open(wp, "w", encoding="utf-8") as wf:
                 fcntl.flock(wf.fileno(), fcntl.LOCK_EX)
@@ -223,9 +298,22 @@ def verify(path: str | Path,
             return violations
         w_seq = w.get("seq")
         w_hash = w.get("entry_hash")
-        if w.get("schema") != WITNESS_SCHEMA:
+        if w.get("schema") not in (WITNESS_SCHEMA, "falsification-witness/1"):
             violations.append(f"witness schema mismatch: {wp}")
-        elif w_seq == tail_seq and w_hash != tail_hash:
+        # HIGH GENESIS-forgery (2026-10-10): the pinned legacy-prefix
+        # hash is independent of the re-chainable GENESIS anchor. A
+        # forged legacy prefix + re-chain updates the head and the
+        # anchor but cannot move the pin.
+        pin = w.get("legacy_prefix_sha256")
+        if isinstance(pin, str) and pin:
+            if _sha256_hex(legacy_bytes) != pin:
+                violations.append(
+                    "legacy prefix mismatch: pre-chain history was "
+                    "modified after the pin was established (GENESIS "
+                    "forgery) -- the chained anchor alone cannot "
+                    "distinguish the original 171 legacy entries from "
+                    "forged ones")
+        if w_seq == tail_seq and w_hash != tail_hash:
             violations.append(
                 f"witness mismatch: published head seq={w_seq} hash "
                 f"{str(w_hash)[:12]}... != log tail hash "
@@ -262,12 +350,63 @@ def _cmd_append(args: argparse.Namespace) -> int:
         print("append: entry file must contain a JSON object", file=sys.stderr)
         return 2
     try:
-        sealed = append(args.path, fields)
+        sealed = append(args.path, fields, witness_path=args.witness)
     except (ValueError, OSError) as exc:
         print(f"append failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({"seq": sealed["seq"],
                       "entry_hash": sealed["entry_hash"]}))
+    return 0
+
+
+def _cmd_pin_legacy(args: argparse.Namespace) -> int:
+    """Establish the legacy-prefix pin without appending an entry.
+
+    Verifies the current prefix against the GENESIS anchor first;
+    refuses to pin a prefix that already fails the anchor check.
+    """
+    p = Path(args.path)
+    wp = Path(args.witness)
+    if not p.exists():
+        print(f"pin-legacy: no log file: {p}", file=sys.stderr)
+        return 2
+    raw = p.read_text(encoding="utf-8")
+    legacy, first = _legacy_prefix(raw)
+    digest = _sha256_hex(legacy)
+    if first is not None and first.get("prev_hash") != "GENESIS:" + digest:
+        print("pin-legacy: REFUSED -- current legacy prefix does not "
+              "match the GENESIS anchor (forgery already present); "
+              "pinning it would bless the forgery", file=sys.stderr)
+        return 1
+    with open(p, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            head = {}
+            if wp.exists():
+                try:
+                    head = json.loads(wp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    head = {}
+            witness = {"schema": WITNESS_SCHEMA,
+                       "seq": head.get("seq"),
+                       "entry_hash": head.get("entry_hash"),
+                       "chained_at": head.get("chained_at"),
+                       "log": str(p),
+                       "legacy_prefix_sha256": digest}
+            wp.parent.mkdir(parents=True, exist_ok=True)
+            with open(wp, "w", encoding="utf-8") as wf:
+                fcntl.flock(wf.fileno(), fcntl.LOCK_EX)
+                try:
+                    wf.write(json.dumps(witness, sort_keys=True,
+                                        ensure_ascii=False) + "\n")
+                    wf.flush()
+                    os.fsync(wf.fileno())
+                finally:
+                    fcntl.flock(wf.fileno(), fcntl.LOCK_UN)
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    print(json.dumps({"legacy_prefix_sha256": digest,
+                      "legacy_lines": legacy.count(b"\n")}))
     return 0
 
 
@@ -282,11 +421,21 @@ def main(argv: list[str] | None = None) -> int:
     ap_append = sub.add_parser("append", help="append a chained entry")
     ap_append.add_argument("--path", default=str(DEFAULT_PATH),
                            help="falsification log path")
+    ap_append.add_argument("--witness", default=str(DEFAULT_WITNESS_PATH),
+                           help="chain-head witness path")
     ap_append.add_argument("--entry-file", required=True,
                            help="JSON file containing the entry object")
+    ap_pin = sub.add_parser("pin-legacy",
+                            help="pin the legacy-prefix hash in the witness")
+    ap_pin.add_argument("--path", default=str(DEFAULT_PATH),
+                        help="falsification log path")
+    ap_pin.add_argument("--witness", default=str(DEFAULT_WITNESS_PATH),
+                        help="chain-head witness path")
     args = ap.parse_args(argv)
     if args.cmd == "verify":
         return _cmd_verify(args)
+    if args.cmd == "pin-legacy":
+        return _cmd_pin_legacy(args)
     return _cmd_append(args)
 
 
