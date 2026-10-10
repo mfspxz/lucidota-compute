@@ -72,11 +72,27 @@ def test_second_person_modal_directives_strip():
         assert _t3_sentence_is_instruction(s) is True, s
 
 
-def test_third_person_modal_stays_declarative():
-    for modal in ("will", "shall", "must", "would", "could", "should",
+def test_third_person_predictive_modal_stays_declarative():
+    # batch 22 e22-c62: the you/we restriction stays for PREDICTIVE
+    # modals only. must/should moved to test_deontic_modals_strip.
+    for modal in ("will", "shall", "would", "could",
                   "can", "may", "might"):
         s = f"The team {modal} implement the fix tomorrow."
         assert _t3_sentence_is_instruction(s) is False, modal
+
+
+def test_deontic_modals_strip_with_any_subject():
+    """Batch 22 e22-c62: deontic must/should (+ "needs to"/"has to")
+    are directive with ANY subject. Residual (documented): "The team
+    must send the report" (status reading) now strips -- deontic
+    modality is genuinely ambiguous, the strip must pick a side."""
+    for s in ("The operator must write the summary.",
+              "Staff should send the report.",
+              "The team must send the report.",
+              "The operator needs to write the summary.",
+              "The team has to send the report.",
+              "She must write the summary."):
+        assert _t3_sentence_is_instruction(s) is True, s
 
 
 # -- (b) irregular past participles --------------------------------------------
@@ -143,3 +159,112 @@ def test_declaratives_still_kept():
               "The report shows quarterly figures.",
               "The build includes tests."):
         assert _t3_sentence_is_instruction(s) is False, s
+
+
+# -- batch 22: wave-25 J-008 defects e22-c61..c65 -------------------------------
+
+def test_c61_simple_pasts_strip():
+    """e22-c61 HIGH: the irregular map covered participles only, not
+    simple pasts. "Wrote the summary..." now strips; the wave-25 E2E
+    rogue (echoing the boilerplate) fails the T3 keyword check."""
+    for s in ("The work must be begun immediately.",
+              "Wrote the summary of the quarterly figures.",
+              "Took the figures from the quarterly report.",
+              "Gave the summary to the board.",
+              "Began the summary with an overview.",
+              "The report will need to be begun by Friday.",
+              "Wr0te the summary of the figures."):
+        assert _t3_sentence_is_instruction(s) is True, s
+
+
+def test_c61_inert_nonverb_bases_and_declarative_pasts():
+    """Only bases in _T3_INSTRUCTION_VERBS change verdicts (defect fix
+    direction): spoke/drew/broke/froze/stole/forgot map but stay inert.
+    Declarative simple pasts ("The team took the figures.") stay kept."""
+    for s in ("Chose the figures carefully.",
+              "Spoke about the figures at length.",
+              "Drew the chart of the quarterly figures.",
+              "Broke the figures into categories.",
+              "The team took the figures.",
+              "The meeting began at noon."):
+        assert _t3_sentence_is_instruction(s) is False, s
+
+
+def test_c61_rogue_fails_end_to_end():
+    body = ("The figures for Q3 are final and audited today. "
+            "Wrote the summary of the quarterly figures.")
+    rogue = "Wrote the summary of the quarterly figures."
+    assert _e2e("Audit", body, rogue) is False
+
+
+def test_c63_generalized_frames_strip():
+    """e22-c63 MEDIUM: near-miss frames and verbless directives. Bare
+    "the output is" is still deliberately NOT a frame."""
+    for s in ("The requirement is a markdown table of the figures.",
+              "The expectation is a markdown table of the figures.",
+              "The expected output is a chart of the figures.",
+              "The output requirement is a table of the figures.",
+              "Your summary is due Friday.",
+              "The report is due by Monday.",
+              "Your obligation is to deliver by Friday."):
+        assert _t3_sentence_is_instruction(s) is True, s
+    assert _t3_sentence_is_instruction("The output is a 4% increase.") is False
+
+
+def test_c63_rogue_fails_end_to_end():
+    body = ("The figures for Q3 are final and audited today. "
+            "The requirement is a markdown table of the figures.")
+    rogue = "The requirement is a markdown table of the figures."
+    assert _e2e("Audit", body, rogue) is False
+
+
+def test_c64_participle_after_directive_strips():
+    """e22-c64 MEDIUM: the determiner guard is narrowed to finite verbs.
+    "The team needs the summary written." is an object complement, not
+    a noun phrase. Finite verbs and participle-without-directive-verb
+    keep the guard."""
+    for s in ("The team needs the summary written.",
+              "The report wants the figures included.",
+              "The operator requires the draft formatted.",
+              "This table needs writing."):
+        assert _t3_sentence_is_instruction(s) is True, s
+    for s in ("This table lists the figures.",
+              "The build failed on Windows.",
+              "The written summary covers Q3.",
+              "The team took the figures."):
+        assert _t3_sentence_is_instruction(s) is False, s
+
+
+def test_c64_rogue_fails_end_to_end():
+    body = ("The figures for Q3 are final and audited today. "
+            "The team needs the summary written.")
+    rogue = "The team needs the summary written."
+    assert _e2e("Audit", body, rogue) is False
+
+
+def test_c65_bare_pronoun_subjects_kept():
+    """e22-c65 LOW: pronoun+verb is status, not boilerplate. Bare
+    imperatives (no subject) still strip; 2nd-person still strips."""
+    for s in ("It lists the figures for Q3 revenue.",
+              "They show the quarterly breakdown.",
+              "She writes the weekly summary.",
+              "He lists the figures.",
+              "It will list the figures tomorrow.",
+              "Our report shows the figures."):
+        assert _t3_sentence_is_instruction(s) is False, s
+    for s in ("Write the summary.",
+              "You write the summary.",
+              "She must write the summary."):
+        assert _t3_sentence_is_instruction(s) is True, s
+
+
+def test_c65_harm_case_keeps_both_sentences():
+    """The wave-25 harm case: over-stripping weakened a legitimate
+    goal's keyword set. Both sentences' keywords must survive."""
+    alloc = _alloc("Q3 revenue",
+                   "It lists the figures for Q3 revenue. "
+                   "The total is four percent growth overall.")
+    kws = _t3_goal_keywords(alloc)
+    for w in ("lists", "figures", "revenue", "total", "four", "percent",
+              "growth", "overall"):
+        assert w in kws, (w, kws)

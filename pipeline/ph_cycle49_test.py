@@ -158,8 +158,10 @@ def test_listed_verb_still_stripped():
         "Render the figures as a markdown table.") is True
     assert _t3_sentence_is_instruction(
         "Outputting the data as a markdown table.") is True
+    # batch 22 e22-c65: bare third-person pronoun + verb is status, not
+    # boilerplate -- this probe now documents the FIXED verdict.
     assert _t3_sentence_is_instruction(
-        "It writes the summary to the file.") is True
+        "It writes the summary to the file.") is False
 
 
 def test_substantive_sentences_survive():

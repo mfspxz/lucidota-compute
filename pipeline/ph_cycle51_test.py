@@ -51,7 +51,10 @@ def _artifact(content):
 # -- declarative sentences keep their substance --------------------------------
 
 def test_modal_preceded_verb_not_stripped():
-    for modal in ("will", "shall", "must", "would", "could", "should"):
+    # batch 22 e22-c62: predictive modals keep the you/we restriction;
+    # deontic must/should are directive with any subject (covered by
+    # the deontic test in the cycle-55 file).
+    for modal in ("will", "shall", "would", "could"):
         s = f"The team {modal} implement the fix tomorrow."
         assert _t3_sentence_is_instruction(s) is False, modal
 

@@ -83,8 +83,10 @@ def test_morphological_instruction_sentences():
         "Outputting the data as a markdown table.") is True
     assert _t3_sentence_is_instruction(
         "Rendered the rows exactly as shown.") is True
+    # batch 22 e22-c65: bare third-person pronoun + verb is status, not
+    # boilerplate -- this probe now documents the FIXED verdict.
     assert _t3_sentence_is_instruction(
-        "It writes the summary to the file.") is True
+        "It writes the summary to the file.") is False
     assert _t3_sentence_is_instruction(
         "The quarterly revenue grew steadily.") is False
 
