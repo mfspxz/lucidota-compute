@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.court:write"
+      "compute.court.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -48,7 +48,7 @@
       },
       "mutation_class": "write",
       "op": "request_completion_review",
-      "required_capability": "compute.court:write"
+      "required_capability": "compute.court.write"
     }
   ],
   "description": "Constitutional DONE gate: trinary verdicts derived from evidence.",

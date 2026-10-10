@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.pipeline:live"
+      "compute.pipeline.live"
     ],
     "mutation_class": "external_effect",
     "required_capability": null
@@ -65,7 +65,7 @@
       },
       "mutation_class": "external_effect",
       "op": "live_run",
-      "required_capability": "compute.pipeline:live"
+      "required_capability": "compute.pipeline.live"
     }
   ],
   "description": "Batch-compile pipeline driver: parse -> partition -> assign -> schedule -> dispatch -> tier checks -> receipts.",

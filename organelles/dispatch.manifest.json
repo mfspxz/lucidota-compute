@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.dispatch:write"
+      "compute.dispatch.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -27,7 +27,7 @@
       },
       "mutation_class": "write",
       "op": "create_dispatch",
-      "required_capability": "compute.dispatch:write"
+      "required_capability": "compute.dispatch.write"
     },
     {
       "description": "Complete a dispatch with artifact verification",
@@ -51,7 +51,7 @@
       },
       "mutation_class": "write",
       "op": "complete_dispatch",
-      "required_capability": "compute.dispatch:write"
+      "required_capability": "compute.dispatch.write"
     },
     {
       "description": "Scan for expired/stale dispatches, file falsifications",
@@ -61,7 +61,7 @@
       },
       "mutation_class": "write",
       "op": "reconcile",
-      "required_capability": "compute.dispatch:write"
+      "required_capability": "compute.dispatch.write"
     }
   ],
   "description": "Supervised dispatch: DispatchRecord state machine, artifact hashing, falsification on expiry.",

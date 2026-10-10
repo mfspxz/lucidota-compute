@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.adapters:execute"
+      "compute.adapters.execute"
     ],
     "mutation_class": "external_effect",
     "required_capability": null
@@ -27,7 +27,7 @@
       },
       "mutation_class": "external_effect",
       "op": "execute",
-      "required_capability": "compute.adapters:execute"
+      "required_capability": "compute.adapters.execute"
     }
   ],
   "description": "Provider adapters as model-call endpoints (Tier-B surface of ref-model-call).",

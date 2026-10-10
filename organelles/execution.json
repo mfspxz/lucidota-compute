@@ -78,7 +78,7 @@
       "wall_time_secs": 300
     },
     "compute-envelope": {
-      "codon": "ce",
+      "codon": "ev",
       "wall_time_secs": 120
     },
     "compute-governor": {
@@ -94,7 +94,7 @@
       "wall_time_secs": 300
     },
     "compute-merge": {
-      "codon": "cm",
+      "codon": "me",
       "wall_time_secs": 600
     },
     "compute-pipeline": {

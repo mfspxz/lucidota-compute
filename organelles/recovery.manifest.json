@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.recovery:write"
+      "compute.recovery.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -24,7 +24,7 @@
       },
       "mutation_class": "write",
       "op": "recover_chained_log",
-      "required_capability": "compute.recovery:write"
+      "required_capability": "compute.recovery.write"
     },
     {
       "description": "Recover dispatch state after a crash",
@@ -34,7 +34,7 @@
       },
       "mutation_class": "write",
       "op": "recover_dispatches",
-      "required_capability": "compute.recovery:write"
+      "required_capability": "compute.recovery.write"
     }
   ],
   "description": "Crash-recovery procedures: torn-write repair for hash-chained logs.",

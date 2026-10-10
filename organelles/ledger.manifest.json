@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.ledger:write"
+      "compute.ledger.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -24,7 +24,7 @@
       },
       "mutation_class": "write",
       "op": "record",
-      "required_capability": "compute.ledger:write"
+      "required_capability": "compute.ledger.write"
     },
     {
       "description": "Two-tier envelope verification over envelopes.jsonl",

@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.envelope:wrap"
+      "compute.envelope.wrap"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -36,7 +36,7 @@
       },
       "mutation_class": "write",
       "op": "wrap",
-      "required_capability": "compute.envelope:wrap"
+      "required_capability": "compute.envelope.wrap"
     },
     {
       "description": "Verify one envelope (sig + integrity)",

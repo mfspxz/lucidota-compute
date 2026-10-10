@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.registry:write"
+      "compute.registry.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -24,7 +24,7 @@
       },
       "mutation_class": "write",
       "op": "register",
-      "required_capability": "compute.registry:write"
+      "required_capability": "compute.registry.write"
     },
     {
       "description": "List registered sources",

@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.governor:write"
+      "compute.governor.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -27,7 +27,7 @@
       },
       "mutation_class": "write",
       "op": "govern",
-      "required_capability": "compute.governor:write"
+      "required_capability": "compute.governor.write"
     },
     {
       "description": "Self-audit for under/over-delegation",

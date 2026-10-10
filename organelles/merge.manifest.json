@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.merge:write"
+      "compute.merge.write"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -40,7 +40,7 @@
       },
       "mutation_class": "write",
       "op": "merge",
-      "required_capability": "compute.merge:write"
+      "required_capability": "compute.merge.write"
     },
     {
       "description": "Print the ownership map",

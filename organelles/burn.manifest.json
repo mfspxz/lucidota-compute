@@ -2,7 +2,7 @@
   "authority": {
     "declared_valence": "candidate",
     "granted_capabilities": [
-      "compute.burn:run"
+      "compute.burn.run"
     ],
     "mutation_class": "write",
     "required_capability": null
@@ -21,7 +21,7 @@
       },
       "mutation_class": "write",
       "op": "cycle",
-      "required_capability": "compute.burn:run"
+      "required_capability": "compute.burn.run"
     },
     {
       "description": "Read burn.STATUS.json",
