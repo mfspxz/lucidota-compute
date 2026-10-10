@@ -222,14 +222,6 @@ def _code_fingerprint(code) -> str:
     return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
 
 
-def _safe_repr(v):
-    """repr with an honest fallback for exotic values."""
-    try:
-        return repr(v)
-    except Exception:
-        return "<unrepr-able>"
-
-
 def _canon_function(value, _seen):
     """Canonical (text, opaque) for a function: the whole __wrapped__ chain.
 
