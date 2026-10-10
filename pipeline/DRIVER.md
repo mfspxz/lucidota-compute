@@ -384,12 +384,18 @@ mid-edit). Two rules:
    the trust root for the measurer itself); dirty trees by the
    self-attested tree hash (catches accidental tears, not a malicious
    measurer -- documented boundary). The receipt also seals
-   `import_time_tree_sha256` (the tree as hashed on driver's first
-   import lines, BEFORE any measured import -- batch13-cycle37 moved
-   the snapshot ahead of the import block after wave-16 replayed the
-   swap-restore 4/5) and `code_ref_drift` (import-vs-seal diff).
-   Non-empty drift FAILS the run (batch13-cycle38): sealed at receipt
-   top level as `code_ref_drifted`, surfaced in report.json and
-   format_report, non-zero exit, materialization blocked -- the same
-   treatment as the composition gate. `code_ref_drift: null` is honest
-   unknown (different tree), not drift.
+   `import_time_tree_sha256` (the tree as hashed at package import,
+   BEFORE any measured submodule loads -- batch15-cycle43 moved the
+   snapshot to pipeline/__init__.py after wave-18 showed the
+   driver-first-lines placement was entry-point-dependent: a
+   checks/worker-first import reopened the swap-restore bypass
+   deterministically with a false-clean attestation) and
+   `code_ref_drift` (import-vs-seal diff).
+   Non-empty drift FAILS the run (batch13-cycle38; extended to the
+   dry-run path batch15-cycle44 after wave-18 showed dry-run receipts
+   sealing top-level code_ref_drifted:false against a non-empty
+   detail): sealed at receipt top level as `code_ref_drifted`,
+   surfaced in report.json and format_report, non-zero exit,
+   materialization blocked -- the same treatment as the composition
+   gate. `code_ref_drift: null` is honest unknown (different tree),
+   not drift.

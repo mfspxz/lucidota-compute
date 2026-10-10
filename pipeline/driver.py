@@ -49,104 +49,38 @@ from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
-# Code-identity snapshot machinery (moved to the top: see note below)
+# Code-identity snapshot (MEDIUM wave18 2026-10-10, batch15-cycle43)
 # ---------------------------------------------------------------------------
-def _code_ref_files(pdir: Path) -> list:
-    """Files whose bytes determine run behavior (MEDIUM wave9 2026-10-10).
+# The snapshot machinery lives in pipeline/code_snapshot.py (stdlib-only)
+# and the snapshot itself is taken on the FIRST lines of
+# pipeline/__init__.py: every ``from pipeline import X`` executes the
+# package init before the submodule loads, so the snapshot precedes ALL
+# measured imports regardless of entry point. The batch-13 placement
+# (first lines of driver.py) closed the wave-16 swap-restore bypass only
+# for driver-first entry points; a checks/worker-first import reopened
+# it deterministically with a false-clean attestation.
+#
+# Importing the names from the package executes pipeline/__init__.py
+# first (it is already fully initialized when driver loads as
+# pipeline.driver), so by the time this line runs the snapshot is taken.
+# Standalone path (pytest run from inside pipeline/, sys.path has "."
+# so there is no pipeline package): take the fallback snapshot from
+# the stdlib-only machinery module, before the measured imports below.
+try:
+    from pipeline import (
+        _IMPORT_TIME_DIGESTS,
+        _code_ref_files,
+        _diff_code_ref_digests,
+        _snapshot_import_time_digests,
+    )
+except ImportError:
+    from code_snapshot import (
+        _code_ref_files,
+        _diff_code_ref_digests,
+        _snapshot_import_time_digests,
+    )
+    _IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
 
-    Returns [(rel_path, Path)] with rel_path relative to the compute
-    dir. pipeline/*.py is the dispatch/check/worker core; three
-    compute-level locations are loaded by path at runtime and were
-    invisible to the v1 hash: compute/dispatch.py (the supervision
-    protocol worker.py execs at import), compute/envelope.py (the
-    receipt envelope pipeline/dispatch.py loads by path), and
-    compute/adapters/*.py (the provider-boundary modules
-    live_adapters.py loads). pipeline/confusables.txt (the vendored
-    UTS-39 table driving denylist/flag matching) is hashed with the
-    code as of pipeline-tree/3.
-    """
-    cdir = pdir.parent
-    out = []
-    for f in sorted(pdir.glob("*.py")):
-        out.append(("pipeline/" + f.name, f))
-    cft = pdir / "confusables.txt"
-    if cft.is_file():
-        # MEDIUM wave12 / batch9-cycle26: the vendored UTS-39 table
-        # determines denylist/flag matching behavior -- a swapped table
-        # changes what the pipeline refuses. Hashed with the code.
-        out.append(("pipeline/confusables.txt", cft))
-    for name in ("dispatch.py", "envelope.py"):
-        f = cdir / name
-        if f.is_file():
-            out.append((name, f))
-    adir = cdir / "adapters"
-    if adir.is_dir():
-        for f in sorted(adir.glob("*.py")):
-            out.append(("adapters/" + f.name, f))
-    return out
-
-
-def _snapshot_import_time_digests(pdir=None) -> dict:
-    """Capture {rel: sha256} of the measured files at import time.
-
-    MEDIUM import-vs-seal TOCTOU (wave14 2026-10-10): _pipeline_code_ref
-    hashes file bytes at SEAL time, but Python loads modules at IMPORT
-    time -- and MUST run before any measured import (first lines of
-    driver.py). A swap-restore around the victim's import (neuter a measured
-    file, let the victim import, restore the pristine bytes) left the
-    seal-time tree hash pristine while the operative code was tampered
-    -- the receipt attested a tree that never ran. This snapshot is
-    taken at driver import (the earliest moment the driver can observe
-    the tree); _pipeline_code_ref seals it ALONGSIDE the seal-time
-    digests, and any import-time vs seal-time mismatch is sealed as
-    code_ref_drift evidence. Closes the third-party swap-restore class
-    for all measured files. Does NOT close the malicious-measurer case
-    (J-019 boundary stands): the snapshot code itself runs at import
-    and could be tampered pre-import -- but then the seal-time hash
-    also differs from any honest baseline, so the tamper remains
-    distinguishable, just not self-flagged.
-    """
-    pdir = Path(pdir) if pdir is not None else Path(__file__).resolve().parent
-    digests: dict[str, str] = {}
-    for rel, f in _code_ref_files(pdir):
-        try:
-            digests[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
-        except OSError:
-            continue
-    return {"pdir": str(pdir.resolve()), "digests": digests}
-
-
-# Import-time snapshot: the earliest observable tree state. Taken on
-# the FIRST lines of driver.py, BEFORE any measured import below
-# (MEDIUM wave16 2026-10-10, batch13: the batch-11 snapshot sat ~1300
-# lines after the measured-import block, so a swap-restore around the
-# victim's import defeated it 4/5 -- the snapshot must precede every
-# measured import to close the class). Compared against seal-time
-# bytes in _pipeline_code_ref (below). Only meaningful when the sealed
-# run used this same tree (pdir match); otherwise the import-time
-# fields seal as None (honest unknown, not false-clean). Residual:
-# entry points that import measured modules before importing driver
-# (e.g. worker-first flows) snapshot later -- documented boundary.
-_IMPORT_TIME_DIGESTS: dict = _snapshot_import_time_digests()
-
-
-def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
-    """Rels whose bytes changed between import and seal.
-
-    Returns sorted ["changed:<rel>", "added:<rel>", "removed:<rel>"].
-    Empty list = no drift. Pure function, unit-testable.
-    """
-    drift: list[str] = []
-    for rel, sd in seal_digests.items():
-        id_ = import_digests.get(rel)
-        if id_ is None:
-            drift.append(f"added:{rel}")
-        elif id_ != sd:
-            drift.append(f"changed:{rel}")
-    for rel in import_digests:
-        if rel not in seal_digests:
-            drift.append(f"removed:{rel}")
-    return sorted(drift)
 
 try:  # `python3 -m pipeline.driver` from ~/workspace/compute
     from pipeline import allocate, checks, partition, workorder
@@ -2468,13 +2402,24 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_RUN_FAILED
     started_at = _utc_iso()
+    pipeline_code_ref = _pipeline_code_ref(adapter=args.adapter,
+                                           provider=args.provider)
+    # MEDIUM wave18 dry-run drift dishonesty (batch15-cycle44): the
+    # dry-run receipt sealed top-level code_ref_drifted:false (the
+    # _build_run_receipt default) while the sealed pipeline_code_ref
+    # detail listed real drift -- an internally contradictory sealed
+    # attestation, obtainable with zero provider calls. Dry-run now
+    # evaluates drift exactly like run_exec and applies the same gate:
+    # non-empty drift fails the run, surfaces in the receipt/report,
+    # and blocks materialization (dry-run never materializes anyway).
+    code_ref_drifted = bool((pipeline_code_ref or {}).get("code_ref_drift"))
     receipt = _build_run_receipt(
         run_id=run_id, work_order_id=plan["work_order_id"],
         work_order_sha256=wo_sha, mode="dry-run", provider=args.provider,
         plan=plan, attempts=[], checks=[], dead_letters=[], blocked=[],
         guard_trips=[], quota_used={}, started_at=started_at,
-        pipeline_code_ref=_pipeline_code_ref(adapter=args.adapter,
-                                               provider=args.provider),
+        code_ref_drifted=code_ref_drifted,
+        pipeline_code_ref=pipeline_code_ref,
         finished_at=_utc_iso(), wall_seconds=0.0, aborted=False)
     report = _build_report(receipt, run_dir)
     try:
@@ -2486,6 +2431,11 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
     _release_run_claim(run_dir)
     print(f"run receipt: {run_dir}/run-receipt.json (sealed)")
     print(f"report: {run_dir}/report.json")
+    if code_ref_drifted:
+        cdrift = (pipeline_code_ref or {}).get("code_ref_drift") or []
+        print(f"error: code ref drift detected ({cdrift}); "
+              f"dry-run sealed as failed", file=sys.stderr)
+        return EXIT_RUN_FAILED
     return EXIT_OK
 
 
