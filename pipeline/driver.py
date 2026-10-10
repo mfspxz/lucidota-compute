@@ -1056,8 +1056,30 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
         _inputs = ((alloc.get("assignment") or {}).get("inputs") or {})
         _goal_text = (f"{_inputs.get('title') or ''}\n"
                       f"{_inputs.get('body') or ''}")
+        # MEDIUM citation-resolution (wave9 2026-10-10): the run-minted
+        # reference set the T3 collusion tripwire resolves cited IDs
+        # against. Attempt/task/envelope/assignment IDs from every
+        # allocation's assignment envelope, plus sha256 of every
+        # completed unit's artifact text (minted so far -- a citation
+        # of a not-yet-produced artifact cannot resolve).
+        _known_refs: set = set()
+        for _a in plan.get("allocations", []):
+            _env = _a.get("assignment") or {}
+            for _k in ("attempt_id", "task_id", "envelope_id",
+                       "assignment_id"):
+                _v = _env.get(_k)
+                if isinstance(_v, str) and _v:
+                    _known_refs.add(_v)
+            for _k in ("task_id", "unit_ref"):
+                _v = _a.get(_k)
+                if isinstance(_v, str) and _v:
+                    _known_refs.add(_v)
+        for _uref, _utext in unit_texts.items():
+            if isinstance(_utext, str) and _utext:
+                _known_refs.add(_sha256_hex(_utext.encode("utf-8")))
         unit = {"task_id": task_id, "item_id": unit_ref, "tier": 3,
                 "goal_text": _goal_text,
+                "known_refs": sorted(_known_refs),
                 "completion_condition": {
                     "min_chars": 16,
                     "required_keywords": keywords,

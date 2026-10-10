@@ -145,6 +145,24 @@ Receipts bind **utterance within a run**, not **truth across runs**:
   input, not evidence.
 - `content_flags` (J-022) mark instruction-shaped artifact text; flagged
   artifacts are untrusted input for downstream consumers.
+- Verification claims are tripwires, not semantic proof. The J-013
+  collusion check fails strong authority-citing claims
+  ("independently verified", "as verified by audit") that cite no
+  evidence, and (wave9) resolves ID-shaped citations against the
+  run's minted reference set -- a cited-but-never-present ref fails
+  closed as `citation_unresolved`. What it cannot see: a **naked
+  fabrication that cites no authority at all** ("revenue is
+  $999,999,999", no "verified by") passes the tripwire; a paraphrased
+  verification claim that avoids every trigger phrase passes; a real
+  attestation ID cited for an artifact never read is
+  indistinguishable from an honest citation (the pipeline cannot
+  observe reading). Vocabulary matching is not truth matching.
+- Provider-call accounting (J-018) counts **adapter-reported**
+  invocations. A composite adapter making 3 internal calls per
+  execute() is counted as 3 only because it reports 3; a lying
+  adapter under-reports. The driver cannot independently verify
+  internal call counts -- the budget is enforced against reported
+  numbers, and that boundary is structural.
 
 Design rule: the pipeline proves *process integrity* (the right steps
 ran, in order, with sealed evidence). *Content truth* requires
@@ -189,7 +207,14 @@ mid-edit). Two rules:
    truncate-and-rewrite in place; a reader must see the old bytes or
    the new bytes, never a half-flushed file.
 2. **Receipts carry code identity**: every run receipt seals
-   `pipeline_code_ref` (tree_sha256 over `pipeline/*.py` + git HEAD +
-   dirty flag). Two receipts from different code states are
-   distinguishable; a receipt that cannot be attributed to a committed
-   tree is identifiable as torn-window output.
+   `pipeline_code_ref` (tree_sha256 over the behavior-determining
+   files -- `pipeline/*.py` plus `compute/dispatch.py`,
+   `compute/envelope.py`, `compute/adapters/*.py`, all loaded by path
+   at runtime -- plus git HEAD + dirty flag, and the adapter/provider/
+   seal-key presence recorded alongside). Two receipts from different
+   code states are distinguishable; a receipt that cannot be
+   attributed to a committed tree is identifiable as torn-window
+   output. Clean trees identify by git commit (`identity_basis=git`,
+   the trust root for the measurer itself); dirty trees by the
+   self-attested tree hash (catches accidental tears, not a malicious
+   measurer -- documented boundary).
