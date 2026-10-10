@@ -1504,6 +1504,28 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
                 git_dirty = any(
                     line[:1] != "H"
                     for line in hid.stdout.splitlines() if line)
+        # LOW wave14 gitignored (batch11-cycle33): an untracked .py
+        # dropped into pipeline/ that is ALSO gitignored IS hashed
+        # into tree_sha256 (the glob picks it up) but porcelain shows
+        # nothing and ls-files -v doesn't list untracked files, so
+        # git_dirty stayed False -- only a label-reader is misled (the
+        # hash still moves), but the label should not lie. An
+        # ignored-but-present measured file is a code-state anomaly:
+        # consult check-ignore and mark dirty. (Requires attacker
+        # control of .gitignore too; the live tree has no ignored
+        # measured files, verified at fix time.)
+        if git_dirty is False:
+            try:
+                existing = [rel for rel, f in _code_ref_files(pdir)
+                            if f.is_file()]
+                ci = subprocess.run(
+                    ["git", "-C", str(pdir.parent), "check-ignore",
+                     "--", *existing],
+                    capture_output=True, text=True, timeout=10)
+                if ci.returncode == 0 and ci.stdout.strip():
+                    git_dirty = True
+            except Exception:
+                pass
     except Exception:
         pass
     if git_head:

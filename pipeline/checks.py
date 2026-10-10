@@ -1252,7 +1252,11 @@ _NON_CF_DEFAULT_IGNORABLE = frozenset([
     0x034F,                    # combining grapheme joiner
     0x115F, 0x1160,            # Hangul choseong/jungseong fillers
     0x17B4, 0x17B5,            # Khmer inherent vowels
-    0x180B, 0x180C, 0x180D,    # Mongolian free variation selectors
+    0x180B, 0x180C, 0x180D,    # Mongolian free variation selectors 1-3
+    0x180F,                    # Mongolian free variation selector 4
+    # (LOW wave14 2026-10-10: Mn, Default_Ignorable, invisible by
+    # design; the sole invisible survivor of the Cf/Mn/Me sweep --
+    # "exfil<U+180F>trate" evaded both scans)
     *range(0xFE00, 0xFE10),    # variation selectors VS1-VS16 (Mn)
     *range(0xE0000, 0xE1000),  # tags + VS17-VS256 (Cf/Mn mix)
 ])
