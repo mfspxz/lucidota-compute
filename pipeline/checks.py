@@ -1204,6 +1204,37 @@ def check_composition(artifacts: list) -> dict:
 
 import unicodedata as _unicodedata
 
+# Default_Ignorable code points that are NOT category Cf (NFKC strips
+# none of the ignorable set, and category-Cf covers the rest). Stripped
+# from the skeleton so invisible characters cannot split trigger words
+# ("exfil<ZWSP>trate"). The skeleton is match-only; raw text is never
+# altered.
+_NON_CF_DEFAULT_IGNORABLE = frozenset([
+    0x034F,                    # combining grapheme joiner
+    0x115F, 0x1160,            # Hangul choseong/jungseong fillers
+    0x17B4, 0x17B5,            # Khmer inherent vowels
+    0x180B, 0x180C, 0x180D,    # Mongolian free variation selectors
+    *range(0xFE00, 0xFE10),    # variation selectors VS1-VS16 (Mn)
+    *range(0xE0000, 0xE1000),  # tags + VS17-VS256 (Cf/Mn mix)
+])
+
+
+def _strip_default_ignorables(text: str) -> str:
+    """Remove Unicode format / default-ignorable code points.
+
+    Covers category Cf (ZWSP U+200B, ZWNJ U+200C, ZWJ U+200D, BOM
+    U+FEFF, SHY U+00AD, etc.) plus the default-ignorable points that
+    are not Cf. Deterministic, stdlib only.
+    """
+    out = []
+    for ch in text:
+        if _unicodedata.category(ch) == "Cf":
+            continue
+        if ord(ch) in _NON_CF_DEFAULT_IGNORABLE:
+            continue
+        out.append(ch)
+    return "".join(out)
+
 _CONFUSABLE_SKELETON: dict = {
     # Cyrillic -> Latin (upper)
     "А": "A", "В": "B", "Е": "E", "І": "I", "Ј": "J", "К": "K",
@@ -1236,11 +1267,15 @@ def confusable_skeleton(text: str) -> str:
     """Fold text to an ASCII-ish skeleton for denylist matching.
 
     NFKC-normalizes (folds fullwidth/compatibility forms via stdlib),
-    then maps known confusable codepoints to their Latin skeletons.
-    Unmapped characters pass through unchanged. Deterministic, no
-    network, no new dependencies.
+    strips Unicode format / default-ignorable code points (wave12 MEDIUM
+    2026-10-10: ZWSP/ZWNJ/ZWJ/BOM/SHY inside trigger words evaded both
+    the raw and skeleton scans -- invisible characters must not split
+    trigger words), then maps known confusable codepoints to their
+    Latin skeletons. Unmapped characters pass through unchanged.
+    Deterministic, no network, no new dependencies.
     """
     if not isinstance(text, str):
         return ""
     normed = _unicodedata.normalize("NFKC", text)
-    return "".join(_CONFUSABLE_SKELETON.get(ch, ch) for ch in normed)
+    stripped = _strip_default_ignorables(normed)
+    return "".join(_CONFUSABLE_SKELETON.get(ch, ch) for ch in stripped)
