@@ -1291,12 +1291,20 @@ def _code_ref_files(pdir: Path) -> list:
     protocol worker.py execs at import), compute/envelope.py (the
     receipt envelope pipeline/dispatch.py loads by path), and
     compute/adapters/*.py (the provider-boundary modules
-    live_adapters.py loads).
+    live_adapters.py loads). pipeline/confusables.txt (the vendored
+    UTS-39 table driving denylist/flag matching) is hashed with the
+    code as of pipeline-tree/3.
     """
     cdir = pdir.parent
     out = []
     for f in sorted(pdir.glob("*.py")):
         out.append(("pipeline/" + f.name, f))
+    cft = pdir / "confusables.txt"
+    if cft.is_file():
+        # MEDIUM wave12 / batch9-cycle26: the vendored UTS-39 table
+        # determines denylist/flag matching behavior -- a swapped table
+        # changes what the pipeline refuses. Hashed with the code.
+        out.append(("pipeline/confusables.txt", cft))
     for name in ("dispatch.py", "envelope.py"):
         f = cdir / name
         if f.is_file():
@@ -1363,7 +1371,7 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
         h.update(digest.encode("utf-8"))
         h.update(b"\x00")
         n += 1
-    ref: dict = {"kind": "pipeline-tree/2", "tree_sha256": h.hexdigest(),
+    ref: dict = {"kind": "pipeline-tree/3", "tree_sha256": h.hexdigest(),
                  "files": n}
     # git HEAD is best-effort context, never a run failure.
     # git_dirty is scoped to the MEASURED code files (batch8-cycle23):

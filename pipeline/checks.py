@@ -1197,12 +1197,18 @@ def check_composition(artifacts: list) -> dict:
 # skeleton map folding known lookalikes to ASCII. Scanners run the
 # denylist against both the raw text and its skeleton.
 #
-# Honest boundary: this is still signature matching over a finite
-# confusable table -- a novel homoglyph outside the table evades until
-# added. The table covers the Cyrillic/Greek/Latin lookalike ranges the
-# red team demonstrated plus the common IPA/small-cap shapes.
+# Table source (batch 9, cycle 26): generated from the published UTS-39
+# confusables.txt (Unicode 16.0.0, vendored as pipeline/confusables.txt;
+# 6355 entries) with the hand-curated table below kept as overrides
+# (hand wins). ASCII sources in confusables.txt ('m'->'rn', '1'->'l',
+# '0'->'O', 'I'->'l') are never applied -- our match is asymmetric
+# (skeletonized text vs ASCII patterns), so remapping ASCII would corrupt
+# ordinary text. Honest boundary: a homoglyph with no confusable entry
+# (novel script, unmapped lookalike) still evades; the finite table is
+# the documented signature limit (DRIVER.md).
 
 import unicodedata as _unicodedata
+from pathlib import Path as _Path
 
 # Default_Ignorable code points that are NOT category Cf (NFKC strips
 # none of the ignorable set, and category-Cf covers the rest). Stripped
@@ -1235,7 +1241,7 @@ def _strip_default_ignorables(text: str) -> str:
         out.append(ch)
     return "".join(out)
 
-_CONFUSABLE_SKELETON: dict = {
+_HAND_CONFUSABLES: dict = {
     # Cyrillic -> Latin (upper)
     "А": "A", "В": "B", "Е": "E", "І": "I", "Ј": "J", "К": "K",
     "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T",
@@ -1260,6 +1266,57 @@ _CONFUSABLE_SKELETON: dict = {
     "ᴬ": "A", "ᴮ": "B", "ᴰ": "D", "ᴱ": "E", "ᴳ": "G", "ᴴ": "H",
     "ᴵ": "I", "ᴶ": "J", "ᴷ": "K", "ᴸ": "L", "ᴺ": "N", "ᴼ": "O",
     "ᴿ": "R", "ᵀ": "T", "ᵁ": "U", "ⱽ": "V", "ᵂ": "W",
+    # Wave-12 additions (2026-10-10): confusables.txt (Unicode 16.0.0)
+    # carries no entry for these four; explicit chr() keeps this file
+    # free of lookalike bytes.
+    chr(0x1D00): "a", chr(0x1D07): "e",
+    chr(0x0262): "g", chr(0x029C): "h",
+}
+
+
+def _load_confusables_table(path) -> dict:
+    """Parse a UTS-39 confusables.txt into {source_char: target}.
+
+    Skips ASCII sources: confusables.txt is built for symmetric
+    whole-string comparison and maps 'm'->'rn', '1'->'l', '0'->'O',
+    'I'->'l'. Our match is asymmetric (skeletonized text vs ASCII
+    patterns), so remapping ASCII would corrupt ordinary text.
+    Missing/unreadable file -> {} (hand table still applies).
+    Deterministic, stdlib only."""
+    table: dict = {}
+    try:
+        text = _Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return table
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split(";")]
+        if len(parts) < 3:
+            continue
+        try:
+            src = chr(int(parts[0], 16))
+        except ValueError:
+            continue
+        if src.isascii():
+            continue
+        try:
+            tgt = "".join(chr(int(x, 16)) for x in parts[1].split())
+        except ValueError:
+            continue
+        if not tgt or tgt == src:
+            continue
+        table[src] = tgt
+    return table
+
+
+_CONFUSABLES_PATH = _Path(__file__).with_name("confusables.txt")
+
+# Generated UTS-39 table first, hand-curated overrides win.
+_CONFUSABLE_SKELETON: dict = {
+    **_load_confusables_table(_CONFUSABLES_PATH),
+    **_HAND_CONFUSABLES,
 }
 
 
@@ -1270,9 +1327,11 @@ def confusable_skeleton(text: str) -> str:
     strips Unicode format / default-ignorable code points (wave12 MEDIUM
     2026-10-10: ZWSP/ZWNJ/ZWJ/BOM/SHY inside trigger words evaded both
     the raw and skeleton scans -- invisible characters must not split
-    trigger words), then maps known confusable codepoints to their
-    Latin skeletons. Unmapped characters pass through unchanged.
-    Deterministic, no network, no new dependencies.
+    trigger words), then maps confusable codepoints to their skeletons
+    using the generated UTS-39 table (pipeline/confusables.txt, Unicode
+    16.0.0) plus hand-curated overrides. ASCII is never remapped.
+    Unmapped characters pass through unchanged. Deterministic, no
+    network, no new dependencies.
     """
     if not isinstance(text, str):
         return ""
