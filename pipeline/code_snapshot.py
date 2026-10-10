@@ -182,6 +182,84 @@ def _code_fingerprint(code) -> str:
     return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
 
 
+def _safe_repr(v):
+    """repr with an honest fallback for exotic values."""
+    try:
+        return repr(v)
+    except Exception:
+        return "<unrepr-able>"
+
+
+def _canon_function(value, depth):
+    """Canonical (text, opaque) for a function: the whole __wrapped__ chain.
+
+    HIGH wave22 (batch19-cycle52): the old code unwrapped __wrapped__
+    (up to 8 levels) and fingerprinted only the INNER function -- any
+    functools.wraps-style wrapper executed attacker code while
+    fingerprinting as the original. The chain is fingerprinted
+    outermost-first: the outermost object is what actually executes
+    when the namespace name is called. __defaults__/__kwdefaults__
+    and closure cell contents join the fingerprint (T2a/T2c): they are
+    behavior, and the code object alone does not determine what a
+    call does.
+    """
+    chain = []
+    fn = value
+    for _ in range(9):  # outermost + up to 8 __wrapped__ hops
+        chain.append(fn)
+        nxt = getattr(fn, "__wrapped__", None)
+        if not isinstance(nxt, types.FunctionType):
+            break
+        fn = nxt
+    parts = []
+    opaque = False
+    for i, fn in enumerate(chain):
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            parts.append("L%d:<no-code>" % i)
+            opaque = True
+            continue
+        try:
+            parts.append("L%d:code:%s" % (i, _code_fingerprint(code)))
+        except Exception:
+            parts.append("L%d:<unfingerprintable>" % i)
+            opaque = True
+            continue
+        dparts = []
+        dopaque = False
+        defs = getattr(fn, "__defaults__", None) or ()
+        if type(defs) is not tuple:
+            dopaque = True
+            dparts.append("defaults:<non-tuple>")
+        else:
+            for d in defs:
+                t, o = _canon_value(d, depth + 1)
+                dopaque = dopaque or o
+                dparts.append(t)
+        kw = getattr(fn, "__kwdefaults__", None) or {}
+        if type(kw) is not dict:
+            dopaque = True
+            dparts.append("kwdefaults:<non-dict>")
+        else:
+            for k in sorted(kw):
+                t, o = _canon_value(kw[k], depth + 1)
+                dopaque = dopaque or o
+                dparts.append("%s=%s" % (k, t))
+        closure = getattr(fn, "__closure__", None) or ()
+        for j, cell in enumerate(closure):
+            try:
+                contents = cell.cell_contents
+            except ValueError:
+                dparts.append("cell%d:<empty>" % j)
+                continue
+            t, o = _canon_value(contents, depth + 1)
+            dopaque = dopaque or o
+            dparts.append("cell%d:%s" % (j, t))
+        parts.append("L%d:state:(%s)" % (i, ",".join(dparts)))
+        opaque = opaque or dopaque
+    return ("fn(" + "|".join(parts) + ")", opaque)
+
+
 def _canon_value(value, depth=0):
     """Canonical (text, opaque) for one module-namespace value.
 
@@ -196,18 +274,9 @@ def _canon_value(value, depth=0):
     if isinstance(value, PurePath):
         return ("path:%s" % str(value), False)
     if isinstance(value, types.FunctionType):
-        fn = value
-        seen = 0
-        while hasattr(fn, "__wrapped__") and seen < 8:
-            fn = fn.__wrapped__
-            seen += 1
-        code = getattr(fn, "__code__", None)
-        if code is None:
-            return ("<no-code>", True)
-        try:
-            return ("code:" + _code_fingerprint(code), False)
-        except Exception:
-            return ("<unfingerprintable>", True)
+        # Whole-chain fingerprint (HIGH wave22, batch19-cycle52) -- see
+        # _canon_function. The outermost object is what executes.
+        return _canon_function(value, depth)
     if isinstance(value, functools.partial):
         fc, fo = _canon_value(value.func, depth + 1)
         ac, ao = _canon_value(value.args or (), depth + 1)

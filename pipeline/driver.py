@@ -2637,6 +2637,12 @@ def run_dry_run(args: argparse.Namespace, wo_path: Path,
     started_at = _utc_iso()
     pipeline_code_ref = _pipeline_code_ref(adapter=args.adapter,
                                            provider=args.provider)
+    # HIGH wave22 T4b (batch19-cycle52): run_dry_run never refreshed the
+    # seal-time object audit -- _pipeline_code_ref runs at dry-run start,
+    # so in-memory tampering DURING the dry run sealed clean with no
+    # restore needed. Mirror run_exec: re-bind the live module objects
+    # just before the drift gate.
+    _refresh_seal_time_audit(pipeline_code_ref)
     # MEDIUM wave18 dry-run drift dishonesty (batch15-cycle44): the
     # dry-run receipt sealed top-level code_ref_drifted:false (the
     # _build_run_receipt default) while the sealed pipeline_code_ref
