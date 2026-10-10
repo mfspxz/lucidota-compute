@@ -1393,14 +1393,18 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
             capture_output=True, text=True, timeout=10)
         if dirty.returncode == 0:
             git_dirty = bool(dirty.stdout.strip())
-        # LOW wave10 git_dirty-suppressible (batch 7, cycle 21):
-        # `git update-index --assume-unchanged` (or --skip-worktree)
-        # on a modified file makes `status --porcelain` report clean,
-        # so the sealed receipt declared git_dirty=false on a dirty
-        # tree. `git ls-files -v` prints a lowercase tag for such
-        # files -- any lowercase tag in the measured set means the
-        # dirty flag was suppressed. (Label-level only: tree_sha256
-        # hashes actual bytes and still moves on any edit.)
+        # LOW wave10 git_dirty-suppressible (batch 7, cycle 21; corrected
+        # batch 9, cycle 27): `git update-index --assume-unchanged` or
+        # `--skip-worktree` on a modified file makes `status --porcelain`
+        # report clean, so the sealed receipt declared git_dirty=false on
+        # a dirty tree. `git ls-files -v` prints a per-file tag: 'H' =
+        # cached and unmodified; anything else ('h' assume-unchanged,
+        # 'S'/'s' skip-worktree, 'C' modified, ...) means the file
+        # differs from HEAD or the dirty flag was suppressed. (The
+        # cycle-21 comment claimed skip-worktree coverage via islower();
+        # it did not -- skip-worktree prints uppercase 'S'. Label-level
+        # only: tree_sha256 hashes actual bytes and still moves on any
+        # edit.)
         if not git_dirty:
             hid = subprocess.run(
                 ["git", "-C", str(pdir.parent), "ls-files", "-v",
@@ -1408,7 +1412,7 @@ def _pipeline_code_ref(pdir=None, adapter=None, provider=None,
                 capture_output=True, text=True, timeout=10)
             if hid.returncode == 0:
                 git_dirty = any(
-                    line[:1].islower()
+                    line[:1] != "H"
                     for line in hid.stdout.splitlines() if line)
     except Exception:
         pass
