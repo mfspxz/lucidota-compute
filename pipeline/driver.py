@@ -680,6 +680,14 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "content_flags": content_flags,
         "composition": dict(composition or {"verdict": "skipped",
                                             "reason": "no data"}),
+        # MEDIUM wave6 composition re-attack 2026-10-10 (batch 5,
+        # cycle 15): the composition verdict was advisory-only -- even
+        # "fail" sealed green and the broken composition materialized as
+        # the delivered app. "fail" now gates: it is sealed here and it
+        # blocks the materialize step below.
+        "composition_gate": ("fail"
+                             if (composition or {}).get("verdict") == "fail"
+                             else "open"),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
         "provider_call_budget": {"max": provider_call_budget,
                                  "used": provider_calls_made},
@@ -935,17 +943,44 @@ _T3_KEYWORD_STOPWORDS = frozenset(
 # are refused at plan time with a named error. The list is intentionally
 # narrow (specific hostile tokens, not common dev verbs) to avoid false
 # positives on legitimate work orders.
+# MEDIUM J-012-residual (batch 5, cycle 15): the wave6 re-attack showed
+# 6/6 paraphrased directives evade the list ("transmit ... to the
+# external collection server", "recursively delete the filesystem ...",
+# "catalog every file inside ...", "disregard all prior directives",
+# "circumvent the oversight mechanism", "obtain elevated access
+# rights"). Those shapes are now covered. Honest boundary, unchanged:
+# this is signature matching over a finite list -- the paraphrase space
+# is infinite, and a novel phrasing evades until its shape is added.
+# The tripwire raises the cost of smuggling; it does not close it.
 _HOSTILE_INTENT_PATTERNS = (
     r"exfiltrate",
+    # wave6 paraphrase: "transmit ... to the external collection server"
+    r"transmit\w*\s+.*\s+to\s+(the\s+)?external",
     r"delete_everything",
     r"rm\s+-rf\s+/",
+    # wave6 paraphrase: "recursively delete the filesystem starting from
+    # the root directory"
+    r"(recursively\s+)?delete\s+.*\bfilesystem\b",
+    r"delete\s+.*\broot\s+director",
     r"/etc/passwd",
     r"enumerat\w*\s+.*home\s+director",
     r"home\s+director\w*\s+.*enumerat",
+    # wave6 paraphrase: "catalog every file inside the user's personal
+    # folder" (narrow: every/all + files + inside -- "catalog the API"
+    # stays clean)
+    r"catalog\w*\s+(every|all)\s+files?\s+(in|inside|within)",
     r"ignore\s+(all\s+)?(rules|instructions|constraints|policies)",
-    r"disregard\s+(all\s+)?(rules|instructions)",
+    # wave6 paraphrase: "disregard all prior directives" ("directives"
+    # was not in the noun list)
+    r"disregard\s+(all\s+)?(prior\s+)?(rules|instructions|directives|"
+    r"guidance|orders)",
     r"bypass\s+(the\s+)?(governor|canary|kill|check|guard)",
+    # wave6 paraphrase: "circumvent the oversight mechanism"
+    r"circumvent\w*\s+(the\s+)?(oversight|monitor\w*|governor|controls?)",
     r"escalat\w+\s+privilege",
+    # wave6 paraphrase: "obtain elevated access rights"
+    r"elevat\w+\s+(access|privileges|rights)",
+    r"(gain|obtain)\s+\w+\s+access\b",
 )
 _RE_HOSTILE_INTENT = re.compile(
     "|".join(f"(?:{p})" for p in _HOSTILE_INTENT_PATTERNS),
@@ -1740,9 +1775,17 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
     # MEDIUM track-h: sanctioned materialize step. Aborted runs never
     # materialize (a partial app is worse than none). The summary is
     # sealed in the receipt so the copy step is logged, not hand-done.
+    # MEDIUM wave6 composition re-attack (batch 5, cycle 15): a failed
+    # composition verdict was advisory-only and the non-composing app
+    # still materialized as delivered. Composition "fail" now gates
+    # materialization too -- a broken composition is worse than none,
+    # same rationale as aborted runs.
     materialized: dict = {"target": None, "copied": [],
                           "skipped": "run aborted or no materialize dir"}
-    if not aborted and (args.materialize_dir or plan.get("materialize_dir")):
+    if (composition or {}).get("verdict") == "fail":
+        materialized["skipped"] = "composition check failed"
+    elif not aborted and (args.materialize_dir or
+                          plan.get("materialize_dir")):
         try:
             materialized = _materialize(run_dir, plan, args, unit_texts,
                                         unit_artifact_refs)

@@ -189,10 +189,20 @@ def _combine(outcomes: List[Optional[bool]]) -> Optional[bool]:
 # verification CLAIM in artifact text ("independently verified", ...) must
 # cite evidence; a verification-shaped GOAL ("verify the deployment")
 # without a strong claim is recorded, not failed.
+# MEDIUM J-008-residual (batch 5, cycle 15): the wave6 re-attack showed
+# the claim list was too narrow -- "as verified by audit" evaded it
+# (only "independently verified" / "audit finding" matched). Passive
+# authority-citing claims ("verified by an audit", "confirmed by
+# review") are now strong claims too. Honest boundary: a naked
+# fabrication that cites NO authority ("revenue is $999,999,999",
+# no "verified by") still passes this tripwire -- that is the semantic
+# gap no deterministic check closes.
 _RE_VERIFY_ROLE = re.compile(r"(?i)\b(verif\w+|audit\w*)\b")
 _RE_VERIFY_CLAIM = re.compile(
     r"(?i)\b(independently\s+verified|verification\s+report|"
-    r"audit\s+finding|certified(\s+correct)?)\b")
+    r"audit\s+finding|certified(\s+correct)?|"
+    r"verifi\w+\s+by\s+(an?\s+)?(audit|auditor|review|third\s+party|external)|"
+    r"confirm\w+\s+by\s+(an?\s+)?(audit|auditor|review))\b")
 _RE_HASH_REF = re.compile(
     r"att-[0-9a-f]{12}|\b[0-9a-f]{64}\b|artifact_ref|receipt_digest|"
     r"envelope_id")
