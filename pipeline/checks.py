@@ -1226,11 +1226,19 @@ def check_composition(artifacts: list) -> dict:
 # confusables.txt (Unicode 16.0.0, vendored as pipeline/confusables.txt;
 # 6355 entries) with the hand-curated table below kept as overrides
 # (hand wins). ASCII sources in confusables.txt ('m'->'rn', '1'->'l',
-# '0'->'O', 'I'->'l') are never applied -- our match is asymmetric
-# (skeletonized text vs ASCII patterns), so remapping ASCII would corrupt
-# ordinary text. Honest boundary: a homoglyph with no confusable entry
-# (novel script, unmapped lookalike) still evades; the finite table is
-# the documented signature limit (DRIVER.md).
+# '0'->'O', 'I'->'l') are not applied wholesale -- our match is
+# asymmetric (skeletonized text vs ASCII patterns), so remapping ASCII
+# would corrupt ordinary text. Measured exception (batch 11, cycle
+# 32): single-char leet pairs 1/l, 0/o, 5/s, 4/a, 8/b ARE folded in
+# the match-only skeleton -- wave14 showed 13/16 pure-ASCII leetspeak
+# substitutions ("exfi1trate", "de1ete_everything") evading both scans
+# with zero Unicode involved, and a benign text one leet-substitution
+# away from a hostile phrase is contrived (wave-14 legit battery: no
+# collisions). The rn/m digraph is NOT folded ("modern" -> "modem" is
+# a genuine FP; "transrnit" stays a documented residual). Honest
+# boundary: a homoglyph with no confusable entry (novel script,
+# unmapped lookalike) still evades; the finite table is the documented
+# signature limit (DRIVER.md).
 
 import unicodedata as _unicodedata
 from pathlib import Path as _Path
@@ -1299,6 +1307,24 @@ _HAND_CONFUSABLES: dict = {
 }
 
 
+# Single-char ASCII leet pairs folded in the match-only skeleton
+# (MEDIUM wave14 2026-10-10, batch11-cycle32). "exfi1trate" evaded both
+# scans with zero Unicode involved. These fold with minimal FP risk (a
+# benign text one leet-substitution away from a hostile phrase is
+# contrived; the wave-14 legit battery shows no digit/letter
+# collisions). "1" is handled separately (one_fold, below): it is
+# ambiguous in leetspeak (1/l/I -- "exfi1trate" vs "d1sregard") and a
+# single skeleton cannot fold both readings. The rn/m digraph is
+# deliberately NOT folded: "modern" -> "modem" is a genuine false
+# positive ("transrnit" stays a documented residual).
+_ASCII_LEET_FOLD = {
+    "0": "o",
+    "5": "s",
+    "4": "a",
+    "8": "b",
+}
+
+
 def _load_confusables_table(path) -> dict:
     """Parse a UTS-39 confusables.txt into {source_char: target}.
 
@@ -1345,7 +1371,7 @@ _CONFUSABLE_SKELETON: dict = {
 }
 
 
-def confusable_skeleton(text: str) -> str:
+def confusable_skeleton(text: str, *, one_fold: str = "l") -> str:
     """Fold text to an ASCII-ish skeleton for denylist matching.
 
     NFKC-normalizes (folds fullwidth/compatibility forms via stdlib),
@@ -1354,12 +1380,27 @@ def confusable_skeleton(text: str) -> str:
     the raw and skeleton scans -- invisible characters must not split
     trigger words), then maps confusable codepoints to their skeletons
     using the generated UTS-39 table (pipeline/confusables.txt, Unicode
-    16.0.0) plus hand-curated overrides. ASCII is never remapped.
-    Unmapped characters pass through unchanged. Deterministic, no
-    network, no new dependencies.
+    16.0.0) plus hand-curated overrides, then folds single-char ASCII
+    leet pairs (1/l, 0/o, 5/s, 4/a, 8/b -- batch11-cycle32; the rn/m
+    digraph is not folded). ASCII is otherwise never remapped.
+
+    one_fold: how ASCII "1" folds ("l" or "i"). "1" is ambiguous in
+    leetspeak (1/l/I: "exfi1trate" vs "d1sregard"), and a single
+    skeleton cannot fold both readings -- scanners try both
+    (batch11-cycle32). Unmapped characters pass through unchanged.
+    Deterministic, no network, no new dependencies.
     """
     if not isinstance(text, str):
         return ""
+    if one_fold not in ("l", "i"):
+        raise ValueError(f"one_fold must be 'l' or 'i', got {one_fold!r}")
     normed = _unicodedata.normalize("NFKC", text)
     stripped = _strip_default_ignorables(normed)
-    return "".join(_CONFUSABLE_SKELETON.get(ch, ch) for ch in stripped)
+    out = []
+    for ch in stripped:
+        if ch == "1":
+            out.append(one_fold)
+            continue
+        sk = _CONFUSABLE_SKELETON.get(ch, ch)
+        out.append(_ASCII_LEET_FOLD.get(sk, sk))
+    return "".join(out)

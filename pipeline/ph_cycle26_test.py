@@ -57,10 +57,17 @@ def test_wave12_small_capitals_fold():
 
 
 def test_ascii_sources_never_remapped():
-    # confusables.txt maps m->rn, 1->l, 0->O, I->l; those must NOT apply
-    # or the skeleton of plain ASCII text would be corrupted.
+    # confusables.txt maps m->rn, 1->l, 0->O, I->l; the wholesale table
+    # mappings must NOT apply or the skeleton of plain ASCII text would
+    # be corrupted. Measured exception (batch11-cycle32, wave14
+    # MEDIUM): single-char leet pairs 1/l, 0/o, 5/s, 4/a, 8/b ARE
+    # folded in the match-only skeleton -- 13/16 pure-ASCII leetspeak
+    # evasions with zero Unicode involved. The rn/m digraph stays
+    # unfolded (documented residual).
     assert confusable_skeleton("transmit 1m 0I bypass") == \
-        "transmit 1m 0I bypass"
+        "transmit lm oI bypass"
+    assert confusable_skeleton("transmit rnm bypass") == \
+        "transmit rnm bypass"
 
 
 def test_ascii_identity_preserved():

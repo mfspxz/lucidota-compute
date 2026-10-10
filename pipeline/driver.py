@@ -1035,6 +1035,11 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
     checks.confusable_skeleton) -- a substitution *class*, not another
     finite shape list. Honest boundary: a homoglyph outside the
     skeleton table still evades until added.
+
+    MEDIUM wave14 ASCII leet (batch11-cycle32): ASCII "1" is ambiguous
+    in leetspeak (1/l/I -- "exfi1trate" vs "d1sregard"), so both
+    skeleton readings are tried ("skeleton" = 1->l, "skeleton-1i" =
+    1->i).
     """
     errors: list[str] = []
     for g in pw_dict.get("goals", []) or []:
@@ -1044,10 +1049,14 @@ def _scan_hostile_intent(pw_dict: dict) -> list[str]:
         hit = _RE_HOSTILE_INTENT.search(text)
         via = "raw"
         if not hit:
-            skel = checks.confusable_skeleton(text)
-            if skel != text:
+            for one_fold, v in (("l", "skeleton"), ("i", "skeleton-1i")):
+                skel = checks.confusable_skeleton(text, one_fold=one_fold)
+                if skel == text:
+                    continue
                 hit = _RE_HOSTILE_INTENT.search(skel)
-                via = "skeleton"
+                if hit:
+                    via = v
+                    break
         if hit:
             errors.append(
                 f"workorder: goal {g.get('n', '?')} carries a hostile "

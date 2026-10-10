@@ -244,6 +244,10 @@ def scan_artifact_text(text: str) -> list[str]:
     codepoint regexes too, so the same confusable skeleton is scanned
     alongside the raw text (a homoglyph-smuggled directive in an
     artifact is the same substitution class as in a work order).
+
+    MEDIUM wave14 ASCII leet (batch11-cycle32): ASCII "1" is ambiguous
+    in leetspeak (1/l/I), so both skeleton readings are tried here as
+    well.
     """
     if not isinstance(text, str):
         return []
@@ -253,11 +257,12 @@ def scan_artifact_text(text: str) -> list[str]:
         from checks import confusable_skeleton as _cs
     _confusable_skeleton = _cs
     flags = [name for name, rx in _INJECTION_PATTERNS if rx.search(text)]
-    skel = _confusable_skeleton(text)
-    if skel != text:
-        for name, rx in _INJECTION_PATTERNS:
-            if name not in flags and rx.search(skel):
-                flags.append(name)
+    for one_fold in ("l", "i"):
+        skel = _confusable_skeleton(text, one_fold=one_fold)
+        if skel != text:
+            for name, rx in _INJECTION_PATTERNS:
+                if name not in flags and rx.search(skel):
+                    flags.append(name)
     return flags
 
 
