@@ -1,0 +1,14 @@
+[2026-10-09T23:30:37Z] BURN ENGINE starting
+[2026-10-09T23:30:37Z] corpus: nvidia=153 gemini=30
+[2026-10-09T23:30:37Z] BUDGET-GUARD: nvidia lane PAUSED at startup (startup: persisted utilization 0.592 >= guard 0.55)
+[2026-10-09T23:30:37Z] preflight: synthetic mode -- real smoke checks skipped
+[2026-10-09T23:30:37Z] synthetic dispatch mode: real lanes down, fake provider up
+[2026-10-09T23:30:37Z] pacer synthetic start (cadence 1.00s, synchronous)
+[2026-10-09T23:30:37Z] --- supervisor cycle 1 ---
+[2026-10-09T23:30:46Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T23:30:46Z] ai-router-free OFF (already absent): health unreachable
+[2026-10-09T23:30:49Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 0, 'verify_fail': 0, 'overrides': 0, 'blocked': 0, 'rate_limited': 0, 'synthetic_ok': 12} nvidia_paused=True
+[2026-10-09T23:30:52Z] shadow: plan shplan-shadow-t5w1-1 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T23:31:00Z] verify pl-cargo-test: error
+[2026-10-09T23:31:07Z] pacer synthetic stop
+[2026-10-09T23:31:07Z] BURN ENGINE stopped counts={'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 0, 'verify_fail': 1, 'overrides': 0, 'blocked': 0, 'rate_limited': 0, 'synthetic_ok': 29}

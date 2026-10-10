@@ -1,24 +1,23 @@
 {
- "ts": "2026-10-09T04:52:31Z",
- "rpm_60s": {
-  "local-subprocess": 1.0
- },
+ "ts": "2026-10-10T00:07:21Z",
+ "rpm_60s": {},
  "counts": {
-  "nvidia_ok": 5,
-  "nvidia_fail": 4,
-  "gemini_ok": 1,
+  "nvidia_ok": 0,
+  "nvidia_fail": 0,
+  "gemini_ok": 0,
   "gemini_fail": 0,
-  "verify_ok": 2,
-  "verify_fail": 0,
-  "overrides": 65,
+  "verify_ok": 1,
+  "verify_fail": 2,
+  "overrides": 0,
   "blocked": 0,
-  "rate_limited": 64
+  "rate_limited": 0,
+  "synthetic_ok": 662
  },
  "nvidia_paused": {
   "paused": true,
-  "reason": "band utilization 0.584 >= guard 0.55"
+  "reason": "startup: persisted utilization 0.592 >= guard 0.55"
  },
  "ai_router_live": false,
- "queue_pending": 839,
+ "queue_pending": 1933,
  "shutdown": true
 }

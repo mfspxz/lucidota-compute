@@ -1,0 +1,36 @@
+Objective: Seal the krx-etl crate scaffold (dream ETL pipeline for krampus-express) through the pipeline. Eight operator-authored Rust artifacts: crate manifest, lib.rs, stage.rs, checks.rs, receipt.rs, pipeline.rs, manifest.rs (with tests), and the workspace Cargo.toml with krx-etl added to members. All deterministic units; no provider calls.
+
+Development rules:
+- Rust edition 2021. Artifacts are complete files, sealed verbatim.
+
+Goal 1 [implement]: Crate manifest. Package krx-etl 0.1.0, edition 2021. Deps: krx-core path ../krx-core; serde, serde_json, chrono, thiserror from workspace. The artifact is operator-authored at etl-scaffold/krx-etl/Cargo.toml.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/Cargo.toml
+
+Goal 2 [implement]: Crate root docs and re-exports. Modules checks, manifest, pipeline, receipt, stage; re-export Check, CheckResult, RunManifest, Pipeline, PipelineError, StageReceipt, ETL_PIPELINE_VERSION, hash_records, Metrics, Record, Stage, StageError, StageKind, StageOutput. The artifact is operator-authored at etl-scaffold/krx-etl/src/lib.rs.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/src/lib.rs
+
+Goal 3 [implement]: Typed stages. StageKind (Extract/Transform/Load), content-addressed Record (blake2b-256 id via krx_core::receipt::content_hash), StageOutput (records + metrics, no claimed hash), Metrics, order-dependent hash_records covering id and payload, StageError, Stage trait with id/kind/checks/run. The artifact is operator-authored at etl-scaffold/krx-etl/src/stage.rs.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/src/stage.rs
+
+Goal 4 [implement]: Fail-closed checks. Check enum (RowCountBounds, NoDuplicateIds, RequiredFields), CheckResult, name() and evaluate() implementations. The artifact is operator-authored at etl-scaffold/krx-etl/src/checks.rs.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/src/checks.rs
+
+Goal 5 [implement]: Per-stage receipts. ETL_PIPELINE_VERSION, StageReceipt with receipt_id/input_hash/output_hash/records_in/records_out/checks/timestamps, seal() computing blake2b-256 over the canonical payload, verify(). The artifact is operator-authored at etl-scaffold/krx-etl/src/receipt.rs.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/src/receipt.rs
+
+Goal 6 [implement]: Pipeline runner. PipelineError (StageFailed/CheckFailed/Ordering), Pipeline::new/add/run with Extract-first/Load-last ordering validation, hash threading output->input, recomputed output hashes, fail-closed checks (no manifest on failure), RunManifest sealing. The artifact is operator-authored at etl-scaffold/krx-etl/src/pipeline.rs.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/src/pipeline.rs
+
+Goal 7 [implement]: Run manifest plus tests. RunManifest with manifest_id/run_id/pipeline_version/receipts/sealed_at, seal(), verify() checking manifest hash + every receipt hash + every chain link. Test module with 5 tests: chain links hold, failing check aborts with no manifest, tampered payload changes hash, tampered receipt fails verify, ordering violations rejected. The artifact is operator-authored at etl-scaffold/krx-etl/src/manifest.rs.
+Deterministic: true
+Artifact-File: etl-scaffold/krx-etl/src/manifest.rs
+
+Goal 8 [implement]: Workspace manifest with krx-etl added to members (appended after krx-health); workspace.dependencies unchanged. The artifact is operator-authored at etl-scaffold/Cargo.toml.
+Deterministic: true
+Artifact-File: etl-scaffold/Cargo.toml

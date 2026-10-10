@@ -18,3 +18,8 @@ target/
 node_modules/
 .venv/
 state/
+# Ephemeral run outputs — never commit (close-shit lane 1, 2026-10-10)
+runs/
+pipeline-shadow-receipts.jsonl
+dispatches.jsonl.tmp-*
+operator-artifacts/track-k/sealed/

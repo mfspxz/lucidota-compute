@@ -1,0 +1,32 @@
+[2026-10-09T21:35:02Z] BURN ENGINE starting
+[2026-10-09T21:35:02Z] corpus: nvidia=153 gemini=30
+[2026-10-09T21:35:02Z] BUDGET-GUARD: nvidia lane PAUSED at startup (startup: persisted utilization 0.592 >= guard 0.55)
+[2026-10-09T21:35:02Z] preflight: adapter smoke checks
+[2026-10-09T21:35:02Z] buckets: gemini={'rpm_limit': 10, 'tokens_available': 10.0, 'retry_after_s': 0.0, 'observed_at': 1791581702.8067234} nvidia={'rpm_limit': 39, 'tokens_available': 39.0, 'retry_after_s': 0.0, 'observed_at': 1791581702.8106756}
+[2026-10-09T21:35:05Z] gemini preflight: rate_limited 
+[2026-10-09T21:35:05Z] nvidia preflight skipped: lane paused at startup
+[2026-10-09T21:35:05Z] pacer nvidia start (cadence 1.62s, pooled)
+[2026-10-09T21:35:05Z] --- supervisor cycle 1 ---
+[2026-10-09T21:35:05Z] pacer gemini start (cadence 7.06s, synchronous)
+[2026-10-09T21:35:09Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T21:35:09Z] ai-router-free OFF (already absent): health unreachable
+[2026-10-09T21:35:10Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 0, 'verify_fail': 0, 'overrides': 1, 'blocked': 0, 'rate_limited': 1} nvidia_paused=True
+[2026-10-09T21:35:11Z] shadow: plan shplan-shadow-t4w1-1 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T21:35:15Z] verify pl-cargo-test: error
+[2026-10-09T21:40:15Z] --- supervisor cycle 2 ---
+[2026-10-09T21:40:20Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T21:40:20Z] ai-router-free stays OFF: health unreachable
+[2026-10-09T21:40:21Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 0, 'verify_fail': 1, 'overrides': 39, 'blocked': 0, 'rate_limited': 39} nvidia_paused=True
+[2026-10-09T21:40:24Z] shadow: plan shplan-shadow-t4w1-2 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T21:47:11Z] shadow: compared plan shplan-shadow-t4w1-1: 1342 receipts
+[2026-10-09T21:47:19Z] verify canon-cargo-test: success
+[2026-10-09T21:52:19Z] --- supervisor cycle 3 ---
+[2026-10-09T21:52:25Z] cloudflare: ai-router=DOWN(0); lucidota-exchange=DOWN(0); ctcc-router=DOWN(0)
+[2026-10-09T21:52:25Z] ai-router-free stays OFF: health unreachable
+[2026-10-09T21:52:25Z] rates/60s: {} counts: {'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 1, 'verify_fail': 1, 'overrides': 129, 'blocked': 0, 'rate_limited': 129} nvidia_paused=True
+[2026-10-09T21:52:27Z] shadow: plan shplan-shadow-t4w1-3 alloc=39 stream=32 refusals=25 crashes=0
+[2026-10-09T21:52:34Z] pacer nvidia stop
+[2026-10-09T21:52:36Z] pacer gemini stop
+[2026-10-09T22:00:58Z] shadow: compared plan shplan-shadow-t4w1-2: 1343 receipts
+[2026-10-09T22:01:00Z] verify governor-tests: error
+[2026-10-09T22:01:00Z] BURN ENGINE stopped counts={'nvidia_ok': 0, 'nvidia_fail': 0, 'gemini_ok': 0, 'gemini_fail': 0, 'verify_ok': 1, 'verify_fail': 2, 'overrides': 130, 'blocked': 0, 'rate_limited': 130}

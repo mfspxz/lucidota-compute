@@ -76,9 +76,9 @@ DISPATCH = {
     ('ci', 'verify_seal'): ('call', 'integrity', 'verify_seal', None),
     ('cy', 'recover_chained_log'): ('call', 'recovery', 'recover_chained_log', None),
     ('cy', 'recover_dispatches'): ('call', 'recovery', 'recover_dispatches', None),
-    ('cm', 'check'): ('subproc', 'merge.py', 'check', None),
-    ('cm', 'merge'): ('subproc', 'merge.py', 'merge', None),
-    ('cm', 'owners'): ('subproc', 'merge.py', 'owners', None),
+    ('me', 'check'): ('subproc', 'merge.py', 'check', None),
+    ('me', 'merge'): ('subproc', 'merge.py', 'merge', None),
+    ('me', 'owners'): ('subproc', 'merge.py', 'owners', None),
     ('cf', 'verify_claim'): ('call', 'independent_verifier', 'run', None),
     ('cx', 'execute'): ('call', 'adapters.{adapter}', 'execute', None),
 }
@@ -88,9 +88,9 @@ FORCED_ARGS = {
     ('cp', 'dry_run'): ['--dry-run'],
     ('cp', 'shadow_run'): ['--shadow'],
     ('cp', 'live_run'): ['--live'],
-    ('cm', 'check'): ['check'],
-    ('cm', 'merge'): ['merge'],
-    ('cm', 'owners'): ['owners'],
+    ('me', 'check'): ['check'],
+    ('me', 'merge'): ['merge'],
+    ('me', 'owners'): ['owners'],
 }
 
 # op -> input keys rendered as POSITIONAL args (in order); rest -> --kebab flags
@@ -98,8 +98,8 @@ POSITIONAL = {
     ('cp', 'dry_run'): ['work_order'],
     ('cp', 'shadow_run'): ['work_order'],
     ('cp', 'live_run'): ['work_order'],
-    ('cm', 'check'): ['branch'],
-    ('cm', 'merge'): ['branch'],
+    ('me', 'check'): ['branch'],
+    ('me', 'merge'): ['branch'],
 }
 
 
