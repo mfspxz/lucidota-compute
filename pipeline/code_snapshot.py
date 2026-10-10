@@ -31,7 +31,8 @@ import importlib.util
 import re
 import sys
 import types
-from pathlib import Path, PurePath
+from pathlib import Path, PosixPath, WindowsPath, \
+    PurePosixPath, PureWindowsPath
 
 
 def _code_ref_files(pdir: Path) -> list:
@@ -145,6 +146,19 @@ def _diff_code_ref_digests(seal_digests: dict, import_digests: dict) -> list:
 # are compared); co_firstlineno is excluded from the fingerprint.
 
 _CANON_MAX_DEPTH = 6
+
+# Concrete stdlib path types allowed by the exact-type path branch.
+# A PurePath SUBCLASS (attacker-defined, possibly overriding __str__)
+# is opaque, never silently comparable.
+_PATH_TYPES = (PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
+
+# (module, name) allow-list for the lazy-init None -> opaque-object
+# pattern: the ONLY one-side-opaque transition that seals as a note
+# rather than drift (HIGH wave22 T3b, batch19-cycle53). Everything else
+# opaque-on-exactly-one-side is drift -- fail closed.
+_OPAQUE_NONE_ALLOWLIST = frozenset({
+    ("pipeline.allocate", "_default_coordinator"),
+})
 
 
 def _code_fingerprint(code) -> str:
@@ -263,21 +277,34 @@ def _canon_function(value, depth):
 def _canon_value(value, depth=0):
     """Canonical (text, opaque) for one module-namespace value.
 
-    opaque=True: not honestly comparable -- recorded, never drift.
+    opaque=True: not honestly comparable -- recorded, never drift,
+    EXCEPT the type tag is still compared across sides (HIGH wave22,
+    batch19-cycle53): a both-sides-opaque name whose TYPE differs is
+    drift, and a name opaque on exactly one side is drift unless it is
+    an allow-listed lazy-init (None -> object) transition.
+
+    Exact-type dispatch (HIGH wave22 T2d, batch19-cycle53): isinstance
+    trusts the SUBCLASS's methods -- a dict subclass with an honest
+    items() and a lying get() canon'd identically to the original
+    while runtime lookups returned attacker values. Containers,
+    scalars, patterns and paths now dispatch on exact type; any
+    subclass is opaque (type-tagged), never silently comparable.
     """
     if depth > _CANON_MAX_DEPTH:
         return ("<maxdepth>", True)
-    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+    if value is None or type(value) in (str, int, float, bool, bytes):
+        # Exact type: a str/int subclass overriding __repr__ would lie
+        # through repr(). Subclasses fall through to opaque below.
         return (repr(value), False)
-    if isinstance(value, re.Pattern):
+    if type(value) is re.Pattern:
         return ("re:%r:%d" % (value.pattern, value.flags), False)
-    if isinstance(value, PurePath):
+    if type(value) in _PATH_TYPES:
         return ("path:%s" % str(value), False)
     if isinstance(value, types.FunctionType):
         # Whole-chain fingerprint (HIGH wave22, batch19-cycle52) -- see
         # _canon_function. The outermost object is what executes.
         return _canon_function(value, depth)
-    if isinstance(value, functools.partial):
+    if type(value) is functools.partial:
         fc, fo = _canon_value(value.func, depth + 1)
         ac, ao = _canon_value(value.args or (), depth + 1)
         kc, ko = _canon_value(value.keywords or {}, depth + 1)
@@ -298,24 +325,32 @@ def _canon_value(value, depth=0):
         text, sub_opaque = _canon_value(value.value, depth + 1)
         return ("enum(%s)" % text, sub_opaque)
     if isinstance(value, (tuple, list)):
+        if type(value) not in (tuple, list):
+            return ("<opaque:subclass:%s>" % type(value).__qualname__, True)
         items = []
         opaque = False
         for item in value:
             text, sub_opaque = _canon_value(item, depth + 1)
             opaque = opaque or sub_opaque
             items.append(text)
-        bracket = ("[", "]") if isinstance(value, list) else ("(", ")")
+        bracket = ("[", "]") if type(value) is list else ("(", ")")
         return (bracket[0] + ",".join(items) + bracket[1], opaque)
     if isinstance(value, dict):
+        if type(value) is not dict:
+            return ("<opaque:subclass:%s>" % type(value).__qualname__, True)
         items = []
         opaque = False
-        for k, v in value.items():
+        # dict.items(value): C-level call -- bypasses subclass overrides
+        # AND instance-attribute shadowing of .items on exact dicts.
+        for k, v in dict.items(value):
             kt, ko = _canon_value(k, depth + 1)
             vt, vo = _canon_value(v, depth + 1)
             opaque = opaque or ko or vo
             items.append(kt + ":" + vt)
         return ("{" + ",".join(items) + "}", opaque)
     if isinstance(value, (set, frozenset)):
+        if type(value) not in (set, frozenset):
+            return ("<opaque:subclass:%s>" % type(value).__qualname__, True)
         items = []
         opaque = False
         for item in value:
@@ -323,18 +358,28 @@ def _canon_value(value, depth=0):
             opaque = opaque or sub_opaque
             items.append(text)
         return ("set(" + ",".join(sorted(items)) + ")", opaque)
-    return ("<opaque:%s>" % type(value).__name__, True)
+    return ("<opaque:%s.%s>" % (type(value).__module__,
+                               type(value).__qualname__), True)
 
 
 def _module_state_digest(mod):
-    """(digest, opaque_names) for a live module's namespace.
+    """(digest, opaque, opaque_types, ids) for a live module's namespace.
 
-    Skips dunder attributes and imported modules. digest maps
-    name -> canonical text for comparable values; opaque_names lists
-    the rest (honest unknown, never drift).
+    digest maps name -> canonical text for comparable values; opaque
+    lists names not honestly comparable; opaque_types maps opaque name
+    -> "module.qualname" of the live type (compared across sides: a
+    type change on an opaque name is drift, HIGH wave22 T3c); ids maps
+    comparable name -> id(value) (restore-shaped discontinuity
+    detection, HIGH wave22 T4a structural, batch19-cycle54).
+    Skips dunder attributes and imported modules. A per-name canon
+    failure seals as opaque with a <canon-error:...> type tag -- an
+    asymmetric failure then drifts via the type-tag rule, never
+    false-cleans.
     """
     digest = {}
     opaque = []
+    otypes = {}
+    ids = {}
     namespace = getattr(mod, "__dict__", None) or {}
     for name in sorted(namespace):
         if name.startswith("__") and name.endswith("__"):
@@ -342,12 +387,20 @@ def _module_state_digest(mod):
         value = namespace[name]
         if isinstance(value, types.ModuleType):
             continue
-        text, is_opaque = _canon_value(value)
+        try:
+            text, is_opaque = _canon_value(value)
+        except Exception as exc:  # fail-closed per name, never false-clean
+            opaque.append(name)
+            otypes[name] = "<canon-error:%s>" % type(exc).__name__
+            continue
         if is_opaque:
             opaque.append(name)
+            otypes[name] = "%s.%s" % (type(value).__module__,
+                                      type(value).__qualname__)
         else:
             digest[name] = text
-    return digest, opaque
+            ids[name] = id(value)
+    return digest, opaque, otypes, ids
 
 
 def _module_origin(mod):
@@ -470,25 +523,66 @@ def _audit_live_modules(pdir=None, seal_digests=None):
                     "baseline-exec-failed:%s (%s: %s)"
                     % (name, type(exc).__name__, exc))
                 continue
-            live_digest, live_opaque = _module_state_digest(mod)
-            fresh_digest, fresh_opaque = _module_state_digest(fresh)
-            opaque_names = set(live_opaque) | set(fresh_opaque)
+            live_digest, live_opaque, live_otypes, _ = \
+                _module_state_digest(mod)
+            fresh_digest, fresh_opaque, fresh_otypes, _ = \
+                _module_state_digest(fresh)
+            live_opaque_s = set(live_opaque)
+            fresh_opaque_s = set(fresh_opaque)
+            opaque_names = live_opaque_s | fresh_opaque_s
             if opaque_names:
                 result["opaque"][name] = sorted(opaque_names)
-            live_cmp = {k: v for k, v in live_digest.items()
-                        if k not in opaque_names}
-            fresh_cmp = {k: v for k, v in fresh_digest.items()
-                         if k not in opaque_names}
-            for attr in sorted(set(fresh_cmp) | set(live_cmp)):
-                if attr not in fresh_cmp:
-                    result["drift"].append(
-                        "object-added:%s.%s" % (name, attr))
-                elif attr not in live_cmp:
-                    result["drift"].append(
-                        "object-removed:%s.%s" % (name, attr))
-                elif live_cmp[attr] != fresh_cmp[attr]:
-                    result["drift"].append(
-                        "object-drift:%s.%s" % (name, attr))
+            # HIGH wave22 (batch19-cycle53): opacity is no longer a
+            # blanket exemption. Both-sides-opaque compares type tags
+            # (T3c: datetime -> lying subclass drifts). One-side-opaque
+            # is drift (T2e: C-builtin swap; T3b: added opaque names
+            # seal as object-added, never silent) -- except the
+            # allow-listed lazy-init None -> object transition, which
+            # seals as a note.
+            for attr in sorted(set(live_digest) | set(fresh_digest)
+                               | live_opaque_s | fresh_opaque_s):
+                tag = "%s.%s" % (name, attr)
+                in_ld = attr in live_digest
+                in_fd = attr in fresh_digest
+                in_lo = attr in live_opaque_s
+                in_fo = attr in fresh_opaque_s
+                if in_ld and in_fd:
+                    if live_digest[attr] != fresh_digest[attr]:
+                        result["drift"].append("object-drift:" + tag)
+                elif in_lo and in_fo:
+                    # Same file exec'd under two names (bare `prompts`
+                    # vs `pipeline.prompts`) reports different
+                    # __module__ for the same class: normalize the live
+                    # tag's audited-module prefix to the fresh name
+                    # before comparing. A genuine swap (different
+                    # qualname or different defining module) still
+                    # drifts.
+                    ltag = live_otypes[attr]
+                    prefix = name + "."
+                    if ltag.startswith(prefix):
+                        ltag = fresh_name + ltag[len(name):]
+                    if ltag != fresh_otypes[attr]:
+                        result["drift"].append(
+                            "opaque-type-drift:%s live=%s fresh=%s"
+                            % (tag, live_otypes[attr], fresh_otypes[attr]))
+                elif in_ld and in_fo:
+                    if (live_digest[attr] == "None"
+                            and (name, attr) in _OPAQUE_NONE_ALLOWLIST):
+                        result["notes"].append(
+                            "opaque-none-transition:" + tag)
+                    else:
+                        result["drift"].append("object-drift:" + tag)
+                elif in_lo and in_fd:
+                    if (fresh_digest[attr] == "None"
+                            and (name, attr) in _OPAQUE_NONE_ALLOWLIST):
+                        result["notes"].append(
+                            "opaque-none-transition:" + tag)
+                    else:
+                        result["drift"].append("object-drift:" + tag)
+                elif in_ld or in_lo:
+                    result["drift"].append("object-added:" + tag)
+                else:
+                    result["drift"].append("object-removed:" + tag)
             result["audited"].append(name)
     except Exception as exc:  # fail-closed containment, never false-clean
         result["drift"].append("audit-error:%s: %s"

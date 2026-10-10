@@ -99,16 +99,27 @@ def test_not_loaded_no_drift(tmp_path):
     assert "pipeline.victimmod" in audit["not_loaded"]
 
 
-def test_opaque_not_drift(tmp_path, monkeypatch):
-    src = ("import threading\n"
-           "LOCK = threading.Lock()\n"
-           "SINGLETON = None\n")
-    def make(mod):
-        mod.SINGLETON = object()  # runtime-mutated, opaque
-    _plant(tmp_path, monkeypatch, "victimmod", src, mutate=make)
+def test_both_sides_opaque_same_type_clean(tmp_path, monkeypatch):
+    # A name opaque on BOTH sides with the SAME type stays honest-unknown.
+    src = "import threading\nLOCK = threading.Lock()\n"
+    _plant(tmp_path, monkeypatch, "victimmod", src)
     audit = _audit_live_modules(tmp_path)
     assert audit["drift"] == []
-    assert sorted(audit["opaque"]["victimmod"]) == ["LOCK", "SINGLETON"]
+    assert audit["opaque"]["victimmod"] == ["LOCK"]
+
+
+def test_one_side_opaque_is_drift(tmp_path, monkeypatch):
+    # HIGH wave22 T3b (batch19-cycle53): None -> opaque-object is no
+    # longer silently accepted -- only allow-listed lazy-init names
+    # (allocate._default_coordinator) seal as notes.
+    src = "SINGLETON = None\n"
+
+    def make(mod):
+        mod.SINGLETON = object()  # runtime-mutated, opaque
+
+    _plant(tmp_path, monkeypatch, "victimmod", src, mutate=make)
+    audit = _audit_live_modules(tmp_path)
+    assert audit["drift"] == ["object-drift:victimmod.SINGLETON"]
 
 
 def test_sysmodules_restored(tmp_path):
@@ -122,8 +133,8 @@ def test_sysmodules_restored(tmp_path):
 def test_canon_stable(tmp_path, monkeypatch):
     _plant(tmp_path, monkeypatch, "victimmod", SRC)
     mod = sys.modules["victimmod"]
-    d1, _ = _module_state_digest(mod)
-    d2, _ = _module_state_digest(mod)
+    d1, _, _, _ = _module_state_digest(mod)
+    d2, _, _, _ = _module_state_digest(mod)
     assert d1 == d2
     t, o = _canon_value({"k": [1, 2, (3,)]})
     assert o is False and t == "{'k':[1,2,(3)]}"
