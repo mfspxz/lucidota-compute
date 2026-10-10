@@ -575,3 +575,65 @@ def test_deterministic_validated():
     d["goals"][0]["artifact_file"] = None
     ok3, verrs3 = validate_parsed(d)
     assert not ok3 and any("artifact_file" in e for e in verrs3)
+
+
+# ---------------------------------------------------------------------------
+# MEDIUM J-015 (2026-10-10): budget directive parses case-insensitively;
+# near-miss variants fail closed instead of being silently absorbed into
+# objective prose (where they would ship to the provider unenforced).
+# ---------------------------------------------------------------------------
+
+def _budget_variant(line):
+    return _WO_BUDGET.replace("Max-Provider-Calls: 4", line)
+
+
+def test_j015_lowercase_directive_parses():
+    pw, errors = _parse(_budget_variant("max-provider-calls: 4"))
+    assert errors == [], errors
+    assert pw is not None and pw.max_provider_calls == 4
+
+
+def test_j015_mixed_case_directive_parses():
+    pw, errors = _parse(_budget_variant("MAX-PROVIDER-CALLS: 7"))
+    assert errors == [], errors
+    assert pw is not None and pw.max_provider_calls == 7
+
+
+def test_j015_trailing_prose_fails_closed():
+    pw, errors = _parse(_budget_variant("Max-Provider-Calls: 4 please"))
+    assert errors, "trailing prose must be a hard error, not silent prose"
+    assert any("malformed 'Max-Provider-Calls:'" in e for e in errors), errors
+    assert pw is None or pw.max_provider_calls is None
+
+
+def test_j015_near_miss_not_in_objective():
+    # The directive text must not leak into the objective prose: an author
+    # who believes a cap is active while the driver enforces nothing is
+    # the J-015 hazard.
+    pw, errors = _parse(_budget_variant("Max-Provider-Calls: 4 please"))
+    assert errors
+    if pw is not None:
+        assert "Max-Provider-Calls" not in (pw.objective or "")
+
+
+def test_j015_determinism_conflict_fails(tmp_path=None):
+    # MED track-g cycle 5: Deterministic:true + Depends-On was silently
+    # ignored at T2 (placeholder sealed as the artifact). Parse-time
+    # rejection: fail loud, not silent.
+    text = """Objective: Deterministic drill.
+
+Development rules:
+- Deterministic only.
+
+Goal 1 [implement]: one.
+Done-When: one done
+
+Goal 2 [implement]: two.
+Deterministic: true
+Artifact-File: det-src/two.py
+Depends-On: 1
+Done-When: two done
+"""
+    pw, errors = _parse(text)
+    assert any("Deterministic: true' cannot combine with 'Depends-On'" in e
+               for e in errors), errors

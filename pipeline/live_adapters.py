@@ -243,6 +243,35 @@ def _read_text(ex: dict) -> str:
             f"provider raw output unreadable: {exc}") from exc
 
 
+def _output_requirement(tier) -> str:
+    """Tier-specific output instruction for the assembled prompt.
+
+    MEDIUM track-c (2026-10-10): tier 1 re-generated instead of judging.
+    The generic "return the artifact content" instruction plus the full
+    objective led the model to treat T1 as "build the whole app". T1's
+    job is integration: compose ONLY from the t3_artifact_texts evidence,
+    mark gaps UNVERIFIED, never invent.
+    """
+    if tier == 1:
+        return (
+            "## Output requirement (tier-1 integration)\n"
+            "Compose the final kit artifact ONLY from the t3_artifact_texts "
+            "evidence in the machine context above. Do NOT generate new "
+            "content and do NOT invent details absent from the evidence. "
+            "For any checklist item with no supporting evidence, mark it "
+            "UNVERIFIED -- never fill it in from the objective or from "
+            "general knowledge. Return ONLY the artifact content: no "
+            "preamble, no explanation, no markdown fences unless the "
+            "artifact itself is markdown."
+        )
+    return (
+        "## Output requirement\n"
+        "Return ONLY the artifact content for this unit: no preamble, no "
+        "explanation, no markdown fences unless the artifact itself is "
+        "markdown. Stay within the assignment above."
+    )
+
+
 def _build_prompt(envelope: dict) -> str:
     """Deterministic prompt assembly: pinned prompt text + unit context.
 
@@ -291,10 +320,7 @@ def _build_prompt(envelope: dict) -> str:
         f"{prompt_text}\n\n"
         f"## Assigned unit (machine context, do not reinterpret)\n"
         f"{ctx_json}\n\n"
-        f"## Output requirement\n"
-        f"Return ONLY the artifact content for this unit: no preamble, no "
-        f"explanation, no markdown fences unless the artifact itself is "
-        f"markdown. Stay within the assignment above."
+        f"{_output_requirement(tier)}"
     )
     if len(prompt) > MAX_PROMPT_CHARS:
         raise AdapterError(
@@ -460,7 +486,42 @@ def _write_raw_output(execution_id: str, text: str) -> Path:
     raw_dir.mkdir(exist_ok=True)
     raw_path = raw_dir / f"{execution_id}.txt"
     raw_path.write_text(text)
+    _prune_raw_dir(raw_dir)
     return raw_path
+
+
+# LOW J-017 2026-10-10: the adapter raw dir is an unbounded sidecar
+# corpus (11MB / 2732 files observed, no retention policy). Retention:
+# keep at most RAW_DIR_MAX_FILES files and RAW_DIR_MAX_BYTES bytes,
+# pruning oldest-first by mtime on every write.
+RAW_DIR_MAX_FILES = 2000
+RAW_DIR_MAX_BYTES = 100 * 1024 * 1024
+
+
+def _prune_raw_dir(raw_dir: Path) -> int:
+    """Delete oldest files until the raw dir is under both caps.
+
+    Returns the number of files removed. Best-effort: I/O errors
+    prune nothing (the dir keeps growing) rather than failing the run.
+    """
+    try:
+        entries = [(p.stat().st_mtime, p.stat().st_size, p)
+                   for p in raw_dir.iterdir() if p.is_file()]
+    except OSError:
+        return 0
+    entries.sort(key=lambda e: (e[0], e[2].name))
+    total = sum(size for _, size, _ in entries)
+    removed = 0
+    while ((len(entries) > RAW_DIR_MAX_FILES or total > RAW_DIR_MAX_BYTES)
+           and entries):
+        _, size, p = entries.pop(0)
+        try:
+            p.unlink()
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+    return removed
 
 
 def _deepseek_request(prompt: str) -> dict:

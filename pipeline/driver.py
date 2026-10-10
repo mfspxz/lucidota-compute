@@ -642,6 +642,16 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
     sealed = [{"receipt_id": a.get("receipt_id", ""),
                "receipt_digest": a.get("receipt_digest", "")}
               for a in attempts]
+    # MEDIUM J-022: run-level aggregate of instruction-shaped content
+    # flags sealed on attempt receipts. Downstream consumers (reviewers,
+    # the Notion mirror, LLM summarizers) must treat flagged artifacts
+    # as untrusted input, not verified findings.
+    content_flags = [
+        {"task_id": a.get("task_id", ""),
+         "attempt": a.get("attempt", 0),
+         "flags": list((a.get("attempt_receipt") or {}).get("content_flags") or [])}
+        for a in attempts
+        if (a.get("attempt_receipt") or {}).get("content_flags")]
     return {
         "schema": RUN_RECEIPT_SCHEMA,
         "run_id": run_id,
@@ -665,6 +675,7 @@ def _build_run_receipt(*, run_id: str, work_order_id: str,
         "guard_trips": list(guard_trips),
         "tamper_events": list(tamper_events or []),
         "kill_events": list(kill_events or []),
+        "content_flags": content_flags,
         "composition": dict(composition or {"verdict": "skipped",
                                             "reason": "no data"}),
         "quota": {"used": dict(quota_used), "log": "quota.jsonl"},
@@ -1001,7 +1012,14 @@ def _check_unit_shapes(tier: int, alloc: dict, plan: dict,
         # is the non-degenerate floor; required_keywords binds the
         # artifact to the goal's vocabulary (tripwire, not proof).
         keywords = _t3_goal_keywords(alloc)
+        # HIGH J-013: goal text for the collusion tripwire (a
+        # verification-shaped goal without a strong claim in the artifact
+        # is recorded, not failed).
+        _inputs = ((alloc.get("assignment") or {}).get("inputs") or {})
+        _goal_text = (f"{_inputs.get('title') or ''}\n"
+                      f"{_inputs.get('body') or ''}")
         unit = {"task_id": task_id, "item_id": unit_ref, "tier": 3,
+                "goal_text": _goal_text,
                 "completion_condition": {
                     "min_chars": 16,
                     "required_keywords": keywords,
@@ -1336,8 +1354,21 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                 # exhausted, this unit and everything still queued are
                 # blocked with a named reason — the driver never exceeds
                 # the WO contract (live mode only; shadow spends nothing).
+                # MEDIUM J-018: strict pre-dispatch accounting. A composite
+                # adapter declares max_invocations_per_execute (default 1);
+                # the dispatch is refused when even the declared minimum
+                # would breach the budget. The true self-reported count is
+                # added post-dispatch (below), so the worst case is one
+                # dispatch's overshoot, never silent non-compliance.
+                if det_adapter is not None:
+                    _upcoming = 0  # deterministic units spend nothing
+                else:
+                    _upcoming = getattr(adapter, "max_invocations_per_execute", 1)
+                    if (isinstance(_upcoming, bool)
+                            or not isinstance(_upcoming, int) or _upcoming < 1):
+                        _upcoming = 1
                 if (mode == "live" and budget is not None
-                        and provider_calls_made >= budget):
+                        and provider_calls_made + _upcoming > budget):
                     why = ("provider-call budget exhausted "
                            f"({provider_calls_made}/{budget})")
                     for a in [alloc] + remaining:
@@ -1425,10 +1456,17 @@ def run_exec(args: argparse.Namespace, mode: str, wo_path: Path,
                         reason=f"dispatch_error: {exc}")
                 else:
                     if mode == "live" and det_adapter is None:
-                        # Every provider dispatch is one provider call,
-                        # including attempts the adapter then fails.
+                        # MEDIUM J-018 2026-10-10: count TRUE provider
+                        # invocations, not dispatches. A composite adapter
+                        # making 3 internal calls per execute() reports
+                        # provider_invocations=3 on its attempt record;
+                        # the WO author's "at most N provider calls" budget
+                        # is enforced against that sum. The count is
+                        # adapter-reported (validated positive-int in
+                        # worker.run_unit); the driver cannot independently
+                        # verify it -- documented boundary, not closed.
                         # Deterministic units spend nothing.
-                        provider_calls_made += 1
+                        provider_calls_made += record.provider_invocations
                     attempts_made[task_id] = n
                     entry = record_attempt(task_id, tier, n, record)
                     if record.terminal_state == "completed":

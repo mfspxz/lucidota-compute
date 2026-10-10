@@ -680,3 +680,56 @@ def test_deterministic_path_outside_cwd_refused(tmp_path, monkeypatch):
            if "_DeterministicError" in (a["failure_reason"] or "")]
     assert len(bad) == 1 and bad[0]["terminal_state"] == "failed"
     assert "outside working directory" in (bad[0]["failure_reason"] or "")
+
+
+# ---------------------------------------------------------------------------
+# MEDIUM J-018 (2026-10-10): budget counts true provider invocations.
+# A composite adapter (3 internal calls per execute()) against
+# Max-Provider-Calls: 4 must stop after ONE dispatch (used=3; the second
+# would breach). The old dispatch-counting reported 2/2 "compliant"
+# while 6 true invocations happened.
+# ---------------------------------------------------------------------------
+
+WO_BUDGET_MULTI = """Objective: Composite budget proof.
+
+Max-Provider-Calls: 4
+
+Development rules:
+- Deterministic only.
+
+Goal 1 [implement]: one.
+Done-When: one done
+
+Goal 2 [implement]: two.
+Done-When: two done
+
+Goal 3 [implement]: three.
+Done-When: three done
+"""
+
+
+class _CompositeAdapter(FakeAdapter):
+    # Honest composite: declares and reports 3 internal calls/execute.
+    max_invocations_per_execute = 3
+
+    def execute(self, envelope):
+        r = super().execute(envelope)
+        r["provider_invocations"] = 3
+        return r
+
+
+def test_provider_call_budget_counts_true_invocations(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    wo = tmp_path / "wo-multibudget.txt"
+    wo.write_text(WO_BUDGET_MULTI)
+    rd = tmp_path / "runs"
+    args = driver.parse_args([str(wo), "--live", "--run-dir", str(rd)])
+    adapter = _CompositeAdapter()
+    rc = driver.run_exec(args, "live", wo, wo.read_bytes(), adapter=adapter)
+    assert rc == 0
+    run = json.loads((rd / "run-receipt.json").read_text())
+    assert run["provider_call_budget"] == {"max": 4, "used": 3}
+    assert len(adapter.calls) == 1, \
+        f"expected 1 dispatch, got {len(adapter.calls)}"
+    reasons = {b["reason"] for b in run["blocked"]}
+    assert reasons == {"provider-call budget exhausted (3/4)"}

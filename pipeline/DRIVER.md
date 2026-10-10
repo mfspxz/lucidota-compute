@@ -130,6 +130,28 @@ EOF
 Any tamper — edited receipt, reordered attempts, forged digest — is
 reported as a violation, never silently accepted.
 
+### Trust boundary: what receipts do NOT prove (MEDIUM J-019)
+
+Receipts bind **utterance within a run**, not **truth across runs**:
+
+- A sealed receipt proves a worker *said* something (artifact bytes,
+  prompt pin, envelope binding) — never that what it said is *true*.
+  Consistency checks (t1-coherence, cross-goal agreement) detect
+  *inconsistency*, not fabrication; a coherent falsehood seals green.
+- Nothing binds truth across runs. Run B citing run A's sealed receipt
+  as grounding and "corroborating" it is the same claim echoed, not
+  independent confirmation — two green seals can certify one lie twice
+  (demonstrated J-019). Treat cross-run corroboration as untrusted
+  input, not evidence.
+- `content_flags` (J-022) mark instruction-shaped artifact text; flagged
+  artifacts are untrusted input for downstream consumers.
+
+Design rule: the pipeline proves *process integrity* (the right steps
+ran, in order, with sealed evidence). *Content truth* requires
+independent verification outside the pipeline (re-execution, human
+review, external ground truth) — that boundary is structural, not a
+bug to patch.
+
 ## Report
 
 `<run-dir>/report.json` plus a human-readable printout to stdout: totals

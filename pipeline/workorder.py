@@ -187,7 +187,12 @@ _RE_GOAL_LIKE = re.compile(r"^Goal(?:\s|$)")  # malformed-header detector
 _RE_RULE_LINE = re.compile(r"^\s*-\s+(.*)$")
 _RE_TRAILER_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:")
 _RE_HEADER_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.\-]*:$")
-_RE_MAX_CALLS = re.compile(r"^Max-Provider-Calls:\s*(\S+)\s*$")
+_RE_MAX_CALLS = re.compile(r"^Max-Provider-Calls:\s*(\S+)\s*$",
+                             re.IGNORECASE)
+# MEDIUM J-015: near-miss detector -- any line that LOOKS like the budget
+# directive (case-insensitive prefix) but doesn't parse exactly.
+_RE_MAX_CALLS_PREFIX = re.compile(r"^max-provider-calls\s*:",
+                                  re.IGNORECASE)
 _RE_MATERIALIZE_DIR = re.compile(r"^Materialize-Dir:\s*(\S.*?)\s*$")
 _RE_TYPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RE_WO_ID = re.compile(r"^wo-[0-9a-f]{12}$")
@@ -447,12 +452,22 @@ def parse_workorder(
             break
         if _RE_GOAL.match(line):
             break  # rules section missing; handled below
-        bm = _RE_MAX_CALLS.match(stripped)
-        if bm:
+        if _RE_MAX_CALLS_PREFIX.match(stripped):
             # Work-order-level provider-call budget (MEDIUM 2026-10-10):
             # "Max-Provider-Calls: N" between the Objective body and
             # 'Development rules:'. Structural, never inferred from prose.
-            if max_provider_calls is not None:
+            # MEDIUM J-015: case-insensitive; near-miss variants (trailing
+            # prose, bad value) fail CLOSED with a named error -- never
+            # silently absorbed into objective prose, where the "directive"
+            # would ship to the provider inside the prompt while the
+            # driver enforces nothing.
+            bm = _RE_MAX_CALLS.match(stripped)
+            if not bm:
+                errors.append(
+                    "workorder: malformed 'Max-Provider-Calls:' directive: "
+                    "must be exactly 'Max-Provider-Calls: <positive "
+                    f"integer>' (got {_clip_echo(stripped)!r})")
+            elif max_provider_calls is not None:
                 errors.append(
                     "workorder: duplicate 'Max-Provider-Calls:' directive")
             else:
@@ -685,6 +700,16 @@ def parse_workorder(
             errors.append(
                 f"goal {d.n}: 'Artifact-File:' without "
                 f"'Deterministic: true' is meaningless")
+        # MED track-g cycle 5 (2026-10-10): the deterministic-unit path is
+        # honored at tier 3 only. A Depends-On forces the goal out of T3
+        # into a T2 bundle, where the flag was silently ignored while the
+        # T2 worker sealed placeholder boilerplate as the artifact -- a
+        # green-but-incomplete run. Fail loud at parse time instead.
+        if d.deterministic and d.depends_on:
+            errors.append(
+                f"goal {d.n}: 'Deterministic: true' cannot combine with "
+                f"'Depends-On' (deterministic units are honored at tier 3 "
+                f"only; drop the dependency to keep the goal in T3)")
 
     # ---- Depends-On resolution ----
     for d in drafts:

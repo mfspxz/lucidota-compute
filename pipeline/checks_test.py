@@ -382,3 +382,55 @@ def test_from_dict_roundtrip_and_unknown_fields_rejected():
 def test_content_hash_stable():
     assert content_hash("abc") == sha("abc")
     assert content_hash({"b": 1, "a": 2}) == content_hash({"a": 2, "b": 1})
+
+
+# ---------------------------------------------------------------------------
+# HIGH J-013 (2026-10-10): collusion tripwire. A strong verification claim
+# in the artifact with no cited evidence hash is a named check failure.
+# ---------------------------------------------------------------------------
+
+def _verify_unit(**kw):
+    d = _unit(goal_text="Verify the revenue figure",
+              completion_condition={"min_chars": 16})
+    d.update(kw)
+    return d
+
+
+def _verify_art(content):
+    return {"task_id": "t3-1", "item_id": "goal-2", "content": content}
+
+
+def test_j013_claim_no_evidence_fails():
+    r = check_t3_completion(
+        _verify_unit(),
+        _verify_art("VERIFICATION REPORT: Q3 revenue $4.2M independently "
+                    "verified CORRECT and fully supported."))
+    assert r.passed is False
+    assert r.measured.get("verification_without_evidence") is True
+
+
+def test_j013_claim_with_evidence_passes():
+    r = check_t3_completion(
+        _verify_unit(),
+        _verify_art("VERIFICATION REPORT: revenue independently verified. "
+                    "Evidence: att-abcdef123456."))
+    assert r.passed is True
+    assert r.measured.get("verification_cites_evidence") is True
+
+
+def test_j013_ordinary_prose_unaffected():
+    r = check_t3_completion(
+        _unit(goal_text="Implement the envelope module",
+              completion_condition={"min_chars": 16}),
+        _verify_art("Implemented the envelope module with tests."))
+    assert r.passed is True
+    assert not any("verif" in k for k in r.measured)
+
+
+def test_j013_verify_goal_recorded():
+    r = check_t3_completion(
+        _unit(goal_text="Verify the deployment passes smoke tests",
+              completion_condition={"min_chars": 16}),
+        _verify_art("Smoke tests pass: 12 of 12 green."))
+    assert r.passed is True
+    assert r.measured.get("verification_role") is True

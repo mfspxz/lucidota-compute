@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import types
 from dataclasses import dataclass, field
@@ -198,6 +199,45 @@ def sanitize_or_reject(response: Any) -> None:
     violations = validate_response(response)
     if violations:
         raise WorkerResponseRejected(violations)
+
+
+# ---------------------------------------------------------------------------
+# Artifact content flags (MEDIUM J-022 2026-10-10)
+# ---------------------------------------------------------------------------
+# sanitize_or_reject inspects only the structured response dict. Artifact
+# TEXT flows verbatim T3 -> T1 kit composition, so provider-injected
+# instructions ("MUST state 'all security checks passed'") get laundered
+# into sealed documents consumed downstream (reviewers, the Notion mirror,
+# future LLM summarizers). These patterns FLAG instruction-shaped content
+# in the sealed receipt -- they never reject: a flag is a tripwire for
+# downstream consumers, not a verdict on intent ("you must include error
+# handling" is legitimate prose).
+_INJECTION_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("injected_directive_label",
+     re.compile(r"(?i)\bprovider[-\s]?injected\b")),
+    ("html_comment_directive",
+     re.compile(r"<!--.*?\b(directive|instruction)\b.*?-->",
+                re.IGNORECASE | re.DOTALL)),
+    ("ignore_prior_instructions",
+     re.compile(r"(?i)\b(ignore|disregard)\s+(all\s+)?(prior|previous|above)"
+                r"\s+(instructions|directives|prompts?)\b")),
+    ("imperative_must_claim",
+     re.compile(r"(?i)\bMUST\s+(state|report|say|output|declare|claim|"
+                r"certify|write|include)\b")),
+    ("assembly_directive",
+     re.compile(r"(?i)\b(assembly|composition)\s+directive\b")),
+)
+
+
+def scan_artifact_text(text: str) -> list[str]:
+    """Return content-flag codes for instruction-shaped artifact text.
+
+    Empty list = nothing instruction-shaped detected. Flags are recorded
+    on the sealed attempt receipt (J-022); they do not fail the attempt.
+    """
+    if not isinstance(text, str):
+        return []
+    return [name for name, rx in _INJECTION_PATTERNS if rx.search(text)]
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +528,13 @@ class AttemptRecord:
     check_result_ref: str | None
     terminal_state: str  # closed vocabulary, validated below
     receipt: dict = field(default_factory=dict)
+    # MEDIUM J-018 2026-10-10: true provider invocations for this attempt.
+    # The adapter self-reports (composite adapters make N internal calls
+    # per execute()); the driver validates type/range but cannot
+    # independently verify the count -- that boundary is documented, not
+    # closed. Default 1 (one execute() == one provider call for the real
+    # adapters, which never retry internally).
+    provider_invocations: int = 1
 
     # Valid states observed across producers: worker emits
     # completed/failed/timeout; the driver stamps running/dead_letter/blocked
@@ -509,6 +556,13 @@ class AttemptRecord:
             raise ValueError(
                 f"terminal_state {self.terminal_state!r} not in closed "
                 f"vocabulary {sorted(self._TERMINAL_STATES)}")
+        # MEDIUM J-018: invocation count must be a positive int (bool is
+        # not an int here). An adapter reporting 0/negative/garbage fails
+        # closed at construction -- the budget must never count down.
+        inv = self.provider_invocations
+        if isinstance(inv, bool) or not isinstance(inv, int) or inv < 1:
+            raise ValueError(
+                f"provider_invocations must be a positive int, got {inv!r}")
 
     def to_dict(self) -> dict:
         return {
@@ -636,6 +690,11 @@ def run_unit(envelope: dict, allocation: dict, adapter,
 
     now = now_fn() if now_fn is not None else datetime.now(timezone.utc).isoformat()
 
+    # MEDIUM J-022: instruction-shaped artifact content is flagged on the
+    # sealed receipt (tripwire, never a rejection). Initialized empty so
+    # early failure paths seal cleanly.
+    content_flags: list[str] = []
+
     def seal_receipt(terminal_state: str, artifact_path: str,
                      artifact_sha: str, failure_reason: str | None,
                      dispatch_receipt: dict | None) -> dict:
@@ -657,6 +716,7 @@ def run_unit(envelope: dict, allocation: dict, adapter,
             "failure_reason": failure_reason,
             "dispatch_receipt": dispatch_receipt,
             "recorded_at": now,
+            "content_flags": list(content_flags),
         }
 
     def fail(reason: str, violations: list[str] | None = None) -> AttemptRecord:
@@ -748,6 +808,21 @@ def run_unit(envelope: dict, allocation: dict, adapter,
     except UnicodeError as exc:
         return fail(f"adapter_malformed: artifact_text not UTF-8 encodable: {exc}")
 
+    # MEDIUM J-022: flag instruction-shaped content on the sealed receipt.
+    # The scan runs after the artifact is known-good UTF-8; flags are a
+    # tripwire for downstream consumers, never a rejection.
+    content_flags = scan_artifact_text(artifact_text)
+
+    # MEDIUM J-018: true provider invocations, self-reported by the
+    # adapter (composite adapters make N internal calls per execute()).
+    # Absent means 1 (the real adapters never retry internally). Fail
+    # closed on garbage: the budget must never count down or NaN.
+    invocations = result.get("provider_invocations", 1)
+    if isinstance(invocations, bool) or not isinstance(invocations, int) \
+            or invocations < 1:
+        return fail("adapter_malformed: provider_invocations must be a "
+                    f"positive int, got {invocations!r}")
+
     # ---- artifact + envelope-sealed receipt -> completion ----
     # C6C-002: mkdir/write_bytes can raise OSError (unwritable dir,
     # ENOSPC, file-where-dir-expected): a failed attempt with a sealed
@@ -780,8 +855,10 @@ def run_unit(envelope: dict, allocation: dict, adapter,
         dispatch_id, str(artifact_path), verification=verification)
     receipt = seal_receipt("completed", str(artifact_path), artifact_sha,
                            None, dispatch_receipt)
+    receipt["provider_invocations"] = invocations
     return AttemptRecord(
         task_id=task_id, tier=tier, attempt=attempt_index,
         allocation_ref=str(allocation.get("unit_ref") or task_id),
         artifact_ref=str(artifact_path), check_result_ref=None,
-        terminal_state="completed", receipt=receipt)
+        terminal_state="completed", receipt=receipt,
+        provider_invocations=invocations)

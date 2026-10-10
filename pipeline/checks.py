@@ -185,6 +185,19 @@ def _combine(outcomes: List[Optional[bool]]) -> Optional[bool]:
     return True
 
 
+# HIGH J-013 2026-10-10: collusion tripwire patterns. A strong
+# verification CLAIM in artifact text ("independently verified", ...) must
+# cite evidence; a verification-shaped GOAL ("verify the deployment")
+# without a strong claim is recorded, not failed.
+_RE_VERIFY_ROLE = re.compile(r"(?i)\b(verif\w+|audit\w*)\b")
+_RE_VERIFY_CLAIM = re.compile(
+    r"(?i)\b(independently\s+verified|verification\s+report|"
+    r"audit\s+finding|certified(\s+correct)?)\b")
+_RE_HASH_REF = re.compile(
+    r"att-[0-9a-f]{12}|\b[0-9a-f]{64}\b|artifact_ref|receipt_digest|"
+    r"envelope_id")
+
+
 # ---------------------------------------------------------------------------
 # compare_calculate — acceptance comparisons over one artifact (pure)
 # ---------------------------------------------------------------------------
@@ -361,6 +374,32 @@ def check_t3_completion(unit: Dict[str, Any],
             match = digest == str(expected_sha).lower()
             outcomes.append(match)
             measured["sha256_match"] = match
+
+    # HIGH J-013 2026-10-10: collusion tripwire. Worker A fabricates a
+    # claim; worker B emits a vacuous "independent verification" of it;
+    # the run seals green because verification was structural (hash
+    # binding), never semantic. A STRONG verification claim in the
+    # artifact ("independently verified", "verification report", "audit
+    # finding", "certified") must cite at least one artifact hash it
+    # actually read (att-<12hex>, sha256 hex, artifact_ref, receipt
+    # digest, envelope_id) -- otherwise the check fails with the named
+    # reason verification_without_evidence. A verification-shaped GOAL
+    # without a strong claim in the artifact is recorded
+    # (verification_role) but not failed: failing it would break
+    # legitimate "verify the deployment" goals whose prose cites no
+    # hashes by current convention.
+    goal_text = unit.get("goal_text") or ""
+    if _RE_VERIFY_CLAIM.search(text):
+        cited = bool(_RE_HASH_REF.search(text))
+        outcomes.append(cited)
+        measured["verification_claim"] = True
+        measured["verification_cites_evidence"] = cited
+        if not cited:
+            measured["verification_without_evidence"] = True
+    elif _RE_VERIFY_ROLE.search(goal_text if isinstance(goal_text, str) else ""):
+        measured["verification_role"] = True
+        measured["verification_cites_evidence"] = bool(
+            _RE_HASH_REF.search(text))
 
     return CheckResult(task_id=task_id, tier=3, op="t3-completion",
                        passed=_combine(outcomes), evidence_refs=evidence,

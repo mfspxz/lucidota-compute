@@ -349,3 +349,87 @@ def test_read_refused_still_logs_usage(tmp_path):
     assert len(lines) == 1
     assert lines[0]["status"] == "read_refused"
     assert lines[0]["execution_id"] == "ds-evil1"
+
+
+# ---------------------------------------------------------------------------
+# LOW J-017 (2026-10-10): raw-dir retention. The adapter raw dir grew
+# unbounded (11MB / 2732 files, no policy). Oldest-first pruning on write.
+# ---------------------------------------------------------------------------
+
+import os as _os  # noqa: E402
+
+from live_adapters import _prune_raw_dir  # noqa: E402
+
+
+def _seed_raw(d, n, size=100, mtime_step=10):
+    base = 1_700_000_000
+    for i in range(n):
+        p = d / f"exec-{i:04d}.txt"
+        p.write_text("x" * size)
+        _os.utime(p, (base + i * mtime_step, base + i * mtime_step))
+
+
+def test_prune_raw_dir_enforces_file_cap(tmp_path, monkeypatch):
+    import live_adapters
+    d = tmp_path / "raw"
+    d.mkdir()
+    _seed_raw(d, 10)
+    monkeypatch.setattr(live_adapters, "RAW_DIR_MAX_FILES", 5)
+    removed = _prune_raw_dir(d)
+    assert removed == 5
+    remaining = sorted(p.name for p in d.iterdir())
+    # Oldest-first: the 5 newest survive.
+    assert remaining == [f"exec-{i:04d}.txt" for i in range(5, 10)]
+
+
+def test_prune_raw_dir_enforces_byte_cap(tmp_path, monkeypatch):
+    import live_adapters
+    d = tmp_path / "raw"
+    d.mkdir()
+    _seed_raw(d, 4, size=1000)
+    monkeypatch.setattr(live_adapters, "RAW_DIR_MAX_BYTES", 2500)
+    removed = _prune_raw_dir(d)
+    assert removed == 2
+    total = sum(p.stat().st_size for p in d.iterdir())
+    assert total <= 2500
+
+
+def test_prune_raw_dir_noop_under_caps(tmp_path):
+    d = tmp_path / "raw"
+    d.mkdir()
+    _seed_raw(d, 3)
+    assert _prune_raw_dir(d) == 0
+    assert len(list(d.iterdir())) == 3
+
+
+def test_prune_raw_dir_missing_dir_is_noop(tmp_path):
+    assert _prune_raw_dir(tmp_path / "nope") == 0
+
+
+# ---------------------------------------------------------------------------
+# MEDIUM track-c (2026-10-10): tier-1 prompt instructs integration, not
+# generation. T1 re-generated whole apps from the objective instead of
+# composing from evidence; now the output requirement is tier-specific.
+# ---------------------------------------------------------------------------
+
+def test_t1_prompt_instructs_integration():
+    p = _build_prompt(_env(tier=1, kit_ref="kit-1",
+                           context_scope={"item": {"goal_n": 1},
+                                          "t3_artifact_texts": {"u1": "evidence text"}}))
+    assert "tier-1 integration" in p
+    assert "ONLY from the t3_artifact_texts evidence" in p
+    assert "UNVERIFIED" in p
+    assert "Do NOT generate new content" in p
+
+
+def test_t3_prompt_keeps_generic_requirement():
+    p = _build_prompt(_env(tier=3))
+    assert "tier-1 integration" not in p
+    assert "Stay within the assignment above" in p
+
+
+def test_t1_prompt_carries_evidence():
+    p = _build_prompt(_env(tier=1, kit_ref="kit-1",
+                           context_scope={"item": {"goal_n": 1},
+                                          "t3_artifact_texts": {"u1": "evidence text"}}))
+    assert "evidence text" in p
