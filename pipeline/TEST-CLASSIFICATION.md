@@ -1387,8 +1387,12 @@ No guardrail weakened, nothing deleted.
   4B's comment said CHANGE-DETECTION. Resolved to **MIXED** (receipt sealing the code ref
   is the torn-read property; equality with the live ref is the pin). 4B's committed
   per-file table still lists it as CHANGE-DETECTION (5P/2CD/1M) — corrected in-file counts
-  are 4P/2CD/2M. 4B's table also names `test_c14_witness_rewrite_boundary`, which does not
-  exist in the file (actual: `test_c14_fresh_setup_compat`, CHANGE-DETECTION).
+  are 4P/2CD/2M. (Round-4 lane B correction 2026-10-10: `test_c14_witness_rewrite_boundary`
+  DOES exist in the file at line 147 and is CHANGE-DETECTION in both file and table —
+  the earlier claim that it doesn't exist was wrong. The real second ph_cycle5 divergence
+  was `test_c14_witness_missing_is_not_a_violation`: in-file CHANGE-DETECTION, table said
+  PROPERTY — fixed to CHANGE-DETECTION in commit 1c55252. No `test_c14_fresh_setup_compat`
+  exists in the file.)
 - `ph_cycle6_test.py::test_c15_composition_fail_gates_materialize`: docstring PROPERTY vs
   4B comment MIXED → resolved to **MIXED** (4B's reading is the sounder split).
 - `ph_cycle6_test.py::test_c15_composition_pass_materializes`: docstring CHANGE-DETECTION
