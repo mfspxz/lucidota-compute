@@ -297,7 +297,7 @@ def _code_fingerprint(code) -> str:
     return _sha256(repr(payload).encode("utf-8")).hexdigest()
 
 
-def _canon_function(value, _seen):
+def _canon_function(value, _seen, _memo):
     """Canonical (text, opaque) for a function: the whole __wrapped__ chain.
 
     HIGH wave22 (batch19-cycle52): the old code unwrapped __wrapped__
@@ -309,6 +309,9 @@ def _canon_function(value, _seen):
     and closure cell contents join the fingerprint (T2a/T2c): they are
     behavior, and the code object alone does not determine what a
     call does.
+
+    _memo is the per-digest canon memo (see _canon_value); it is
+    threaded through, never module-global.
     """
     chain = []
     fn = value
@@ -340,7 +343,7 @@ def _canon_function(value, _seen):
             dparts.append("defaults:<non-tuple>")
         else:
             for d in defs:
-                t, o = _canon_value(d, _seen)
+                t, o = _canon_value(d, _seen, _memo)
                 dopaque = dopaque or o
                 dparts.append(t)
         kw = getattr(fn, "__kwdefaults__", None) or {}
@@ -349,7 +352,7 @@ def _canon_function(value, _seen):
             dparts.append("kwdefaults:<non-dict>")
         else:
             for k in sorted(kw):
-                t, o = _canon_value(kw[k], _seen)
+                t, o = _canon_value(kw[k], _seen, _memo)
                 dopaque = dopaque or o
                 dparts.append("%s=%s" % (k, t))
         closure = getattr(fn, "__closure__", None) or ()
@@ -359,7 +362,7 @@ def _canon_function(value, _seen):
             except ValueError:
                 dparts.append("cell%d:<empty>" % j)
                 continue
-            t, o = _canon_value(contents, _seen)
+            t, o = _canon_value(contents, _seen, _memo)
             dopaque = dopaque or o
             dparts.append("cell%d:%s" % (j, t))
         parts.append("L%d:state:(%s)" % (i, ",".join(dparts)))
@@ -390,7 +393,7 @@ def _canon_function(value, _seen):
                 if isinstance(gv, types.ModuleType):
                     continue
                 try:
-                    t, o = _canon_value(gv, _seen)
+                    t, o = _canon_value(gv, _seen, _memo)
                 except Exception:
                     continue
                 if o:
@@ -401,7 +404,34 @@ def _canon_function(value, _seen):
     return ("fn(" + "|".join(parts) + ")", opaque)
 
 
-def _canon_value(value, _seen=frozenset()):
+def _canon_value(value, _seen=frozenset(), _memo=None):
+    """Canonical (text, opaque) for one module-namespace value.
+
+    Memoized wrapper (HIGH wave24, batch21-cycle61): canonization is
+    memoized by id(value) within a single top-level walk. Cycle
+    detection stays per-path via _seen; only results whose text
+    contains no "<cycle>" marker are memoized, and those are provably
+    path-independent (a re-entrant visit through any traversed edge
+    always emits "<cycle>", so a cycle-free text could not have met
+    _seen on any path). The memo holds a strong reference to each
+    value so ids cannot be recycled mid-walk by transient temporaries
+    (e.g. the `{}` in `value.keywords or {}`). The memo is scoped to
+    one _module_state_digest call -- created there and passed through,
+    never module-global. Direct callers get a fresh per-call memo.
+    """
+    if _memo is None:
+        _memo = {}
+    key = id(value)
+    hit = _memo.get(key)
+    if hit is not None:
+        return (hit[1], hit[2])
+    text, opaque = _canon_value_uncached(value, _seen, _memo)
+    if "<cycle>" not in text:
+        _memo[key] = (value, text, opaque)
+    return (text, opaque)
+
+
+def _canon_value_uncached(value, _seen, _memo):
     """Canonical (text, opaque) for one module-namespace value.
 
     opaque=True: not honestly comparable -- recorded, never drift,
@@ -438,11 +468,11 @@ def _canon_value(value, _seen=frozenset()):
         # _canon_function. The outermost object is what executes.
         if id(value) in _seen:
             return ("<cycle>", True)
-        return _canon_function(value, _seen | {id(value)})
+        return _canon_function(value, _seen | {id(value)}, _memo)
     if type(value) is functools.partial:
-        fc, fo = _canon_value(value.func, _seen)
-        ac, ao = _canon_value(value.args or (), _seen)
-        kc, ko = _canon_value(value.keywords or {}, _seen)
+        fc, fo = _canon_value(value.func, _seen, _memo)
+        ac, ao = _canon_value(value.args or (), _seen, _memo)
+        kc, ko = _canon_value(value.keywords or {}, _seen, _memo)
         return ("partial(%s,%s,%s)" % (fc, ac, kc), fo or ao or ko)
     if isinstance(value, type):
         if id(value) in _seen:
@@ -468,7 +498,7 @@ def _canon_value(value, _seen=frozenset()):
                 return ("<opaque:descriptor:%s.%s>"
                         % (type(sub).__module__,
                            type(sub).__qualname__), True)
-            text, sub_opaque = _canon_value(sub, _seen)
+            text, sub_opaque = _canon_value(sub, _seen, _memo)
             opaque = opaque or sub_opaque
             parts.append("%s=%s" % (attr, text))
         # HIGH wave24 (batch21-cycle58): the metaclass builds every
@@ -493,14 +523,14 @@ def _canon_value(value, _seen=frozenset()):
             if type(msub) in (staticmethod, classmethod):
                 msub = msub.__func__
             try:
-                text, _ = _canon_value(msub, _seen)
+                text, _ = _canon_value(msub, _seen, _memo)
             except Exception:
                 text = "<meta-canon-error>"
             mparts.append("%s=%s" % (mattr, text))
         parts.append("metaclass={%s}" % ",".join(mparts))
         return ("class:{" + ",".join(parts) + "}", opaque)
     if isinstance(value, enum.Enum):
-        text, sub_opaque = _canon_value(value.value, _seen)
+        text, sub_opaque = _canon_value(value.value, _seen, _memo)
         return ("enum(%s)" % text, sub_opaque)
     if isinstance(value, (tuple, list)):
         if type(value) not in (tuple, list):
@@ -511,7 +541,7 @@ def _canon_value(value, _seen=frozenset()):
         items = []
         opaque = False
         for item in value:
-            text, sub_opaque = _canon_value(item, _seen)
+            text, sub_opaque = _canon_value(item, _seen, _memo)
             opaque = opaque or sub_opaque
             items.append(text)
         bracket = ("[", "]") if type(value) is list else ("(", ")")
@@ -527,8 +557,8 @@ def _canon_value(value, _seen=frozenset()):
         # dict.items(value): C-level call -- bypasses subclass overrides
         # AND instance-attribute shadowing of .items on exact dicts.
         for k, v in dict.items(value):
-            kt, ko = _canon_value(k, _seen)
-            vt, vo = _canon_value(v, _seen)
+            kt, ko = _canon_value(k, _seen, _memo)
+            vt, vo = _canon_value(v, _seen, _memo)
             opaque = opaque or ko or vo
             items.append(kt + ":" + vt)
         return ("{" + ",".join(items) + "}", opaque)
@@ -541,7 +571,7 @@ def _canon_value(value, _seen=frozenset()):
         items = []
         opaque = False
         for item in value:
-            text, sub_opaque = _canon_value(item, _seen)
+            text, sub_opaque = _canon_value(item, _seen, _memo)
             opaque = opaque or sub_opaque
             items.append(text)
         return ("set(" + ",".join(sorted(items)) + ")", opaque)
@@ -568,6 +598,11 @@ def _module_state_digest(mod):
     otypes = {}
     ids = {}
     namespace = getattr(mod, "__dict__", None) or {}
+    # HIGH wave24 (batch21-cycle61): one canon memo per digest walk.
+    # Shared substructures across namespace names (and diamond-shared
+    # values within one name) are canon'd once; the memo dies with
+    # this call, so repeated in-process runs never reuse stale ids.
+    _memo = {}
     for name in sorted(namespace):
         if name.startswith("__") and name.endswith("__"):
             continue
@@ -575,7 +610,7 @@ def _module_state_digest(mod):
         if isinstance(value, types.ModuleType):
             continue
         try:
-            text, is_opaque = _canon_value(value)
+            text, is_opaque = _canon_value(value, _memo=_memo)
         except Exception as exc:  # fail-closed per name, never false-clean
             opaque.append(name)
             otypes[name] = "<canon-error:%s>" % type(exc).__name__
