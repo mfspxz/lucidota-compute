@@ -1,3 +1,8 @@
+# DEPRECATED (2026-10-10, rust-audit converter B): ported to Rust at
+# ~/workspace/rust-audit/rs-compute/src/bin/goaltypes-rs.rs — 6 Rust unit tests
+# green, 20 differential cases byte-identical vs this module.
+# ARCHIVED, not deleted: this file still runs unchanged. Do not modify;
+# fix the Rust port instead. See ~/workspace/rust-audit/RUST-AUDIT.md.
 """PIPE-003 — goal-type registry (lucidota-sched/1).
 
 The registry maps goal type ids to their traits (currently: subdivision
