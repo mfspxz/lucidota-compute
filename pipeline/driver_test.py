@@ -68,6 +68,7 @@ def _report(run_dir):
 # ---------------------------------------------------------------------------
 
 def test_help_ok(capsys):
+    """CHANGE-DETECTION: pins help output"""
     with pytest.raises(SystemExit) as e:
         driver.main(["--help"])
     assert e.value.code == 0
@@ -76,6 +77,7 @@ def test_help_ok(capsys):
 
 
 def test_no_mode_exits_2(tmp_path):
+    """CHANGE-DETECTION: pins exit code"""
     wo = _write(tmp_path, SAMPLE_WO)
     with pytest.raises(SystemExit) as e:
         driver.main([wo])
@@ -83,6 +85,7 @@ def test_no_mode_exits_2(tmp_path):
 
 
 def test_two_modes_exits_2(tmp_path):
+    """CHANGE-DETECTION: pins exit code"""
     wo = _write(tmp_path, SAMPLE_WO)
     with pytest.raises(SystemExit) as e:
         driver.main([wo, "--dry-run", "--shadow"])
@@ -90,6 +93,7 @@ def test_two_modes_exits_2(tmp_path):
 
 
 def test_bad_timeout_exits_2(tmp_path):
+    """CHANGE-DETECTION: pins exit code"""
     wo = _write(tmp_path, SAMPLE_WO)
     with pytest.raises(SystemExit) as e:
         driver.main([wo, "--dry-run", "--timeout-secs", "0"])
@@ -97,6 +101,7 @@ def test_bad_timeout_exits_2(tmp_path):
 
 
 def test_bad_max_attempts_exits_2(tmp_path):
+    """CHANGE-DETECTION: pins exit code"""
     wo = _write(tmp_path, SAMPLE_WO)
     with pytest.raises(SystemExit) as e:
         driver.main([wo, "--shadow", "--max-attempts", "-1"])
@@ -104,12 +109,14 @@ def test_bad_max_attempts_exits_2(tmp_path):
 
 
 def test_missing_file_exits_1(tmp_path, capsys):
+    """CHANGE-DETECTION: pins exit code and message"""
     rc = driver.main([str(tmp_path / "nope.txt"), "--dry-run"])
     assert rc == driver.EXIT_RUN_FAILED
     assert "not found" in capsys.readouterr().err
 
 
 def test_mode_of():
+    """CHANGE-DETECTION: pins mode strings"""
     a = driver.parse_args(["w", "--dry-run"])
     assert driver.mode_of(a) == "dry-run"
     assert driver.mode_of(driver.parse_args(["w", "--shadow"])) == "shadow"
@@ -121,6 +128,7 @@ def test_mode_of():
 # ---------------------------------------------------------------------------
 
 def test_dry_run_ok_prints_plan(tmp_path, capsys, monkeypatch):
+    """CHANGE-DETECTION: pins dry-run output"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -132,6 +140,7 @@ def test_dry_run_ok_prints_plan(tmp_path, capsys, monkeypatch):
 
 
 def test_dry_run_writes_sealed_receipt(tmp_path, monkeypatch):
+    """MIXED: sealed receipt verifying is a property; mode and empty lists are pins"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -143,6 +152,7 @@ def test_dry_run_writes_sealed_receipt(tmp_path, monkeypatch):
 
 
 def test_dry_run_report_json(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins report shape"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -155,6 +165,7 @@ def test_dry_run_report_json(tmp_path, monkeypatch):
 
 
 def test_dry_run_no_dispatch_sidefx(tmp_path, monkeypatch):
+    """PROPERTY: dry-run dispatches nothing"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = Path(tmp_path / "runs")
@@ -164,6 +175,7 @@ def test_dry_run_no_dispatch_sidefx(tmp_path, monkeypatch):
 
 
 def test_malformed_wo_exits_1(tmp_path, capsys):
+    """CHANGE-DETECTION: pins malformed exit"""
     wo = _write(tmp_path, "this is not a work order at all\n")
     rc = driver.main([wo, "--dry-run", "--run-dir", str(tmp_path / "r")])
     assert rc == 1
@@ -171,6 +183,7 @@ def test_malformed_wo_exits_1(tmp_path, capsys):
 
 
 def test_non_utf8_wo_exits_1(tmp_path, capsys):
+    """CHANGE-DETECTION: pins encoding exit"""
     p = tmp_path / "bin.txt"
     p.write_bytes(b"\xff\xfe not utf8 \x00\x01")
     rc = driver.main([str(p), "--dry-run",
@@ -184,6 +197,7 @@ def test_non_utf8_wo_exits_1(tmp_path, capsys):
 # ---------------------------------------------------------------------------
 
 def test_shadow_ok(tmp_path, capsys, monkeypatch):
+    """CHANGE-DETECTION: pins shadow output"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -193,6 +207,7 @@ def test_shadow_ok(tmp_path, capsys, monkeypatch):
 
 
 def test_shadow_would_dispatch_log(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins log shape"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = Path(tmp_path / "runs")
@@ -205,6 +220,7 @@ def test_shadow_would_dispatch_log(tmp_path, monkeypatch):
 
 
 def test_shadow_tier_order(tmp_path, monkeypatch):
+    """PROPERTY: tier ordering invariant"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -215,6 +231,7 @@ def test_shadow_tier_order(tmp_path, monkeypatch):
 
 
 def test_shadow_receipt_sealed(tmp_path, monkeypatch):
+    """MIXED: seal verifying is a property; digest fields are pins"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -226,6 +243,7 @@ def test_shadow_receipt_sealed(tmp_path, monkeypatch):
 
 
 def test_shadow_checks_recorded(tmp_path, monkeypatch):
+    """MIXED: all three check types running is a property; op vocabulary is a pin"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -235,6 +253,7 @@ def test_shadow_checks_recorded(tmp_path, monkeypatch):
 
 
 def test_shadow_quota_used(tmp_path, monkeypatch):
+    """MIXED: quota consumed on dispatch is a property; pool names are pins"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -246,6 +265,7 @@ def test_shadow_quota_used(tmp_path, monkeypatch):
 
 
 def test_shadow_all_checks_pass(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins totals"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -262,6 +282,7 @@ def test_shadow_all_checks_pass(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_live_none_adapter_plain_error(tmp_path, capsys):
+    """PROPERTY: no adapter gives a plain error, never an exception"""
     wo = _write(tmp_path, SAMPLE_WO)
     rc = driver.main([wo, "--live", "--run-dir", str(tmp_path / "r")])
     assert rc == 1
@@ -269,6 +290,7 @@ def test_live_none_adapter_plain_error(tmp_path, capsys):
 
 
 def test_live_fake_adapter_ok(tmp_path, monkeypatch):
+    """MIXED: seal verifying is a property; mode is a pin"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -287,6 +309,7 @@ def test_live_fake_adapter_ok(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_retry_exhaustion_dead_letter(tmp_path, monkeypatch):
+    """MIXED: exhaustion dead-lettering is a property; receipt fields are pins"""
     monkeypatch.chdir(tmp_path)
     # Shadow mode pins its own FakeAdapter; behavior injection goes
     # through live mode with an injected adapter (0 provider calls).
@@ -309,6 +332,7 @@ def test_retry_exhaustion_dead_letter(tmp_path, monkeypatch):
 
 
 def test_reject_is_permanent_fast_fail(tmp_path, monkeypatch):
+    """PROPERTY: PERMANENT never retried"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -333,6 +357,7 @@ def test_reject_is_permanent_fast_fail(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_band_pause_aborts_run(tmp_path, monkeypatch):
+    """PROPERTY: band pause aborts the run; nothing dispatched"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -354,6 +379,7 @@ def test_band_pause_aborts_run(tmp_path, monkeypatch):
 
 
 def test_refuse_unmeasured_kind(tmp_path):
+    """PROPERTY: unmeasured kind refused"""
     coord = allocate.QuotaCoordinator(log_path=str(tmp_path / "q.jsonl"))
     guard = driver_guards.QuotaGuard(coord)
     pid = guard.pool_for(3)
@@ -367,6 +393,7 @@ def test_refuse_unmeasured_kind(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_seal_tamper_detected(tmp_path, monkeypatch):
+    """PROPERTY: tampered receipt detected"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -377,6 +404,7 @@ def test_seal_tamper_detected(tmp_path, monkeypatch):
 
 
 def test_seal_order_sensitive(tmp_path, monkeypatch):
+    """PROPERTY: seal is order-sensitive"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -387,6 +415,7 @@ def test_seal_order_sensitive(tmp_path, monkeypatch):
 
 
 def test_empty_chain_verifies():
+    """CHANGE-DETECTION: pins vacuous seal"""
     sealed = driver.seal_run_receipt([])
     assert driver.verify_run_receipt({
         "schema": driver.RUN_RECEIPT_SCHEMA,
@@ -396,11 +425,13 @@ def test_empty_chain_verifies():
 
 
 def test_run_id_shape():
+    """CHANGE-DETECTION: pins run-id shape"""
     rid = driver.make_run_id("ab" * 32)
     assert rid.startswith("run-") and rid.endswith("abababab")
 
 
 def test_adapter_bad_spec_format():
+    """PROPERTY: malformed adapter spec errors"""
     with pytest.raises(driver.AdapterSpecError):
         driver._load_cli_adapter("no-colon-here")
     with pytest.raises(driver.AdapterSpecError):
@@ -410,16 +441,19 @@ def test_adapter_bad_spec_format():
 
 
 def test_adapter_missing_module():
+    """CHANGE-DETECTION: pins error path"""
     with pytest.raises(driver.AdapterSpecError):
         driver._load_cli_adapter("no_such_module_xyz:Cls")
 
 
 def test_adapter_missing_class():
+    """CHANGE-DETECTION: pins error path"""
     with pytest.raises(driver.AdapterSpecError):
         driver._load_cli_adapter("driver_dispatch:NoSuchClass")
 
 
 def test_adapter_no_execute():
+    """CHANGE-DETECTION: pins error path"""
     with pytest.raises(driver.AdapterSpecError):
         driver._load_cli_adapter("driver_test:NoExecute")
 
@@ -429,16 +463,19 @@ class NoExecute:
 
 
 def test_adapter_loads_fake():
+    """CHANGE-DETECTION: pins loader behavior"""
     a = driver._load_cli_adapter("driver_dispatch:FakeAdapter")
     assert callable(a.execute)
 
 
 def test_adapter_none_means_plain_error():
+    """PROPERTY: none spec gives plain error"""
     assert driver._load_cli_adapter(None) is None
     assert driver._load_cli_adapter("") is None
 
 
 def test_live_cli_with_fake_adapter(tmp_path, monkeypatch):
+    """MIXED: seal verifying is a property; mode is a pin"""
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
@@ -451,6 +488,7 @@ def test_live_cli_with_fake_adapter(tmp_path, monkeypatch):
 
 
 def test_live_cli_without_adapter_is_plain_error(tmp_path, capsys):
+    """PROPERTY: no adapter is a plain error"""
     wo = _write(tmp_path, SAMPLE_WO)
     rd = str(tmp_path / "runs")
     rc = driver.main([wo, "--live", "--run-dir", rd])
@@ -482,6 +520,7 @@ def _degen_plan():
 
 
 def test_degen_kit_integrates_surviving_t3_units():
+    """PROPERTY: partial composition; dead unit contributes nothing; honest fail names it"""
     plan = _degen_plan()
     unit_texts = {"t3-aaa": "alpha artifact text"}
     terminal = {"t3-aaa": {"check": {"pass": True}},
@@ -507,6 +546,7 @@ def test_degen_kit_integrates_surviving_t3_units():
 
 
 def test_degen_kit_all_survive_passes():
+    """PROPERTY: all-surviving kit passes"""
     plan = _degen_plan()
     unit_texts = {"t3-aaa": "alpha text", "t3-bbb": "beta text"}
     terminal = {"t3-aaa": {"check": {"pass": True}},
@@ -545,6 +585,7 @@ def test_provider_call_budget_enforced(tmp_path, monkeypatch):
     # The work order caps at 2 provider calls; the driver must never make
     # a third — remaining units block with a named reason (the defect's
     # run dispatched 13 against a budget of 4).
+    """PROPERTY: budget never exceeded; blocked units carry a named reason"""
     monkeypatch.chdir(tmp_path)
     wo = tmp_path / "wo-budget.txt"
     wo.write_text(WO_BUDGET)
@@ -567,6 +608,7 @@ def test_provider_call_budget_enforced(tmp_path, monkeypatch):
 
 def test_no_budget_is_unbounded(tmp_path, monkeypatch):
     # Without the directive, all units dispatch (existing behavior).
+    """CHANGE-DETECTION: pins existing no-budget behavior"""
     monkeypatch.chdir(tmp_path)
     wo = tmp_path / "wo-nobudget.txt"
     wo.write_text(WO_BUDGET.replace("\nMax-Provider-Calls: 2\n", "\n"))
@@ -613,6 +655,7 @@ def test_deterministic_unit_skips_provider(tmp_path, monkeypatch):
     # The deterministic unit's artifact comes from the operator's file:
     # zero provider calls for it, bytes sealed into the receipt, T3 check
     # still runs, and the T1 kit composes it.
+    """MIXED: operator bytes sealed is a property; exact call and quota counts are pins"""
     monkeypatch.chdir(tmp_path)
     wo = _write_det_wo(tmp_path)
     rd = tmp_path / "runs"
@@ -643,6 +686,7 @@ def test_deterministic_unit_skips_provider(tmp_path, monkeypatch):
 def test_deterministic_missing_file_fails_fast(tmp_path, monkeypatch):
     # Broken contract (no such file): PERMANENT — fails on the first
     # attempt, never retried as if it might clear.
+    """PROPERTY: PERMANENT, never retried"""
     monkeypatch.chdir(tmp_path)
     wo = tmp_path / "wo-det2.txt"
     wo.write_text(WO_DET.replace("det-src/widget.py", "det-src/nope.py"))
@@ -666,6 +710,7 @@ def test_deterministic_missing_file_fails_fast(tmp_path, monkeypatch):
 def test_deterministic_path_outside_cwd_refused(tmp_path, monkeypatch):
     # Containment: an absolute path outside the working directory is
     # refused fail-closed (no foreign bytes laundered into receipts).
+    """PROPERTY: containment; outside-CWD paths refused"""
     monkeypatch.chdir(tmp_path)
     wo = tmp_path / "wo-det3.txt"
     wo.write_text(WO_DET.replace("det-src/widget.py", "/etc/hostname"))
@@ -719,6 +764,7 @@ class _CompositeAdapter(FakeAdapter):
 
 
 def test_provider_call_budget_counts_true_invocations(tmp_path, monkeypatch):
+    """PROPERTY: J-018: budget counts true invocations, not dispatches"""
     monkeypatch.chdir(tmp_path)
     wo = tmp_path / "wo-multibudget.txt"
     wo.write_text(WO_BUDGET_MULTI)

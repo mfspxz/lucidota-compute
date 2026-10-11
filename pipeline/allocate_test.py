@@ -138,6 +138,7 @@ def demo_assignments(tmp_path, clock):
 # ---------------------------------------------------------------------------
 
 def test_assign_tiered_demo_3t3_2t2_1t1(tmp_path):
+    """MIXED: every allocation cites a governor receipt is a property; exact tier list and schema pins are change-detection"""
     clock = make_clock()
     c, gov, refusals, allocs, t3s, t2s, kit = demo_assignments(tmp_path, clock)
     assert len(allocs) == 6, f"expected 6 allocations, got {len(allocs)}"
@@ -153,6 +154,7 @@ def test_assign_tiered_demo_3t3_2t2_1t1(tmp_path):
 
 
 def test_tier_outside_123_rejected(tmp_path):
+    """PROPERTY: tier contract enforced; no fourth tier"""
     clock = make_clock()
     c = coord(tmp_path, clock)
     bad = t3_envelope(99)
@@ -167,6 +169,7 @@ def test_tier_outside_123_rejected(tmp_path):
 
 
 def test_govern_denial_produces_refusal_with_reason_code(tmp_path):
+    """MIXED: denial becomes refusal is a property; the exact reason code is vocabulary"""
     clock = make_clock()
     c = coord(tmp_path, clock)
     gov = stub_governor(allowed=False, code="BUDGET_EXCEEDED")
@@ -180,6 +183,7 @@ def test_govern_denial_produces_refusal_with_reason_code(tmp_path):
 
 
 def test_govern_exception_fails_closed(tmp_path):
+    """MIXED: governor exception fails closed is a property; UNAVAILABLE is vocabulary"""
     clock = make_clock()
     c = coord(tmp_path, clock)
 
@@ -195,6 +199,7 @@ def test_govern_exception_fails_closed(tmp_path):
 
 
 def test_govern_allow_without_receipt_refused(tmp_path):
+    """MIXED: allow-without-receipt refused is a property; UNMAPPED_REASON is vocabulary"""
     clock = make_clock()
     c = coord(tmp_path, clock)
     gov = lambda proposal: {"allowed": True, "governor_receipt_ref": "",
@@ -212,6 +217,7 @@ def test_govern_allow_without_receipt_refused(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_schedule_order_holds_t2_until_t3_terminal(tmp_path):
+    """PROPERTY: T2 gated until T3 terminal"""
     clock = make_clock()
     c, gov, refusals, allocs, t3s, t2s, kit = demo_assignments(tmp_path, clock)
     # Nothing terminal: only T3 schedulable.
@@ -226,6 +232,7 @@ def test_schedule_order_holds_t2_until_t3_terminal(tmp_path):
 
 
 def test_schedule_order_holds_t1_until_all_t2_terminal_and_evidence(tmp_path):
+    """PROPERTY: T1 gated until T2 terminal plus evidence"""
     clock = make_clock()
     c, gov, refusals, allocs, t3s, t2s, kit = demo_assignments(tmp_path, clock)
     terminal = {"chk-t3-0": {}, "chk-t3-1": {},
@@ -243,6 +250,7 @@ def test_schedule_order_holds_t1_until_all_t2_terminal_and_evidence(tmp_path):
 
 
 def test_schedule_order_is_deterministic(tmp_path):
+    """PROPERTY: schedule order deterministic; T3 before T2 before T1"""
     clock = make_clock()
     c, gov, refusals, allocs, t3s, t2s, kit = demo_assignments(tmp_path, clock)
     terminal = {"chk-t3-0": {}, "chk-t3-1": {},
@@ -260,6 +268,7 @@ def test_t2_gate_raw_partition_envelope():
     # adapter). Raw bundles carry top-level "t3_result_refs" and no
     # context_scope; the old context_scope["tier3_result_refs"] reader left
     # the gate inert on them.
+    """MIXED: gate holds until ref terminal is a property; raw-envelope shape is a regression pin"""
     from workorder import parse_workorder
     from partition import group_related, partition_checklist
     text = (
@@ -286,6 +295,7 @@ def test_t2_gate_raw_partition_envelope():
 def test_inter_bundle_depends_on_blocks():
     # Bundle B's group depends on bundle A's goals: B waits until A's own
     # t3_result_refs are terminal.
+    """PROPERTY: inter-bundle dependency gating"""
     a = t2_bundle(20, ["chk-a-0"])
     a["bundle_id"] = "t2-aaaa000001"
     b = t2_bundle(21, [])
@@ -303,6 +313,7 @@ def test_inter_bundle_depends_on_blocks():
 def test_unknown_dep_bundle_blocks():
     # Fail-closed: a depends_on_bundles entry naming a bundle absent from
     # this batch blocks scheduling (unverifiable dependency).
+    """PROPERTY: unverifiable dependency blocks fail-closed"""
     b = t2_bundle(22, [])
     b["depends_on_bundles"] = ["t2-missing-nope"]
     allocs = [{"tier": 2, "task_id": "task-c", "assignment": b}]
@@ -331,6 +342,7 @@ def test_no_double_spend_32_concurrent_reservers(tmp_path):
     # when compute/ lands on sys.path under pytest, which breaks
     # concurrent.futures.thread's `import queue`. Raw threads test the same
     # atomicity property.
+    """PROPERTY: no double-spend under concurrency; never exceeds limit; unique ids"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=10)
     results = []
@@ -358,6 +370,7 @@ def test_no_double_spend_32_concurrent_reservers(tmp_path):
 
 
 def test_double_spend_refused_on_exhausted_pool(tmp_path):
+    """PROPERTY: exhausted pool refuses"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=1)
     r1 = c.reserve(pid, {"task_id": "t1", "attempt_id": "a1", "units": 1})
@@ -368,6 +381,7 @@ def test_double_spend_refused_on_exhausted_pool(tmp_path):
 
 
 def test_sweep_expired(tmp_path):
+    """PROPERTY: expired reservations swept; held accounting returns to zero"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=5)
     r = c.reserve(pid, {"task_id": "t1", "attempt_id": "a1", "units": 2})
@@ -380,6 +394,7 @@ def test_sweep_expired(tmp_path):
 
 
 def test_release_and_reconcile_accounting(tmp_path):
+    """CHANGE-DETECTION: pins release/reconcile accounting transitions"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=5)
     r1 = c.reserve(pid, {"task_id": "t1", "attempt_id": "a1", "units": 2})
@@ -394,6 +409,7 @@ def test_release_and_reconcile_accounting(tmp_path):
 
 
 def test_kill_and_replay_rebuilds_accounting(tmp_path):
+    """PROPERTY: log replay rebuilds accounting exactly"""
     clock = make_clock()
     log = str(tmp_path / "r.jsonl")
     c = QuotaCoordinator(log_path=log, now_fn=clock.now)
@@ -412,6 +428,7 @@ def test_kill_and_replay_rebuilds_accounting(tmp_path):
 
 
 def test_unmeasured_tpm_refused_never_invented(tmp_path):
+    """PROPERTY: unmeasured limits never invented"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=100)
     r = c.reserve(pid, {"task_id": "t1", "attempt_id": "a1", "units": 1},
@@ -421,6 +438,7 @@ def test_unmeasured_tpm_refused_never_invented(tmp_path):
 
 
 def test_worker_minter_rejected(tmp_path):
+    """PROPERTY: non-driver minter refused as authority violation"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=100)
     r = c.reserve(pid, {"task_id": "t1", "attempt_id": "a1", "units": 1,
@@ -434,6 +452,7 @@ def test_worker_minter_rejected(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_i64_guard_rejects_float_bool_overflow(tmp_path):
+    """PROPERTY: numeric contract enforced"""
     clock = make_clock()
     c, pid = _small_pool(tmp_path, clock, limit=100)
     for bad in (1.5, True, 2 ** 70, -(2 ** 63) - 1):
@@ -449,6 +468,7 @@ def test_i64_guard_rejects_float_bool_overflow(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_assemble_t1_kit_carries_whole_checklist():
+    """MIXED: kit carries whole checklist and leaks no tier-3 fields is a property; exact schema string is a pin"""
     kit = assemble_t1_kit(typed_wo(), ["chk-t2-0"], ["ev-1"],
                           "sha256:specs", "sha256:constraints", run_id=RUN)
     assert kit["schema"] == "lucidota-sched/1#worker-assignment-envelope"
@@ -465,6 +485,7 @@ def test_assemble_t1_kit_carries_whole_checklist():
 
 
 def test_seed_pools_labels_provenance():
+    """CHANGE-DETECTION: pins pool limits and provenance policy values"""
     seed = seed_pools()
     pools = seed["pools"]
     by_profile = {p["profile_id"]: p for p in pools.values()}
@@ -496,6 +517,7 @@ def _degen_allocs():
 
 
 def test_schedule_order_degen_kit_held_until_t3_terminal():
+    """PROPERTY: degenerate kit held until T3 terminal"""
     allocs = _degen_allocs()
     ready = schedule_order(allocs, {})
     assert [a["task_id"] for a in ready] == ["task-t3a", "task-t3b"]
@@ -506,6 +528,7 @@ def test_schedule_order_degen_kit_held_until_t3_terminal():
 def test_schedule_order_degen_kit_releases_on_dead_letter():
     # dead_letter is terminal: the kit releases for partial composition
     # instead of ending "blocked: upstream never terminal".
+    """PROPERTY: dead_letter is terminal"""
     allocs = _degen_allocs()
     terminal = {"t3-aaa": {"check": {"pass": True}},
                 "t3-bbb": {"terminal": "dead_letter"}}
@@ -514,6 +537,7 @@ def test_schedule_order_degen_kit_releases_on_dead_letter():
 
 
 def test_schedule_order_degen_kit_all_completed():
+    """PROPERTY: all-terminal releases the kit"""
     allocs = _degen_allocs()
     terminal = {"t3-aaa": {"check": {"pass": True}},
                 "t3-bbb": {"check": {"pass": True}}}
@@ -533,6 +557,7 @@ def _deepseek_pool():
 
 
 def test_j014_expired_reservations_swept_on_reserve(tmp_path):
+    """PROPERTY: J-014: hostile reserve cannot brick the pool; sweep runs on the reserve path"""
     clock = make_clock()
     c = coord(tmp_path, clock)
     pool = _deepseek_pool()
@@ -552,6 +577,7 @@ def test_j014_expired_reservations_swept_on_reserve(tmp_path):
 
 
 def test_j014_unexpired_still_block(tmp_path):
+    """PROPERTY: J-014: unexpired reservations still block"""
     clock = make_clock()
     c = coord(tmp_path, clock)
     pool = _deepseek_pool()
@@ -565,6 +591,7 @@ def test_j014_unexpired_still_block(tmp_path):
 
 
 def test_j014_sweep_is_idempotent_and_logged(tmp_path):
+    """MIXED: sweep idempotency is a property; the name claims logging but only idempotency is asserted"""
     clock = make_clock()
     c = coord(tmp_path, clock)
     pool = _deepseek_pool()

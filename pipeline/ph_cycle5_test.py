@@ -61,7 +61,7 @@ One changed byte (or one added file) changes the tree hash: a
 
 
 def test_c14_code_ref_in_receipt(tmp_path, monkeypatch):
-    # CHANGE-DETECTION: pins receipt code-ref field shape; update freely on behavior change; never cite as proof
+    # MIXED: receipt sealing the code ref is the torn-read property; equality with the live ref is the pin
     """MIXED: receipt sealing the code ref is a property; equality with the live ref is a pin
 
 A driver run seals pipeline_code_ref into the run receipt."""

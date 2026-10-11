@@ -1286,3 +1286,114 @@ bounds, vocabulary pins, and shape pins.)
   cannot change behavior); the rewritten file was run green.
 - No test deleted. No guardrail weakened: the rewritten assertions keep
   cardinality where the hermetic single-tamper tests had it.
+## Round 3 — R-7 per-test classification, lane 4A (2026-10-10)
+
+**Split:** the 93 queued files sorted via `ls | sort`; lane 4A = queue files
+1-46 (`allocate_test.py` ... `ph_cycle4_test.py`); lane 4B = files 47-93
+(`ph_cycle50_test.py` ... `workorder_test.py`). Locale sort places `ph_cycle49_test.py`
+at queue #45 (in scope, classified here) and `ph_cycle5_test.py` / `ph_cycle6_test.py`
+after `ph_cycle50_test.py` (4B scope). 4B committed tags for those two files in 4bc13ec;
+this lane's early pass had also tagged them before the boundary was verified — the
+in-file labels were reconciled (3 divergences fixed to a single consistent label per
+test; see notes below). `ph_cycle47_test.py` (queue #44) was unclaimed and is classified here.
+
+**Method:** every test function carries an in-file docstring tag `PROPERTY:` /
+`CHANGE-DETECTION:` / `MIXED:` (merged into existing docstrings; inserted where absent).
+Tags are label-only: 0 behavior changes, `py_compile` clean on every file.
+
+**Rewrites: none.** Grep over all 46 files found no assertions on exact drift-label
+strings (`object-drift:`, `opaque-type-drift:`, etc.) or other implementation-coupled
+expectations of the round-2 shape — the rewrite pattern did not occur in this half.
+No guardrail weakened, nothing deleted.
+
+### Per-file results (lane 4A)
+
+| file | tests | PROPERTY | CHANGE-DETECTION | MIXED | test run |
+|---|---|---|---|---|---|
+| `allocate_test.py` | 27 | 18 | 2 | 7 | 27 passed |
+| `checks_test.py` | 45 | 27 | 2 | 16 | 45 passed |
+| `demo_e2e_test.py` | 1 | 0 | 1 | 0 | 1 passed |
+| `dispatch_test.py` | 18 | 6 | 3 | 9 | 18 passed |
+| `driver_laneA_test.py` | 17 | 3 | 14 | 0 | 9 passed, HANG at test 10 (pre-existing) |
+| `driver_laneB_test.py` | 20 | 9 | 4 | 7 | 20 passed |
+| `driver_laneC_test.py` | 35 | 25 | 3 | 7 | 35 passed |
+| `driver_test.py` | 46 | 17 | 21 | 8 | 9 passed, HANG at test 10 (pre-existing) |
+| `falsification_test.py` | 23 | 15 | 6 | 2 | 23 passed |
+| `fold_separation_test.py` | 4 | 0 | 4 | 0 | 4 passed |
+| `goaltypes_test.py` | 8 | 4 | 4 | 0 | 8 passed |
+| `ledger_contract_test.py` | 7 | 4 | 0 | 3 | 9 passed |
+| `live_adapters_test.py` | 24 | 14 | 4 | 6 | 24 passed |
+| `partition_test.py` | 27 | 17 | 1 | 9 | 27 passed |
+| `ph_cycle1_test.py` | 6 | 3 | 2 | 1 | 6 passed |
+| `ph_cycle4_test.py` | 9 | 6 | 2 | 1 | 9 passed |
+| `ph_cycle17_test.py` | 5 | 1 | 0 | 4 | 5 passed |
+| `ph_cycle18_test.py` | 8 | 7 | 1 | 0 | 8 passed |
+| `ph_cycle19_test.py` | 9 | 6 | 3 | 0 | 9 passed |
+| `ph_cycle20_test.py` | 6 | 2 | 2 | 2 | 2 passed, HANG at test 3 (pre-existing) |
+| `ph_cycle21_test.py` | 6 | 4 | 2 | 0 | 6 passed |
+| `ph_cycle22_test.py` | 11 | 7 | 3 | 1 | 10 passed, 1 FAILED (pre-existing, live-ledger state) |
+| `ph_cycle23_test.py` | 7 | 6 | 0 | 1 | 7 passed |
+| `ph_cycle24_test.py` | 4 | 0 | 3 | 1 | 4 passed |
+| `ph_cycle25_test.py` | 10 | 4 | 6 | 0 | 10 passed |
+| `ph_cycle26_test.py` | 11 | 3 | 7 | 1 | 11 passed |
+| `ph_cycle27_test.py` | 4 | 2 | 2 | 0 | 4 passed |
+| `ph_cycle29_test.py` | 10 | 5 | 3 | 2 | 10 passed |
+| `ph_cycle31_test.py` | 8 | 4 | 2 | 2 | 8 passed |
+| `ph_cycle32_test.py` | 9 | 5 | 3 | 1 | 9 passed |
+| `ph_cycle33_test.py` | 4 | 2 | 2 | 0 | 4 passed |
+| `ph_cycle34_test.py` | 6 | 5 | 1 | 0 | 6 passed |
+| `ph_cycle35_test.py` | 6 | 4 | 2 | 0 | 6 passed |
+| `ph_cycle36_test.py` | 6 | 3 | 2 | 1 | 6 passed |
+| `ph_cycle37_test.py` | 6 | 5 | 1 | 0 | 6 passed |
+| `ph_cycle38_test.py` | 4 | 2 | 2 | 0 | 1 passed, HANG at test 2 (pre-existing) |
+| `ph_cycle39_test.py` | 10 | 5 | 3 | 2 | 10 passed |
+| `ph_cycle40_test.py` | 14 | 8 | 3 | 3 | 14 passed |
+| `ph_cycle41_test.py` | 9 | 7 | 1 | 1 | 9 passed |
+| `ph_cycle42_test.py` | 3 | 2 | 0 | 1 | 3 passed |
+| `ph_cycle43_test.py` | 3 | 3 | 0 | 0 | 3 passed |
+| `ph_cycle44_test.py` | 3 | 2 | 1 | 0 | 1 passed, HANG at test 2 (pre-existing) |
+| `ph_cycle45_test.py` | 15 | 12 | 3 | 0 | 15 passed |
+| `ph_cycle46_test.py` | 10 | 8 | 1 | 1 | 10 passed |
+| `ph_cycle47_test.py` | 17 | 10 | 0 | 7 | 17 passed |
+| `ph_cycle49_test.py` | 13 | 12 | 0 | 1 | 13 passed |
+
+### Lane-4A totals
+
+**554 tests: 314 PROPERTY / 132 CHANGE-DETECTION / 108 MIXED.**
+
+### Verification status (2026-10-10, lane 4A)
+
+- 40 files fully green (per-file `pytest -q`, `timeout 100-120`).
+- 5 files hang on the **pristine tree** (verified via `git show HEAD:` copies run from
+  /tmp — identical hang without this lane's changes; docstring tags cannot affect
+  runtime). Root cause: repeated in-process driver runs (`driver.main`, `run_exec`,
+  `run_dry_run`) blow up in `pipeline/code_snapshot.py` `_canon_function` / `_canon_value`
+  mutual walk — cycle detection is per-path (`_seen` by id, frozenset union), not
+  memoized, so the second/third run re-walks an exponentially larger structure left
+  behind by the first run. Affects: `driver_laneA_test.py` (9 pass, hang at #10),
+  `driver_test.py` (9 pass, hang at #10), `ph_cycle20_test.py` (2 pass, hang at #3),
+  `ph_cycle38_test.py` (1 pass, hang at #2), `ph_cycle44_test.py` (1 pass, hang at
+  #2). Filed as a product defect for routing — the audit machinery hangs its own
+  driver; not fixed in this lane (out of scope).
+- `ph_cycle22_test.py`: 10 pass, 1 pre-existing failure (`test_live_log_ledger_anchored`,
+  a CHANGE-DETECTION test pinning live-ledger state; fails identically on the pristine
+  file — the live ledger currently carries an unchained entry at line 249 after chained
+  entries, written by other active lanes).
+- No test deleted. No guardrail weakened.
+
+### Cross-lane label reconciliation (ph_cycle5 / ph_cycle6, 4B-committed in 4bc13ec)
+
+- `ph_cycle5_test.py::test_c14_code_ref_in_receipt`: this lane's docstring said MIXED,
+  4B's comment said CHANGE-DETECTION. Resolved to **MIXED** (receipt sealing the code ref
+  is the torn-read property; equality with the live ref is the pin). 4B's committed
+  per-file table still lists it as CHANGE-DETECTION (5P/2CD/1M) — corrected in-file counts
+  are 4P/2CD/2M. 4B's table also names `test_c14_witness_rewrite_boundary`, which does not
+  exist in the file (actual: `test_c14_fresh_setup_compat`, CHANGE-DETECTION).
+- `ph_cycle6_test.py::test_c15_composition_fail_gates_materialize`: docstring PROPERTY vs
+  4B comment MIXED → resolved to **MIXED** (4B's reading is the sounder split).
+- `ph_cycle6_test.py::test_c15_composition_pass_materializes`: docstring CHANGE-DETECTION
+  vs 4B comment MIXED → resolved to **MIXED**. In-file labels now read 5P/0CD/4M; 4B's
+  committed table says 7P/0CD/2M (lists `test_c15_verify_role_still_recorded_not_failed`
+  and `test_c15_denylist_catches_wave6_paraphrases` as PROPERTY where in-file docstrings
+  say MIXED) — 4B/parent to reconcile the table.
+

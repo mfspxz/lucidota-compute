@@ -34,13 +34,17 @@ def no_pl_ledger(monkeypatch):
 
 
 def test_c35_canonical_identity_matches_production(no_pl_ledger):
-    """In this layout the canonical log IS the installed default."""
+    """CHANGE-DETECTION: pins layout
+
+In this layout the canonical log IS the installed default."""
     assert (falsification._canonical_production_log().resolve()
             == falsification.DEFAULT_PATH.resolve())
 
 
 def test_c35_copied_module_still_applies_anchor(no_pl_ledger, tmp_path):
-    """Wave-15 replay: a copied falsification.py must not skip the anchor.
+    """PROPERTY: verifier-location independence
+
+Wave-15 replay: a copied falsification.py must not skip the anchor.
 
     The old code derived DEFAULT_PATH from __file__, so a copy in
     /tmp computed a different default and _ledger_applies_to() went
@@ -60,7 +64,9 @@ def test_c35_copied_module_still_applies_anchor(no_pl_ledger, tmp_path):
 
 
 def test_c35_scratch_log_skip_is_loud(no_pl_ledger, tmp_path, capsys):
-    """A non-applicable log skips loudly, never silently."""
+    """PROPERTY: skip is loud, never silent; report text is vocabulary
+
+A non-applicable log skips loudly, never silently."""
     log = tmp_path / "scratch.jsonl"
     log.write_text("", encoding="utf-8")
     report = []
@@ -75,7 +81,9 @@ def test_c35_scratch_log_skip_is_loud(no_pl_ledger, tmp_path, capsys):
 
 
 def test_c35_explicit_pl_ledger_applies(tmp_path, monkeypatch):
-    """Explicit operator intent (PL_LEDGER) applies to any log path."""
+    """PROPERTY: explicit operator intent applies
+
+Explicit operator intent (PL_LEDGER) applies to any log path."""
     lp = tmp_path / "ledger.jsonl"
     lp.write_text("", encoding="utf-8")
     monkeypatch.setenv("PL_LEDGER", str(lp))
@@ -84,12 +92,16 @@ def test_c35_explicit_pl_ledger_applies(tmp_path, monkeypatch):
 
 
 def test_c35_pl_bin_resolves():
-    """The pl binary is found via module path or canonical fallback."""
+    """CHANGE-DETECTION: pins environment
+
+The pl binary is found via module path or canonical fallback."""
     assert falsification._pl_bin().exists()
 
 
 def test_c35_production_log_applies_without_pl_ledger(no_pl_ledger):
-    """The canonical production log applies the anchor with no env."""
+    """PROPERTY: canonical production log applies the anchor by default
+
+The canonical production log applies the anchor with no env."""
     assert falsification._ledger_applies_to(
         falsification._canonical_production_log()) is True
     # A sibling scratch path does not.

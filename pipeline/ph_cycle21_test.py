@@ -55,6 +55,7 @@ def _req(task, n=1):
 
 
 def test_fair_concurrent_cap(tmp_path):
+    """PROPERTY: per-task concurrent active holds capped"""
     c, pid = _coord(tmp_path, Clock())
     ids = []
     for i in range(allocate.FAIR_MAX_ACTIVE_PER_TASK):
@@ -67,6 +68,7 @@ def test_fair_concurrent_cap(tmp_path):
 
 
 def test_fair_concurrent_legit(tmp_path):
+    """PROPERTY: normal hold and release never trips the cap"""
     c, pid = _coord(tmp_path, Clock())
     r1 = c.reserve(pid, _req("t-legit", 1))
     assert not r1.get("refused")
@@ -76,6 +78,7 @@ def test_fair_concurrent_legit(tmp_path):
 
 
 def test_fair_concurrent_expired(tmp_path):
+    """PROPERTY: expired holds never count"""
     clock = Clock()
     c, pid = _coord(tmp_path, clock)
     for i in range(allocate.FAIR_MAX_ACTIVE_PER_TASK):
@@ -106,17 +109,20 @@ def _ref(pdir):
 
 
 def test_git_dirty_clean(tmp_path):
+    """CHANGE-DETECTION: control pin"""
     ref = _ref(_git_repo(tmp_path) / "pipeline")
     assert ref["git_dirty"] is False
 
 
 def test_git_dirty_modified(tmp_path):
+    """CHANGE-DETECTION: detection pin"""
     root = _git_repo(tmp_path)
     (root / "pipeline" / "a.py").write_text("x = 2\n", encoding="utf-8")
     assert _ref(root / "pipeline")["git_dirty"] is True
 
 
 def test_git_dirty_assume_unchanged(tmp_path):
+    """PROPERTY: suppression-resistant dirty detection"""
     import os
     root = _git_repo(tmp_path)
     (root / "pipeline" / "a.py").write_text("x = 2\n", encoding="utf-8")

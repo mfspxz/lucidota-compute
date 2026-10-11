@@ -42,6 +42,7 @@ def ledger_env(tmp_path, monkeypatch):
 
 
 def test_pin_roundtrip(ledger_env):
+    """MIXED: pin roundtrip and clean verify is a property; exact hex and size are pins"""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
     rc = falsification.main(["pin-legacy", "--path", str(log),
@@ -54,6 +55,7 @@ def test_pin_roundtrip(ledger_env):
 
 
 def test_second_pin_refused(ledger_env):
+    """PROPERTY: first-write-wins"""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
     assert falsification.main(["pin-legacy", "--path", str(log),
@@ -71,7 +73,9 @@ def test_second_pin_refused(ledger_env):
 
 
 def test_forge_rechain_pin_caught(ledger_env):
-    """Wave-11 replay: forge + re-chain + pin-legacy must not verify."""
+    """PROPERTY: wave-11 replay caught
+
+Wave-11 replay: forge + re-chain + pin-legacy must not verify."""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
     assert falsification.main(["pin-legacy", "--path", str(log),
@@ -94,7 +98,9 @@ def test_forge_rechain_pin_caught(ledger_env):
 
 
 def test_witness_rewrite_caught(ledger_env):
-    """Attacker rewrites log AND witness pin in-domain: ledger fires."""
+    """PROPERTY: witness rewrite caught by the ledger anchor
+
+Attacker rewrites log AND witness pin in-domain: ledger fires."""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
     assert falsification.main(["pin-legacy", "--path", str(log),
@@ -118,6 +124,7 @@ def test_witness_rewrite_caught(ledger_env):
 
 
 def test_head_truncation_caught(ledger_env):
+    """PROPERTY: head truncation caught"""
     td = ledger_env.parent
     log, wp = _scratch_log(td, n_chained=5)
     assert falsification.main(["publish-head", "--path", str(log)]) == 0
@@ -129,7 +136,9 @@ def test_head_truncation_caught(ledger_env):
 
 
 def test_no_pin_is_a_violation_fail_closed(ledger_env):
-    """HIGH ledger-deletion fail-open (wave13 2026-10-10): a missing pin
+    """PROPERTY: missing pin is a violation, never a silent skip
+
+HIGH ledger-deletion fail-open (wave13 2026-10-10): a missing pin
     is a violation, never a silent skip. Fresh setups must run
     pin-legacy before verify is meaningful."""
     td = ledger_env.parent
@@ -139,7 +148,9 @@ def test_no_pin_is_a_violation_fail_closed(ledger_env):
 
 
 def test_deleted_ledger_is_a_violation(ledger_env):
-    """The wave-13 deletion prelude: rm the ledger file after a pin was
+    """PROPERTY: deleted ledger never verifies clean
+
+The wave-13 deletion prelude: rm the ledger file after a pin was
     published, then re-chain a forgery. verify must NOT come back clean."""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
@@ -163,7 +174,9 @@ def test_deleted_ledger_is_a_violation(ledger_env):
 
 
 def test_identical_republish_is_noop_not_refused(ledger_env):
-    """LOW pin-publish race (wave13): re-publishing the identical pin
+    """CHANGE-DETECTION: pins race no-op
+
+LOW pin-publish race (wave13): re-publishing the identical pin
     (crashed publisher retrying) is a no-op, not a REFUSAL and not a
     conflict."""
     td = ledger_env.parent
@@ -180,7 +193,9 @@ def test_identical_republish_is_noop_not_refused(ledger_env):
 
 
 def test_distinct_republish_still_refused(ledger_env):
-    """A DIFFERING second pin is still refused as conflicting-anchor
+    """PROPERTY: first-write-wins on distinct pins
+
+A DIFFERING second pin is still refused as conflicting-anchor
     tamper evidence (first-write-wins)."""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
@@ -191,7 +206,9 @@ def test_distinct_republish_still_refused(ledger_env):
 
 
 def test_identical_duplicate_pins_are_not_conflict(ledger_env):
-    """Two identical pin assertions (crashed-publisher race that both
+    """CHANGE-DETECTION: pins race dedup
+
+Two identical pin assertions (crashed-publisher race that both
     wrote) are redundant, not conflicting tamper evidence."""
     td = ledger_env.parent
     log, wp = _scratch_log(td)
@@ -210,7 +227,9 @@ def test_identical_duplicate_pins_are_not_conflict(ledger_env):
 
 
 def test_live_log_ledger_anchored():
-    """The production log has its pin anchored in the live ledger."""
+    """CHANGE-DETECTION: pins live ledger state; breaks if the live pin changes
+
+The production log has its pin anchored in the live ledger."""
     pins = falsification.read_ledger_pins()
     assert len(pins) == 1, "live ledger must carry exactly one pin"
     assert pins[0][0] == "44dcdeca5b234d1e66f2691179315601559390002398659e1a9405c3adc69776"

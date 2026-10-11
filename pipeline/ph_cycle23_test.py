@@ -47,6 +47,7 @@ def _head(cdir):
 # --- git trust root ---
 
 def test_c23_clean_unpinned_unsigned_is_tree(tmp_path):
+    """PROPERTY: no silent highest-trust attestation; honest label"""
     cdir, pdir = _fake_tree(tmp_path)
     _git(cdir, "init", "-q")
     _git(cdir, "add", "-A")
@@ -59,6 +60,7 @@ def test_c23_clean_unpinned_unsigned_is_tree(tmp_path):
 
 
 def test_c23_pinned_ref_grants_git(tmp_path, monkeypatch):
+    """MIXED: pinned ref granting git is a decision rule; exact labels are pins"""
     cdir, pdir = _fake_tree(tmp_path)
     _git(cdir, "init", "-q")
     _git(cdir, "add", "-A")
@@ -70,7 +72,9 @@ def test_c23_pinned_ref_grants_git(tmp_path, monkeypatch):
 
 
 def test_c23_tampered_commit_rejected(tmp_path, monkeypatch):
-    """Wave-11 attack: tamper dispatch.py, commit it, no pin -> not git."""
+    """PROPERTY: tampered commit never granted git
+
+Wave-11 attack: tamper dispatch.py, commit it, no pin -> not git."""
     cdir, pdir = _fake_tree(tmp_path)
     _git(cdir, "init", "-q")
     _git(cdir, "add", "-A")
@@ -88,7 +92,9 @@ def test_c23_tampered_commit_rejected(tmp_path, monkeypatch):
 
 
 def test_c23_pin_mismatch_without_pin_env(tmp_path, monkeypatch):
-    """No pin configured and no signature: honest label, not silent git."""
+    """PROPERTY: honest label, never silent git
+
+No pin configured and no signature: honest label, not silent git."""
     cdir, pdir = _fake_tree(tmp_path)
     _git(cdir, "init", "-q")
     _git(cdir, "add", "-A")
@@ -110,7 +116,9 @@ def _alloc(task_id, unit_ref):
 
 
 def test_c23_known_refs_per_unit():
-    """A T3 unit's known_refs carry only its own IDs, never the run's."""
+    """PROPERTY: per-unit reference set
+
+A T3 unit's known_refs carry only its own IDs, never the run's."""
     alloc_a = _alloc("task-aaaa", "u-a")
     alloc_b = _alloc("task-bbbb", "u-b")
     plan = {"allocations": [alloc_a, alloc_b]}
@@ -130,7 +138,9 @@ def test_c23_known_refs_per_unit():
 
 
 def test_c23_read_blindness_citation_fails():
-    """Wave-11 replay at the check level: goal B cites goal A's REAL
+    """PROPERTY: unread-but-real citation fails
+
+Wave-11 replay at the check level: goal B cites goal A's REAL
     hash (computed by the rogue worker, never read). With per-unit
     known_refs the citation does not resolve -> check fails."""
     a_text = "goal A artifact: revenue $4.2M " * 8
@@ -150,7 +160,9 @@ def test_c23_read_blindness_citation_fails():
 
 
 def test_c23_own_id_citation_resolves():
-    """A unit citing its OWN attempt ID (provided to it) still passes."""
+    """PROPERTY: own-ID citation passes
+
+A unit citing its OWN attempt ID (provided to it) still passes."""
     unit = {"task_id": "task-cccc", "item_id": "u-c", "tier": 3,
             "goal_text": "Report the Q3 revenue figure.",
             "known_refs": ["task-cccc", "u-c", "att-t3-cccc1234abcd"],

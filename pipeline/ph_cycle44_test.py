@@ -46,6 +46,7 @@ def _run(workdir, monkeypatch, tamper_snapshot):
 
 
 def test_drifted_dry_run_fails_and_seals_consistently(tmp_path, monkeypatch):
+    """PROPERTY: drifted dry-run fails; top-level never contradicts detail; receipt verifies"""
     rc, receipt, report = _run(tmp_path, monkeypatch, True)
     assert rc == 1
     assert receipt["mode"] == "dry-run"
@@ -63,6 +64,7 @@ def test_drifted_dry_run_fails_and_seals_consistently(tmp_path, monkeypatch):
 
 
 def test_clean_dry_run_stays_green(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: control pin"""
     rc, receipt, report = _run(tmp_path, monkeypatch, False)
     assert rc == 0
     assert receipt["code_ref_drifted"] is False
@@ -75,7 +77,9 @@ def test_clean_dry_run_stays_green(tmp_path, monkeypatch):
 
 
 def test_top_level_never_contradicts_detail(tmp_path, monkeypatch):
-    """Parametric over drift states: the sealed top-level boolean must
+    """PROPERTY: the consistency invariant itself
+
+Parametric over drift states: the sealed top-level boolean must
     always equal bool(detail list). None (honest unknown) is not drift."""
     for i, tamper in enumerate((False, True)):
         sub = tmp_path / f"iter{i}"

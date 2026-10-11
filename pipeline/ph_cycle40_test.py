@@ -61,6 +61,7 @@ def _rows(mod):
 
 
 def test_create_dispatch_records_run_id(real_dispatch_tmp):
+    """MIXED: run_id tagged is a property; exact row fields are pins"""
     rec = real_dispatch_tmp.create_dispatch(
         _decision(), task_id="task-x", expected_artifact="/tmp/a.md",
         source="pipeline-worker/t3", run_id="run-abc-123")
@@ -75,12 +76,14 @@ def test_create_dispatch_records_run_id(real_dispatch_tmp):
 
 def test_create_dispatch_legacy_callers_keep_empty_run_id(
         real_dispatch_tmp):
+    """CHANGE-DETECTION: pins legacy default"""
     real_dispatch_tmp.create_dispatch(_decision(), task_id="task-y")
     row = _rows(real_dispatch_tmp)[0]
     assert row["run_id"] == ""
 
 
 def test_concurrent_dispatches_stay_attributable(real_dispatch_tmp):
+    """PROPERTY: concurrent dispatches attributable by run_id"""
     import threading
     for i in range(2):
         real_dispatch_tmp.create_dispatch(
@@ -132,6 +135,7 @@ def _env_run_unit(run_id):
 
 
 def test_run_unit_threads_envelope_run_id(tmp_path):
+    """PROPERTY: run_id threaded through"""
     disp = _FakeDispatch()
     env = _env_run_unit("run-driver-9")
     alloc = {"task_id": "task-x", "tier": 3}
@@ -143,6 +147,7 @@ def test_run_unit_threads_envelope_run_id(tmp_path):
 
 
 def test_run_unit_empty_run_id_when_envelope_lacks_it(tmp_path):
+    """CHANGE-DETECTION: pins legacy empty"""
     disp = _FakeDispatch()
     env = _env_run_unit(None)
     alloc = {"task_id": "task-x", "tier": 3}
@@ -170,17 +175,20 @@ def _usage_line(adapter_cls, tmp_path, run_id):
 
 
 def test_gemini_usage_log_records_run_id(tmp_path):
+    """PROPERTY: usage log records run_id"""
     row = _usage_line("GeminiDirectAdapter", tmp_path, "run-g-1")
     assert row["run_id"] == "run-g-1"
     assert row["envelope_id"] == "wre-u1"
 
 
 def test_deepseek_usage_log_records_run_id(tmp_path):
+    """PROPERTY: usage log records run_id"""
     row = _usage_line("DeepSeekDirectAdapter", tmp_path, "run-ds-2")
     assert row["run_id"] == "run-ds-2"
 
 
 def test_usage_log_empty_run_id_for_legacy_envelopes(tmp_path):
+    """CHANGE-DETECTION: pins legacy None"""
     row = _usage_line("DeepSeekDirectAdapter", tmp_path, None)
     assert row["run_id"] is None
 
@@ -188,6 +196,7 @@ def test_usage_log_empty_run_id_for_legacy_envelopes(tmp_path):
 # -- report.txt ----------------------------------------------------------------
 
 def test_write_run_files_seals_report_txt(tmp_path):
+    """MIXED: report.txt sealed is a property; exact content is a pin"""
     import driver
     run_dir = tmp_path / "run-x"
     receipt = {"run_id": "run-x"}
@@ -213,6 +222,7 @@ def test_write_run_files_seals_report_txt(tmp_path):
 # -- run_nonce threading (tier envelopes carry run_nonce, J-007) -------------
 
 def test_run_unit_threads_run_nonce(tmp_path):
+    """PROPERTY: run_nonce falls back to run_id"""
     disp = _FakeDispatch()
     env = {"tier": 3, "envelope_id": "wre-test-2", "run_nonce": "run-nce-7",
            "prompt_ref": {}}
@@ -226,6 +236,7 @@ def test_run_unit_threads_run_nonce(tmp_path):
 # -- lifecycle event run_id backfill ------------------------------------------
 
 def test_lifecycle_events_backfill_run_id(real_dispatch_tmp):
+    """PROPERTY: lifecycle events backfill run_id"""
     mod = real_dispatch_tmp
     rec = mod.create_dispatch(
         _decision(), task_id="task-x", expected_artifact="/tmp/a.md",
@@ -253,6 +264,7 @@ def _dead_pid():
 
 
 def test_claim_refuses_concurrent_live_run(tmp_path, monkeypatch):
+    """PROPERTY: concurrent live run refused"""
     _open_run_dir, _, RunDirError = _driver_fns()
     monkeypatch.chdir(tmp_path)
     (tmp_path / "r").mkdir()
@@ -262,6 +274,7 @@ def test_claim_refuses_concurrent_live_run(tmp_path, monkeypatch):
 
 
 def test_claim_stale_takeover(tmp_path, monkeypatch, capsys):
+    """MIXED: stale takeover is a property; warning message is a pin"""
     _open_run_dir, _, _ = _driver_fns()
     monkeypatch.chdir(tmp_path)
     (tmp_path / "r").mkdir()
@@ -276,6 +289,7 @@ def test_claim_stale_takeover(tmp_path, monkeypatch, capsys):
 
 
 def test_claim_released_only_for_own_pid(tmp_path, monkeypatch):
+    """PROPERTY: release only for own pid"""
     import os
     _, _release_run_claim, _ = _driver_fns()
     monkeypatch.chdir(tmp_path)

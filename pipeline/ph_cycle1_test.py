@@ -103,6 +103,7 @@ class RecClient(FakeDispatchClient):
 # -- PH-C1-002: run_exec with None args -------------------------------
 
 def test_ph1_run_exec_none_args():
+    """PROPERTY: None args fail closed; no AttributeError escape"""
     rc = driver.run_exec(None, "shadow", Path("/tmp/x"), b"")
     assert rc == driver.EXIT_RUN_FAILED
 
@@ -110,6 +111,7 @@ def test_ph1_run_exec_none_args():
 # -- PH-C1-001: timeout threading -------------------------------------
 
 def test_ph1_timeout_to_deadline(tmp_path):
+    """CHANGE-DETECTION: pins timeout threading"""
     alloc = _one_alloc(tmp_path)
     tid = alloc["task_id"]
     envs = {tid: build_envelope(alloc)}
@@ -122,6 +124,7 @@ def test_ph1_timeout_to_deadline(tmp_path):
 
 
 def test_ph1_timeout_default(tmp_path):
+    """CHANGE-DETECTION: pins default deadline"""
     alloc = _one_alloc(tmp_path)
     tid = alloc["task_id"]
     envs = {tid: build_envelope(alloc)}
@@ -133,6 +136,7 @@ def test_ph1_timeout_default(tmp_path):
 
 
 def test_ph1_timeout_bad_named(tmp_path):
+    """MIXED: bad timeout erroring is a property; exact exception types are pins"""
     alloc = _one_alloc(tmp_path)
     tid = alloc["task_id"]
     envs = {tid: build_envelope(alloc)}
@@ -156,6 +160,7 @@ def _coord(tmp_path):
 
 
 def test_ph1_reserve_none_req(tmp_path):
+    """PROPERTY: None request refused; HARD_CONSTRAINT is vocabulary"""
     c = _coord(tmp_path)
     pid = next(iter(seed_pools()["pools"]))
     r = c.reserve(pid, None)
@@ -164,6 +169,7 @@ def test_ph1_reserve_none_req(tmp_path):
 
 
 def test_ph1_reserve_bad_pool(tmp_path):
+    """PROPERTY: bad pool refused; UNAVAILABLE is vocabulary"""
     c = _coord(tmp_path)
     r = c.reserve(["nope"], {"task_id": "t", "units": 1})
     assert r["refused"] is True

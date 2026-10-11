@@ -76,22 +76,26 @@ CODE_BODY = ("Build the jurisdiction privacy module in src/lib.rs with "
 # -- (c) classifier ----------------------------------------------------------
 
 def test_goal_is_code_file_extension():
+    """PROPERTY: file extension classifies a goal as code"""
     assert _goal_is_code("Write backend/src/lib.rs now.") is True
     assert _goal_is_code("Fix the bug in app.py today.") is True
 
 
 def test_goal_is_code_two_signals():
+    """PROPERTY: two code signals classify a goal as code"""
     assert _goal_is_code(
         "Refactor the module and package layout.") is True
 
 
 def test_goal_is_code_creation_frame():
+    """PROPERTY: creation-frame verb + code word classifies a goal as code"""
     assert _goal_is_code("Write a function to sort a list.") is True
     assert _goal_is_code("Implement the method for caching.") is True
     assert _goal_is_code("Create a class for users.") is True
 
 
 def test_goal_is_code_prose_stays_prose():
+    """PROPERTY: prose goals are never classified as code"""
     assert _goal_is_code(
         "Describe the teaching method used in the classroom.") is False
     assert _goal_is_code("The class discussed the topic.") is False
@@ -104,6 +108,7 @@ def test_goal_is_code_prose_stays_prose():
 # -- (a) prose suppression for code-shaped artifacts --------------------------
 
 def test_strip_code_line_identifiers():
+    """PROPERTY: code-line identifiers are stripped before prose matching"""
     out = _strip_code_line_identifiers(
         "fn funding() {}\nfn paragraph() {}\n")
     assert "funding" not in out
@@ -111,12 +116,14 @@ def test_strip_code_line_identifiers():
 
 
 def test_prose_lines_survive_in_mixed_artifact():
+    """PROPERTY: prose lines in mixed artifacts are left intact"""
     out = _strip_code_line_identifiers(
         "Here is the funding analysis.\nfn funding() {}\n")
     assert "funding analysis" in out
 
 
 def test_stuffed_code_fails_prose_goal():
+    """MIXED: stuffed code fails a prose goal; prose_suppressed_for_code flag pins the mechanism"""
     res = check_t3_completion(
         _t3_unit("Write a paragraph about adult education funding.", ""),
         _artifact("fn funding() {}\nfn paragraph() {}\nfn education() {}\n"))
@@ -127,6 +134,7 @@ def test_stuffed_code_fails_prose_goal():
 # -- (b) strengthened fallback -------------------------------------------------
 
 def test_identifier_stuffed_garbage_fails():
+    """MIXED: pure identifier echo fails; code_identifier_hits keys pin the fallback shape"""
     res = check_t3_completion(
         _t3_unit(CODE_TITLE, CODE_BODY),
         _artifact("fn jurisdiction() {}\nfn privacy() {}\nfn adult() {}\n"))
@@ -137,6 +145,7 @@ def test_identifier_stuffed_garbage_fails():
 
 
 def test_short_identifier_stuffing_fails():
+    """PROPERTY: sub-4-char identifier stuffing fails"""
     res = check_t3_completion(
         _t3_unit("Describe the teaching method for the web app.",
                  "Explain the approach for adult education."),
@@ -145,6 +154,7 @@ def test_short_identifier_stuffing_fails():
 
 
 def test_misclassified_goal_stuffing_fails():
+    """PROPERTY: stuffing fails even when the goal is prose-shaped"""
     res = check_t3_completion(
         _t3_unit("Teaching approach",
                  "Describe the teaching method used in the classroom for "
@@ -154,6 +164,7 @@ def test_misclassified_goal_stuffing_fails():
 
 
 def test_real_code_still_passes():
+    """PROPERTY: real code still passes a code goal"""
     code = (
         "//! jurisdiction privacy module: consent-governed enforcement.\n"
         "use std::collections::HashMap;\n"
@@ -182,6 +193,7 @@ def test_real_code_passes_via_fallback_without_prose():
     # No comments, no prose lines: every line carries code signals, so
     # the prose layer sees nothing and the identifier fallback decides.
     # This is the fallback's designed path (cycle 41's raison d'etre).
+    """MIXED: identifier fallback is the designed path for prosaic code; measured keys pin it"""
     code = (
         "fn validate_jurisdiction(input: &str) -> bool {\n"
         "    let privacy = check(input);\n"
@@ -197,6 +209,7 @@ def test_real_code_passes_via_fallback_without_prose():
 
 
 def test_unstuffed_garbage_still_fails():
+    """PROPERTY: unrelated identifiers fail"""
     res = check_t3_completion(
         _t3_unit(CODE_TITLE, CODE_BODY),
         _artifact("fn garbage() {}\nfn nothing() {}\nfn empty() {}\n"))
@@ -204,6 +217,7 @@ def test_unstuffed_garbage_still_fails():
 
 
 def test_prose_goal_code_artifact_mismatch_still_fails():
+    """MIXED: prose goal + code artifact fails; code_fallback False pins the layer decision"""
     res = check_t3_completion(
         _t3_unit("Write an essay on privacy.",
                  "Discuss jurisdiction, consent, and data minimization."),
@@ -244,6 +258,7 @@ def _t1_receipt():
 
 
 def test_t1_verification_in_report_json():
+    """MIXED: consistency-only basis is surfaced in report.json; section shape is pinned"""
     import json
     report = _build_report(_t1_receipt(), Path("/tmp/ph47"))
     assert "consistency-only" in json.dumps(report)
@@ -253,12 +268,14 @@ def test_t1_verification_in_report_json():
 
 
 def test_t1_verification_in_report_txt():
+    """MIXED: consistency-only basis is surfaced in report text; label line is pinned"""
     human = format_report(_build_report(_t1_receipt(), Path("/tmp/ph47")))
     assert "consistency-only" in human
     assert "t1_verification:" in human
 
 
 def test_t1_verification_absent_without_t1_checks():
+    """MIXED: no t1 checks means zero-count section and no text line"""
     import json
     receipt = _t1_receipt()
     receipt["checks"] = []

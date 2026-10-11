@@ -45,6 +45,7 @@ def _witness(wp):
 
 
 def test_append_chains_and_verify_clean(tmp_path):
+    """MIXED: chain linkage is a property; exact seq numbers are pins"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     e1 = _append(p, wp, {"claim_id": "T1", "severity": "HIGH"})
@@ -55,6 +56,7 @@ def test_append_chains_and_verify_clean(tmp_path):
 
 
 def test_tampered_entry_detected(tmp_path):
+    """PROPERTY: in-place edit detected"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     _append(p, wp, {"claim_id": "T1", "severity": "HIGH"})
@@ -71,6 +73,7 @@ def test_tampered_entry_detected(tmp_path):
 
 
 def test_forged_backdated_entry_detected(tmp_path):
+    """PROPERTY: forged raw append detected"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     _append(p, wp, {"claim_id": "REAL-1", "severity": "HIGH"})
@@ -84,6 +87,7 @@ def test_forged_backdated_entry_detected(tmp_path):
 
 
 def test_legacy_prefix_anchored(tmp_path):
+    """PROPERTY: legacy tamper breaks the anchor"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     # Two legacy (pre-chain) lines, then chained appends.
     p.write_text('{"claim_id": "LEGACY-1"}\n{"claim_id": "LEGACY-2"}\n',
@@ -99,6 +103,7 @@ def test_legacy_prefix_anchored(tmp_path):
 
 
 def test_reordered_entries_detected(tmp_path):
+    """PROPERTY: reorder detected"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     _append(p, wp, {"claim_id": "A"})
@@ -112,6 +117,7 @@ def test_reordered_entries_detected(tmp_path):
 
 
 def test_append_rejects_non_json_fields(tmp_path):
+    """PROPERTY: non-JSON fields rejected fail-closed"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     try:
@@ -122,6 +128,7 @@ def test_append_rejects_non_json_fields(tmp_path):
 
 
 def test_cli_verify_roundtrip(tmp_path, capsys):
+    """CHANGE-DETECTION: pins CLI verify output"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     _append(p, wp, {"claim_id": "CLI-1"})
@@ -146,6 +153,7 @@ def _legacy_log_with_pin(tmp_path):
 
 
 def test_pin_published_and_carried_forward(tmp_path):
+    """MIXED: pin carried forward never recomputed is a property; schema, hex, and seq are pins"""
     p, wp = _legacy_log_with_pin(tmp_path)
     w = _witness(wp)
     assert w["schema"] == "falsification-witness/2"
@@ -160,6 +168,7 @@ def test_pin_published_and_carried_forward(tmp_path):
 
 
 def test_pin_matches_genesis_anchor(tmp_path):
+    """CHANGE-DETECTION: pins GENESIS anchor wire format"""
     p, wp = _legacy_log_with_pin(tmp_path)
     lines = [ln for ln in p.read_text(encoding="utf-8").split("\n")
              if ln.strip()]
@@ -169,7 +178,9 @@ def test_pin_matches_genesis_anchor(tmp_path):
 
 
 def test_genesis_forgery_replay_detected(tmp_path):
-    """Wave-9 replay: forged legacy entries + re-chain via the module.
+    """PROPERTY: wave-9 forgery replay caught
+
+Wave-9 replay: forged legacy entries + re-chain via the module.
 
     The attacker copies the log, inserts forged "legacy-format" lines
     into the pre-chain prefix, and re-chains through append(). The v1
@@ -201,7 +212,9 @@ def test_genesis_forgery_replay_detected(tmp_path):
 
 
 def test_forgery_without_witness_copy_still_detected(tmp_path):
-    """Attacker copies only the log (no witness): the re-chain cannot
+    """PROPERTY: forgery without witness still caught
+
+Attacker copies only the log (no witness): the re-chain cannot
     establish a pin over the forged prefix because it fails the
     GENESIS anchor check; the anchor mismatch is reported."""
     p, _wp = _legacy_log_with_pin(tmp_path)
@@ -220,6 +233,7 @@ def test_forgery_without_witness_copy_still_detected(tmp_path):
 
 
 def test_old_witness_without_pin_skips_pin_check(tmp_path):
+    """CHANGE-DETECTION: pins v1 backward compatibility"""
     p, _wp = _legacy_log_with_pin(tmp_path)
     wp_old = tmp_path / "witness-old.json"
     wp_old.write_text(json.dumps({"schema": "falsification-witness/1",
@@ -231,6 +245,7 @@ def test_old_witness_without_pin_skips_pin_check(tmp_path):
 
 
 def test_pin_legacy_cli_roundtrip(tmp_path, capsys):
+    """CHANGE-DETECTION: pins CLI pin behavior"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text('{"claim_id": "LEGACY-1"}\n', encoding="utf-8")
     _append(p, wp, {"claim_id": "REAL-1"})
@@ -243,6 +258,7 @@ def test_pin_legacy_cli_roundtrip(tmp_path, capsys):
 
 
 def test_pin_legacy_cli_refuses_forged_prefix(tmp_path, capsys):
+    """PROPERTY: pin-legacy refuses a tampered prefix; never blesses"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text('{"claim_id": "LEGACY-1"}\n', encoding="utf-8")
     _append(p, wp, {"claim_id": "REAL-1"})
@@ -266,6 +282,7 @@ def test_pin_legacy_cli_refuses_forged_prefix(tmp_path, capsys):
 # ---------------------------------------------------------------------------
 
 def test_policy_prose_status_rejected(tmp_path):
+    """PROPERTY: frozen schema; prose status rejected fail-closed"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     try:
@@ -277,6 +294,7 @@ def test_policy_prose_status_rejected(tmp_path):
 
 
 def test_policy_typed_verdicts_accepted(tmp_path):
+    """CHANGE-DETECTION: pins typed-verdict acceptance"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     e = _append(p, wp, {"claim_id": "P2", "evidence_verdict": "UNKNOWN",
@@ -289,6 +307,7 @@ def test_policy_verdictless_entry_allowed(tmp_path):
     # R-9 grandfathering in practice: the gate checks keys present, so a
     # minimal entry with no verdict keys is not verdict-less-and-broken,
     # it is simply untyped (historical entries are grandfathered).
+    """CHANGE-DETECTION: pins R-9 grandfathering"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     e = _append(p, wp, {"claim_id": "P3"})
@@ -296,6 +315,7 @@ def test_policy_verdictless_entry_allowed(tmp_path):
 
 
 def test_policy_fix_claim_defaults_instance_only(tmp_path):
+    """PROPERTY: fix-claim scope defaults fail-safe"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     e = _append(p, wp, {"claim_id": "P4", "kind": "fix-claim",
@@ -304,6 +324,7 @@ def test_policy_fix_claim_defaults_instance_only(tmp_path):
 
 
 def test_policy_fix_claim_requires_id_and_evidence(tmp_path):
+    """PROPERTY: fix-claim requires id and evidence"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     for bad in ({"kind": "fix-claim"},
@@ -319,6 +340,7 @@ def test_policy_fix_claim_requires_id_and_evidence(tmp_path):
 
 
 def test_policy_class_scope_requires_all_gates(tmp_path):
+    """PROPERTY: CLASS scope requires all gates"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     try:
@@ -334,6 +356,7 @@ def test_policy_class_scope_requires_all_gates(tmp_path):
 
 
 def test_policy_supersede_requires_links(tmp_path):
+    """PROPERTY: supersede requires links"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     try:
@@ -350,6 +373,7 @@ def test_policy_supersede_requires_links(tmp_path):
 
 
 def test_policy_detector_requires_consumer_and_gate(tmp_path):
+    """PROPERTY: detector requires consumer and gate"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     try:
@@ -364,6 +388,7 @@ def test_policy_detector_requires_consumer_and_gate(tmp_path):
 def test_policy_chain_fields_rejected(tmp_path):
     # A caller setting sealer-owned chain fields is a history rewrite:
     # fail-closed (R-3, R-9).
+    """PROPERTY: sealer-owned chain fields rejected"""
     p, wp = _tmp_log(tmp_path), _tmp_witness(tmp_path)
     p.write_text("", encoding="utf-8")
     try:

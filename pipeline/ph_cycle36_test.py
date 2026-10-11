@@ -46,6 +46,7 @@ def _pl(*args, ledger):
 
 
 def test_c36_publish_then_refuse(ledger):
+    """PROPERTY: first-write-wins"""
     ok, msg = F.publish_pin_to_ledger(PIN_A, seq=1, ledger_path=ledger)
     assert ok, msg
     ok2, msg2 = F.publish_pin_to_ledger(PIN_B, seq=2, ledger_path=ledger)
@@ -56,6 +57,7 @@ def test_c36_publish_then_refuse(ledger):
 
 
 def test_c36_identical_republish_noop(ledger):
+    """CHANGE-DETECTION: pins race no-op"""
     ok, _ = F.publish_pin_to_ledger(PIN_A, seq=1, ledger_path=ledger)
     assert ok
     ok2, msg2 = F.publish_pin_to_ledger(PIN_A, seq=1, ledger_path=ledger)
@@ -64,7 +66,9 @@ def test_c36_identical_republish_noop(ledger):
 
 
 def test_c36_ledger_layer_refuses_different_claim_text(ledger):
-    """The wave-15 race, closed at the ledger layer, not the helper.
+    """PROPERTY: ledger layer refuses different claim text with rc=4
+
+The wave-15 race, closed at the ledger layer, not the helper.
 
     Direct ``pl claim`` with a different pin text is refused rc=4 --
     first-write-wins lives in the ledger now.
@@ -82,7 +86,9 @@ def test_c36_ledger_layer_refuses_different_claim_text(ledger):
 
 
 def test_c36_direct_assert_cannot_move_anchor(ledger):
-    """A direct ``pl assert`` of a distinct pin is visible tamper evidence.
+    """PROPERTY: anchor never moves; CONFLICT reported
+
+A direct ``pl assert`` of a distinct pin is visible tamper evidence.
 
     Assertions are not uniqueness-constrained (rc=0), but the anchor
     does not move: the claim text stays authoritative and verify
@@ -101,7 +107,9 @@ def test_c36_direct_assert_cannot_move_anchor(ledger):
 
 
 def test_c36_claim_text_authoritative_over_assertions(ledger):
-    """Claim text wins even if an assertion came first (legacy shape)."""
+    """MIXED: claim-text authority is a property; earliest-assertion fallback is a pin
+
+Claim text wins even if an assertion came first (legacy shape)."""
     # Legacy shape: assertion-only pin, like the production ledger.
     r = _pl("claim", "id=falsification-legacy-pin", ledger=ledger)
     assert r.returncode == 0
@@ -114,7 +122,9 @@ def test_c36_claim_text_authoritative_over_assertions(ledger):
 
 
 def test_c36_live_ledger_compat():
-    """The production ledger (assertion-only pin) still verifies."""
+    """CHANGE-DETECTION: pins live ledger structure; read-only
+
+The production ledger (assertion-only pin) still verifies."""
     # Read-only: never writes to the live ledger. Asserts structure,
     # not values -- no pin material in the test source.
     pins = F.read_ledger_pins()

@@ -49,6 +49,7 @@ def _ref(pdir):
 
 
 def test_skip_worktree_modified_file_is_dirty():
+    """PROPERTY: suppression-resistant dirty detection"""
     repo, pdir = _scratch_repo()
     xp = os.path.join(pdir, "x.py")
     with open(xp, "w") as f:
@@ -59,6 +60,7 @@ def test_skip_worktree_modified_file_is_dirty():
 
 
 def test_assume_unchanged_still_detected():
+    """PROPERTY: suppression-resistant dirty detection"""
     repo, pdir = _scratch_repo()
     xp = os.path.join(pdir, "x.py")
     with open(xp, "w") as f:
@@ -69,6 +71,7 @@ def test_assume_unchanged_still_detected():
 
 
 def test_plain_modification_is_dirty():
+    """CHANGE-DETECTION: control pin"""
     repo, pdir = _scratch_repo()
     xp = os.path.join(pdir, "x.py")
     with open(xp, "w") as f:
@@ -78,6 +81,7 @@ def test_plain_modification_is_dirty():
 
 
 def test_clean_tree_is_not_dirty():
+    """CHANGE-DETECTION: control pin"""
     repo, pdir = _scratch_repo()
     ref = _ref(pdir)
     assert ref.get("git_dirty") is False, ref

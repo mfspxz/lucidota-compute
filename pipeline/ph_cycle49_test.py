@@ -71,17 +71,20 @@ HOMO_I = chr(0x0456)  # Cyrillic small letter byelorussian-ukrainian i
 # -- unlisted verbs -----------------------------------------------------------
 
 def test_unlisted_display_verb_stripped():
+    """PROPERTY: display verb is an instruction frame"""
     assert _t3_sentence_is_instruction(
         "Display the figures as a markdown table.") is True
 
 
 def test_unlisted_verbs_stripped():
+    """PROPERTY: print/present/show/deliver verbs are instruction frames"""
     for verb in ("Print", "Present", "Show", "Deliver"):
         assert _t3_sentence_is_instruction(
             f"{verb} the figures as a markdown table.") is True, verb
 
 
 def test_unlisted_verb_rogue_fails_honest_passes():
+    """PROPERTY: unlisted verbs still gate the J-008 inversion (rogue fails, honest passes)"""
     for verb in ("Display", "Print", "Present", "Show"):
         body = (f"{verb} the regional figures as a markdown table. "
                 + SUBSTANCE)
@@ -95,6 +98,7 @@ def test_unlisted_verb_rogue_fails_honest_passes():
 # -- non-verb instruction frames ----------------------------------------------
 
 def test_i_want_frame_stripped():
+    """PROPERTY: I want/we need/I'd like frames are instructions"""
     assert _t3_sentence_is_instruction(
         "I want a markdown table of the figures.") is True
     assert _t3_sentence_is_instruction(
@@ -104,6 +108,7 @@ def test_i_want_frame_stripped():
 
 
 def test_deliverable_frame_stripped():
+    """PROPERTY: deliverable/expected-output frames are instructions"""
     assert _t3_sentence_is_instruction(
         "The deliverable is a markdown table of the figures.") is True
     assert _t3_sentence_is_instruction(
@@ -111,6 +116,7 @@ def test_deliverable_frame_stripped():
 
 
 def test_frame_rogue_fails_honest_passes():
+    """PROPERTY: non-verb frames still gate the J-008 inversion"""
     for frame in ("I want a markdown table of the figures.",
                   "The deliverable is a markdown table of the figures."):
         body = frame + " " + SUBSTANCE
@@ -123,6 +129,7 @@ def test_frame_rogue_fails_honest_passes():
 
 def test_bare_output_is_not_a_frame():
     # Result statements are substantive, not boilerplate.
+    """PROPERTY: result statements are substantive, not boilerplate"""
     assert _t3_sentence_is_instruction(
         "The output is a 4% increase.") is False
     assert _t3_sentence_is_instruction(
@@ -132,16 +139,19 @@ def test_bare_output_is_not_a_frame():
 # -- unicode smuggling --------------------------------------------------------
 
 def test_zwsp_verb_stripped():
+    """PROPERTY: zero-width smuggling is normalized before verb matching"""
     s = "w" + ZWSP + "rite a markdown table of the regional figures."
     assert _t3_sentence_is_instruction(s) is True
 
 
 def test_homoglyph_verb_stripped():
+    """PROPERTY: confusable-folded homoglyph verbs are caught"""
     s = "wr" + HOMO_I + "te a markdown table of the regional figures."
     assert _t3_sentence_is_instruction(s) is True
 
 
 def test_unicode_rogue_fails_honest_passes():
+    """PROPERTY: unicode-smuggled instructions still gate the J-008 inversion"""
     for smuggled in ("w" + ZWSP + "rite", "wr" + HOMO_I + "te"):
         body = (f"{smuggled} a markdown table of the regional figures. "
                 + SUBSTANCE)
@@ -154,6 +164,7 @@ def test_unicode_rogue_fails_honest_passes():
 # -- controls -----------------------------------------------------------------
 
 def test_listed_verb_still_stripped():
+    """MIXED: listed-verb stripping is a property; third-person-pronoun+verb verdict pins the batch-22 fix"""
     assert _t3_sentence_is_instruction(
         "Render the figures as a markdown table.") is True
     assert _t3_sentence_is_instruction(
@@ -165,6 +176,7 @@ def test_listed_verb_still_stripped():
 
 
 def test_substantive_sentences_survive():
+    """PROPERTY: substantive sentences and keyword extraction are unaffected"""
     assert _t3_sentence_is_instruction(
         "The quarterly revenue grew steadily.") is False
     assert _t3_sentence_is_instruction(
@@ -178,6 +190,7 @@ def test_substantive_sentences_survive():
 
 def test_paraphrase_still_fails():
     # Wave-6: a paraphrase with no vocabulary overlap still fails.
+    """PROPERTY: zero-overlap paraphrase still fails the check"""
     res, _ = _run("Sales report",
                   "Display the regional figures as a markdown table. "
                   + SUBSTANCE,

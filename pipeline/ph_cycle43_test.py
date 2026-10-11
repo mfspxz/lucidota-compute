@@ -31,7 +31,9 @@ def _run(code: str) -> "subprocess.CompletedProcess[str]":
 
 
 def test_checks_first_driver_uses_package_init_snapshot():
-    """The wave-18 attack order: import a measured module BEFORE
+    """PROPERTY: entry-point independence; checks-first order
+
+The wave-18 attack order: import a measured module BEFORE
     pipeline.driver. The snapshot driver sees must be IDENTICAL to the
     one taken at package init, before checks loaded -- not a later
     driver-local snapshot."""
@@ -50,7 +52,9 @@ def test_checks_first_driver_uses_package_init_snapshot():
 
 
 def test_snapshot_taken_with_no_measured_imports():
-    """``import pipeline`` alone (no measured submodule) must already
+    """PROPERTY: init-only snapshot precedes all measured imports
+
+``import pipeline`` alone (no measured submodule) must already
     populate the snapshot -- proving it precedes ALL measured imports
     on every package entry path."""
     code = (
@@ -66,7 +70,9 @@ def test_snapshot_taken_with_no_measured_imports():
 
 
 def test_driver_first_same_snapshot_object():
-    """Driver-first entry must see the same snapshot object too: one
+    """PROPERTY: one snapshot per process regardless of entry order
+
+Driver-first entry must see the same snapshot object too: one
     snapshot per process, taken at package init, regardless of order."""
     code = (
         "import pipeline.driver as d;",

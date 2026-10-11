@@ -55,6 +55,7 @@ def _read(d: Path):
 # -- takeover semantics ----------------------------------------------------
 
 def test_stale_takeover_wins_and_owns_bytes():
+    """PROPERTY: stale takeover wins and owns the bytes"""
     d = _tmpdir()
     _plant_stale(d)
     _claim_run_dir(d, "run-taker", "wosha", False)
@@ -64,6 +65,7 @@ def test_stale_takeover_wins_and_owns_bytes():
 
 
 def test_live_claim_refuses():
+    """PROPERTY: live claim refused"""
     d = _tmpdir()
     (d / ".run-claim.json").write_text(json.dumps({
         "run_id": "run-live", "pid": 1,
@@ -73,6 +75,7 @@ def test_live_claim_refuses():
 
 
 def test_force_takes_over_live_claim():
+    """PROPERTY: force takes a live claim"""
     d = _tmpdir()
     (d / ".run-claim.json").write_text(json.dumps({
         "run_id": "run-live", "pid": 1,
@@ -82,12 +85,14 @@ def test_force_takes_over_live_claim():
 
 
 def test_reentrant_same_run_ok():
+    """PROPERTY: reentrant same-run claim never deadlocks"""
     d = _tmpdir()
     _claim_run_dir(d, "run-same", "wosha", False)
     _claim_run_dir(d, "run-same", "wosha", False)  # must not deadlock
 
 
 def test_fresh_claim_no_lockfile_issues():
+    """PROPERTY: fresh claim; lock file is a regular file"""
     d = _tmpdir()
     _claim_run_dir(d, "run-fresh", "wosha", False)
     assert _read(d)["run_id"] == "run-fresh"
@@ -97,7 +102,9 @@ def test_fresh_claim_no_lockfile_issues():
 
 
 def test_lost_takeover_race_refuses(monkeypatch):
-    """Post-write re-verification fires: if the bytes in the file after
+    """PROPERTY: lost race refuses; post-write re-verification
+
+Post-write re-verification fires: if the bytes in the file after
     our rename are not ours, we refuse instead of proceeding."""
     d = _tmpdir()
     _plant_stale(d)
@@ -118,6 +125,7 @@ def test_lost_takeover_race_refuses(monkeypatch):
 
 
 def test_release_only_own_pid():
+    """PROPERTY: release only own pid"""
     d = _tmpdir()
     _claim_run_dir(d, "run-mine", "wosha", False)
     _release_run_claim(d)
@@ -133,6 +141,7 @@ def test_release_only_own_pid():
 # -- type discipline -------------------------------------------------------
 
 def test_fifo_claim_refuses_cleanly():
+    """PROPERTY: FIFO refused fail-closed"""
     d = _tmpdir()
     os.mkfifo(str(d / ".run-claim.json"))
     with pytest.raises(RunDirError):
@@ -140,6 +149,7 @@ def test_fifo_claim_refuses_cleanly():
 
 
 def test_symlink_claim_refuses_cleanly():
+    """PROPERTY: symlink refused, never followed"""
     d = _tmpdir()
     victim = d / "victim.txt"
     victim.write_text("ORIGINAL\n")
@@ -150,6 +160,7 @@ def test_symlink_claim_refuses_cleanly():
 
 
 def test_dir_claim_refuses_cleanly():
+    """PROPERTY: directory refused"""
     d = _tmpdir()
     (d / ".run-claim.json").mkdir()
     with pytest.raises(RunDirError):
@@ -157,6 +168,7 @@ def test_dir_claim_refuses_cleanly():
 
 
 def test_bounded_read_never_blocks_on_fifo():
+    """PROPERTY: never hangs on a FIFO"""
     d = _tmpdir()
     os.mkfifo(str(d / ".run-claim.json"))
     # Would hang forever pre-fix (blocking read_text on a FIFO with no
@@ -165,6 +177,7 @@ def test_bounded_read_never_blocks_on_fifo():
 
 
 def test_bounded_read_rejects_symlink():
+    """PROPERTY: symlink rejected"""
     d = _tmpdir()
     target = d / "target.json"
     target.write_text(json.dumps({"run_id": "r"}) + "\n")
@@ -173,6 +186,7 @@ def test_bounded_read_rejects_symlink():
 
 
 def test_bounded_read_parses_regular_claim():
+    """CHANGE-DETECTION: pins regular-claim parse"""
     d = _tmpdir()
     _plant_stale(d)
     got = _read_claim_bounded(d / ".run-claim.json")
@@ -180,6 +194,7 @@ def test_bounded_read_parses_regular_claim():
 
 
 def test_claim_is_regular():
+    """CHANGE-DETECTION: pins predicate truth table"""
     d = _tmpdir()
     assert _claim_is_regular(d / ".nope") is False
     _plant_stale(d)
@@ -191,6 +206,7 @@ def test_claim_is_regular():
 
 
 def test_pid_alive_basics():
+    """CHANGE-DETECTION: pins pid_alive truth table"""
     assert _pid_alive(os.getpid()) is True
     assert _pid_alive(2 ** 30) is False
     assert _pid_alive(None) is False

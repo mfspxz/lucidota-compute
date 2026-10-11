@@ -36,11 +36,13 @@ def _fake_tree(tmp_path):
 
 
 def test_c31_diff_empty_on_identical():
+    """CHANGE-DETECTION: pins diff helper"""
     d = {"pipeline/a.py": "aa", "pipeline/b.py": "bb"}
     assert _diff_code_ref_digests(dict(d), dict(d)) == []
 
 
 def test_c31_diff_changed_added_removed():
+    """CHANGE-DETECTION: pins diff wire format"""
     seal = {"pipeline/a.py": "aa2", "pipeline/c.py": "cc"}
     imp = {"pipeline/a.py": "aa", "pipeline/b.py": "bb"}
     assert _diff_code_ref_digests(seal, imp) == [
@@ -51,6 +53,7 @@ def test_c31_diff_changed_added_removed():
 
 
 def test_c31_snapshot_captures_tree(tmp_path):
+    """MIXED: snapshot capturing digests is a property; exact sha equality is a pin"""
     _, pdir = _fake_tree(tmp_path)
     snap = _snapshot_import_time_digests(pdir)
     assert snap["pdir"] == str(pdir.resolve())
@@ -62,6 +65,7 @@ def test_c31_snapshot_captures_tree(tmp_path):
 def test_c31_unknown_import_state_on_test_tree(tmp_path):
     # pdir != import tree: import-time fields seal as None (honest
     # unknown), never false-clean.
+    """PROPERTY: honest unknown, never false-clean"""
     _, pdir = _fake_tree(tmp_path)
     ref = _pipeline_code_ref(pdir)
     assert ref["kind"] == "pipeline-tree/4"
@@ -70,6 +74,7 @@ def test_c31_unknown_import_state_on_test_tree(tmp_path):
 
 
 def test_c31_no_drift_when_unchanged(tmp_path, monkeypatch):
+    """PROPERTY: no drift when unchanged"""
     _, pdir = _fake_tree(tmp_path)
     snap = _snapshot_import_time_digests(pdir)
     monkeypatch.setattr(driver, "_IMPORT_TIME_DIGESTS", snap)
@@ -79,6 +84,7 @@ def test_c31_no_drift_when_unchanged(tmp_path, monkeypatch):
 
 
 def test_c31_drift_flags_changed_file(tmp_path, monkeypatch):
+    """PROPERTY: changed file flagged; drift-label is vocabulary"""
     _, pdir = _fake_tree(tmp_path)
     snap = _snapshot_import_time_digests(pdir)
     monkeypatch.setattr(driver, "_IMPORT_TIME_DIGESTS", snap)
@@ -89,6 +95,7 @@ def test_c31_drift_flags_changed_file(tmp_path, monkeypatch):
 
 
 def test_c31_drift_flags_added_removed(tmp_path, monkeypatch):
+    """PROPERTY: added and removed files flagged"""
     _, pdir = _fake_tree(tmp_path)
     snap = _snapshot_import_time_digests(pdir)
     monkeypatch.setattr(driver, "_IMPORT_TIME_DIGESTS", snap)
@@ -104,6 +111,7 @@ def test_c31_drift_flags_added_removed(tmp_path, monkeypatch):
 def test_c31_live_import_snapshot_covers_tree():
     # The real module-level snapshot exists and covers the measured
     # set (non-empty on the live tree).
+    """MIXED: live snapshot covering the tree is a property; digest count is a tree-size pin"""
     snap = driver._IMPORT_TIME_DIGESTS
     assert snap["pdir"] == str(Path(driver.__file__).resolve().parent)
     assert len(snap["digests"]) >= 80

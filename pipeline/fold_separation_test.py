@@ -44,6 +44,7 @@ import shadow  # noqa: E402
 
 
 def test_fold_paths_are_separate_files():
+    """CHANGE-DETECTION: pins exact fold file names"""
     assert burn.DISPATCH_FOLD_PATH.name == "dispatch-fold.jsonl"
     assert shadow.DISPATCH_FOLD_PATH.name == "dispatch-fold.jsonl"
     assert D.DISPATCHES_PATH.name == "dispatches.jsonl"
@@ -51,6 +52,7 @@ def test_fold_paths_are_separate_files():
 
 
 def test_fold_writer_never_touches_supervision_log(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins writer separation"""
     fold = tmp_path / "dispatch-fold.jsonl"
     monkeypatch.setattr(burn, "DISPATCH_FOLD_PATH", fold)
     burn._append_dispatch_fold({"event": "dispatched", "task_id": "t-sep-1",
@@ -63,6 +65,7 @@ def test_fold_writer_never_touches_supervision_log(tmp_path, monkeypatch):
 
 
 def test_fold_reader_defaults_to_fold_file():
+    """CHANGE-DETECTION: pins reader default"""
     sig = inspect.signature(shadow.actuals_from_dispatch_fold)
     default = sig.parameters["dispatches_path"].default
     assert default == shadow.DISPATCH_FOLD_PATH
@@ -70,6 +73,7 @@ def test_fold_reader_defaults_to_fold_file():
 
 
 def test_supervision_fold_skips_foreign_records(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins foreign-record skipping"""
     log = tmp_path / "dispatches.jsonl"
     real = {"event": "dispatched", "dispatch_id": "dsp-real-1",
             "task_id": "t-1", "source": "test", "decision_hash": "h"}

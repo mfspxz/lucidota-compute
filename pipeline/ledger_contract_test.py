@@ -96,6 +96,7 @@ def read_records(path: Path) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def test_g1_every_attempt_chained(isolated_ledger):
+    """MIXED: every attempt chained and verified is a property; exact seq numbers and verify tuple are pins"""
     ledger_path, _ = isolated_ledger
     r1 = record_attempt("t1", 3, "u-1", 1)
     r2 = record_attempt("t1", 2, "b-1", 1)
@@ -111,6 +112,7 @@ def test_g1_every_attempt_chained(isolated_ledger):
 
 
 def test_g1_identity_gate_rejects(isolated_ledger):
+    """PROPERTY: unidentified executions rejected"""
     ledger_path, _ = isolated_ledger
     for bad in (
         Execution(execution_id="bad-1", source_id="",  # no identity
@@ -128,6 +130,7 @@ def test_g1_identity_gate_rejects(isolated_ledger):
 # ---------------------------------------------------------------------------
 
 def test_g2_one_envelope_per_record(isolated_ledger):
+    """MIXED: one envelope binding each record is a property; count==3 is a pin"""
     _, envelopes_path = isolated_ledger
     recs = [record_attempt(f"t{i}", 3, f"u-{i}", 1) for i in range(3)]
     envs = E.read_envelopes(envelopes_path)
@@ -144,7 +147,9 @@ def test_g2_one_envelope_per_record(isolated_ledger):
 
 
 def test_g2_tamper_fixture_raises(isolated_ledger):
-    """Tampered receipt -> verify_chain raises. If this ever stops
+    """PROPERTY: tampered receipt raises; the pipeline is BLOCKED if this stops raising
+
+Tampered receipt -> verify_chain raises. If this ever stops
     raising, the seal is broken and the pipeline is BLOCKED."""
     _, envelopes_path = isolated_ledger
     for i in range(3):
@@ -180,6 +185,7 @@ def test_g2_tamper_fixture_raises(isolated_ledger):
                                            (2, "bundle_id"),
                                            (1, "kit_id")])
 def test_g3_refs_carried(isolated_ledger, tier, ref_field):
+    """MIXED: refs surviving the file and envelope roundtrip is a property; field names are vocabulary"""
     ledger_path, envelopes_path = isolated_ledger
     rec = record_attempt("t9", tier, f"{ref_field}-42", 2)
     cfg = rec["configuration"]
@@ -196,7 +202,9 @@ def test_g3_refs_carried(isolated_ledger, tier, ref_field):
 
 
 def test_g3_wrong_ref_field_is_a_contract_violation():
-    """The mapping tier->ref field is closed; a tier-3 attempt must not
+    """PROPERTY: tier-to-ref mapping closed
+
+The mapping tier->ref field is closed; a tier-3 attempt must not
     carry a kit_id as its primary ref."""
     with pytest.raises(AssertionError):
         record_attempt("t", 4, "k-1", 1)  # no fourth tier
@@ -207,6 +215,7 @@ def test_g3_wrong_ref_field_is_a_contract_violation():
 # ---------------------------------------------------------------------------
 
 def test_g4_correction_is_new_entry(isolated_ledger):
+    """PROPERTY: corrections are new entries; original bytes unchanged"""
     ledger_path, _ = isolated_ledger
     original = record_attempt("t7", 3, "u-7", 1, status="error",
                              error={"message": "artifact hash mismatch"})

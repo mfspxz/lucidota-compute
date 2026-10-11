@@ -109,7 +109,9 @@ class _RecordingAdapter:
 # ---------------------------------------------------------------------------
 
 def test_c13_kill_pre_execute_refuses(tmp_path, monkeypatch):
-    """PIPELINE_KILL set: run_unit raises KillObserved BEFORE adapter
+    """PROPERTY: kill set means the adapter never executes; dispatch failed closed
+
+PIPELINE_KILL set: run_unit raises KillObserved BEFORE adapter
     execute() is called, and the open dispatch is failed closed.
 
     This is the wave6 repro shape (kill landed between the dispatch_plan
@@ -132,7 +134,9 @@ def test_c13_kill_pre_execute_refuses(tmp_path, monkeypatch):
 
 
 def test_c13_no_kill_executes_normally(tmp_path, monkeypatch):
-    """Control: without the kill flag the pre-execute check is a no-op."""
+    """CHANGE-DETECTION: control pin
+
+Control: without the kill flag the pre-execute check is a no-op."""
     monkeypatch.delenv("PIPELINE_KILL", raising=False)
     prep = _prepare(WO_1GOAL, tmp_path)
     alloc = prep["sched"][0]
@@ -151,7 +155,9 @@ def test_c13_no_kill_executes_normally(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_c13_sleep_kill_aware_full_window(monkeypatch):
-    """No kill: the full backoff elapses in 1s increments."""
+    """CHANGE-DETECTION: pins 1s-increment sleep
+
+No kill: the full backoff elapses in 1s increments."""
     monkeypatch.delenv("PIPELINE_KILL", raising=False)
     sleeps: list = []
     assert _sleep_kill_aware(sleeps.append, 3) is True
@@ -159,7 +165,9 @@ def test_c13_sleep_kill_aware_full_window(monkeypatch):
 
 
 def test_c13_sleep_kill_aware_cut_short(monkeypatch):
-    """Kill set mid-backoff: the sleep stops, returning False."""
+    """PROPERTY: kill mid-backoff stops the sleep
+
+Kill set mid-backoff: the sleep stops, returning False."""
     monkeypatch.delenv("PIPELINE_KILL", raising=False)
     sleeps: list = []
 
@@ -173,7 +181,9 @@ def test_c13_sleep_kill_aware_cut_short(monkeypatch):
 
 
 def test_c13_kill_in_backoff_aborts(tmp_path, monkeypatch):
-    """End-to-end (driver run): kill 2s into the 30s RETRYABLE backoff.
+    """MIXED: prompt abort with sealed kill event is a property; exact sleep count and exit code are pins
+
+End-to-end (driver run): kill 2s into the 30s RETRYABLE backoff.
 
     The run must abort promptly (not after 29 more seconds) and seal
     with the kill event. Wave7 measured 29.02s latency for this shape.
@@ -239,7 +249,9 @@ def _coord(tmp_path, clock):
 
 
 def test_c13_fairness_cap_refuses_loop(tmp_path):
-    """The measured attack shape (release+re-reserve loop, same task):
+    """PROPERTY: 11th reserve in 600s refused; FAIRNESS_LIMIT is vocabulary
+
+The measured attack shape (release+re-reserve loop, same task):
     the 11th reserve inside 600s is refused with FAIRNESS_LIMIT."""
     clock = _Clock()
     c = _coord(tmp_path, clock)
@@ -257,7 +269,9 @@ def test_c13_fairness_cap_refuses_loop(tmp_path):
 
 
 def test_c13_fairness_window_resets(tmp_path):
-    """After the window passes, the claimant reserves again."""
+    """PROPERTY: window expiry resets the cap
+
+After the window passes, the claimant reserves again."""
     clock = _Clock()
     c = _coord(tmp_path, clock)
     pid = next(iter(c.pools))
@@ -273,7 +287,9 @@ def test_c13_fairness_window_resets(tmp_path):
 
 
 def test_c13_fairness_other_claimants_unaffected(tmp_path):
-    """The cap is per (pool, task_id): a legit claimant is not punished
+    """PROPERTY: cap is per-claimant
+
+The cap is per (pool, task_id): a legit claimant is not punished
     for the attacker's loop."""
     clock = _Clock()
     c = _coord(tmp_path, clock)
@@ -287,7 +303,9 @@ def test_c13_fairness_other_claimants_unaffected(tmp_path):
 
 
 def test_c13_fairness_legitimate_retries_fit(tmp_path):
-    """The driver's bounded retry loop (max_attempts=3) never trips the
+    """PROPERTY: bounded retry cadence never trips the cap
+
+The driver's bounded retry loop (max_attempts=3) never trips the
     cap: 3 attempts x several units stay far under 10/window."""
     clock = _Clock()
     c = _coord(tmp_path, clock)

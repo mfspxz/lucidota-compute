@@ -43,6 +43,7 @@ def _integrated():
 
 
 def test_t1_coherence_labels_verification_basis():
+    """PROPERTY: honest basis labeling; the label is vocabulary"""
     r = check_t1_coherence(_kit(), _integrated())
     assert r.passed is True
     assert r.measured["verification_basis"] == "consistency-only"
@@ -53,12 +54,14 @@ def test_coherent_fabrication_passes_but_labeled():
     # all T2 refs pass, acceptance holds) PASSES -- the blind spot is
     # real -- but the sealed record honestly labels its basis so the
     # pass cannot be misread as truth-verification.
+    """MIXED: fabrication passing documents the blind spot; labeling is a property"""
     r = check_t1_coherence(_kit(), _integrated())
     assert r.passed is True
     assert r.measured["verification_basis"] == "consistency-only"
 
 
 def test_label_present_on_failure_too():
+    """PROPERTY: label present on failure too"""
     kit = _kit(tier2_refs=[{"check_id": "chk-aaa", "outcome": "fail"}])
     r = check_t1_coherence(kit, _integrated())
     assert r.passed is False

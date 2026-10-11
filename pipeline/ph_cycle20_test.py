@@ -78,6 +78,7 @@ def _run(tmp_path, monkeypatch, beta_src):
 
 
 def test_comp_fail_seals_failed(tmp_path, monkeypatch):
+    """MIXED: fail sealed is a property; exact receipt keys are pins"""
     rc, receipt, _ = _run(tmp_path, monkeypatch, BETA_BAD_PY)
     assert receipt["composition"]["verdict"] == "fail"
     assert receipt["composition_gate"] == "fail"
@@ -85,12 +86,14 @@ def test_comp_fail_seals_failed(tmp_path, monkeypatch):
 
 
 def test_comp_fail_exits_nonzero(tmp_path, monkeypatch):
+    """PROPERTY: broken composition fails the run"""
     rc, receipt, _ = _run(tmp_path, monkeypatch, BETA_BAD_PY)
     assert rc == driver.EXIT_RUN_FAILED, \
         "broken composition must fail the run, not exit 0"
 
 
 def test_comp_fail_in_report(tmp_path, monkeypatch):
+    """MIXED: fail surfaced in report is a property; exact report shape is a pin"""
     _, _, report = _run(tmp_path, monkeypatch, BETA_BAD_PY)
     comp = report["composition"]
     assert comp["verdict"] == "fail"
@@ -100,12 +103,14 @@ def test_comp_fail_in_report(tmp_path, monkeypatch):
 
 
 def test_comp_fail_blocks_materialize(tmp_path, monkeypatch):
+    """PROPERTY: no materialize on fail"""
     _, receipt, _ = _run(tmp_path, monkeypatch, BETA_BAD_PY)
     assert receipt["materialized"]["copied"] == []
     assert not (tmp_path / "out").exists()
 
 
 def test_comp_pass_exits_zero(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: control pin"""
     rc, receipt, report = _run(tmp_path, monkeypatch, BETA_GOOD_PY)
     assert rc == driver.EXIT_OK
     assert receipt["composition"]["verdict"] == "pass"
@@ -115,6 +120,7 @@ def test_comp_pass_exits_zero(tmp_path, monkeypatch):
 
 
 def test_format_report_shows_comp(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins report format"""
     _, _, report = _run(tmp_path, monkeypatch, BETA_BAD_PY)
     text = driver.format_report(report)
     assert "composition: verdict=fail" in text

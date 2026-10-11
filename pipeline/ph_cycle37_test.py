@@ -31,7 +31,9 @@ _MEASURED = ("allocate", "checks", "partition", "workorder",
 
 
 def test_package_init_snapshots_before_any_measured_import():
-    """pipeline/__init__.py must take the snapshot before importing
+    """PROPERTY: snapshot precedes all measured imports; source-order invariant
+
+pipeline/__init__.py must take the snapshot before importing
     anything measured -- in fact it must import NOTHING measured at
     all (only stdlib + .code_snapshot) before the snapshot line."""
     lines = (PIPELINE_DIR / "__init__.py").read_text().splitlines()
@@ -49,7 +51,9 @@ def test_package_init_snapshots_before_any_measured_import():
 
 
 def test_snapshot_machinery_is_stdlib_only():
-    """code_snapshot.py (imported on __init__'s first lines) must not
+    """PROPERTY: snapshot machinery imports nothing measured
+
+code_snapshot.py (imported on __init__'s first lines) must not
     import any measured module -- otherwise the snapshot itself would
     load tamperable code before observing the tree."""
     lines = (PIPELINE_DIR / "code_snapshot.py").read_text().splitlines()
@@ -62,7 +66,9 @@ def test_snapshot_machinery_is_stdlib_only():
 
 
 def test_driver_reexports_snapshot_before_measured_imports():
-    """driver.py's first import block must pull the snapshot from the
+    """PROPERTY: re-export precedes measured imports
+
+driver.py's first import block must pull the snapshot from the
     package (executing __init__.py) before the measured-import block."""
     lines = (PIPELINE_DIR / "driver.py").read_text().splitlines()
     # The snapshot re-export block: `from pipeline import (` ... with
@@ -86,7 +92,9 @@ def test_driver_reexports_snapshot_before_measured_imports():
 
 
 def test_snapshot_covers_current_tree_bytes():
-    """On a clean tree the import-time snapshot digests match the live
+    """PROPERTY: snapshot digests match live bytes
+
+On a clean tree the import-time snapshot digests match the live
     file bytes (no drift between import and now)."""
     pdir = Path(driver.__file__).resolve().parent
     snap = _snapshot_import_time_digests(pdir)
@@ -98,7 +106,9 @@ def test_snapshot_covers_current_tree_bytes():
 
 
 def test_diff_detects_post_import_tamper(tmp_path):
-    """Simulated swap-restore: snapshot, tamper a measured file, diff
+    """PROPERTY: diff detects post-import tamper
+
+Simulated swap-restore: snapshot, tamper a measured file, diff
     must itemize it (the wave-16 attack shape at unit level)."""
     pdir = Path(driver.__file__).resolve().parent
     before = _snapshot_import_time_digests(pdir)["digests"]
@@ -112,7 +122,9 @@ def test_diff_detects_post_import_tamper(tmp_path):
 
 
 def test_module_snapshot_is_populated():
-    """The module-level snapshot taken at driver import is populated
+    """CHANGE-DETECTION: pins module snapshot populated
+
+The module-level snapshot taken at driver import is populated
     (not an empty dict from a failed early call)."""
     snap = driver._IMPORT_TIME_DIGESTS
     assert snap and snap["digests"]

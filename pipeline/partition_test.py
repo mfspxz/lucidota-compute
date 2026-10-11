@@ -91,6 +91,7 @@ def demo_pw():
 # ---
 
 def test_no_subdivide_when_type_forbids():
+    """PROPERTY: type contract honored"""
     gtype = GoalType("generic", False, "atomic")
     goal = make_goal(1, body="Y" * 5000)
     out = maybe_subdivide(goal, gtype, {"max_input_bytes": 100})
@@ -99,18 +100,21 @@ def test_no_subdivide_when_type_forbids():
 
 
 def test_no_subdivide_when_under_limit():
+    """PROPERTY: under-limit goals never subdivide"""
     gtype = GoalType("longform", True, "splittable")
     goal = make_goal(1, body="short body")
     assert maybe_subdivide(goal, gtype, {"max_input_bytes": 1000}) == [goal]
 
 
 def test_no_subdivide_without_constraints():
+    """PROPERTY: no constraints means no subdivision"""
     gtype = GoalType("longform", True, "splittable")
     goal = make_goal(1, body="Z" * 10000)
     assert maybe_subdivide(goal, gtype, {}) == [goal]
 
 
 def test_subdivide_paragraphs():
+    """MIXED: lossless subdivision is a property; exact naming, sha, and counts are pins"""
     gtype = GoalType("longform", True, "splittable")
     paras = ["p%d-" % i + "x" * 150 for i in range(3)]  # ~154 B each
     goal = make_goal(1, body="\n\n".join(paras))
@@ -127,6 +131,7 @@ def test_subdivide_paragraphs():
 
 
 def test_subdivide_hard_slice():
+    """MIXED: lossless slicing is a property; naming is a pin"""
     gtype = GoalType("longform", True, "splittable")
     goal = make_goal(2, body="Q" * 1000)
     out = maybe_subdivide(goal, gtype, {"max_input_bytes": 100})
@@ -136,6 +141,7 @@ def test_subdivide_hard_slice():
 
 
 def test_subdivide_token_budget():
+    """PROPERTY: token budget honored"""
     gtype = GoalType("longform", True, "splittable")
     goal = make_goal(1, body="W" * 400)  # ~100 estimated tokens
     out = maybe_subdivide(goal, gtype, {"max_input_tokens": 10})
@@ -145,6 +151,7 @@ def test_subdivide_token_budget():
 
 
 def test_undeclared_type_atomic():
+    """PROPERTY: undeclared type stays atomic"""
     pw = make_pw([make_goal(1, type="mystery", body="M" * 5000)])
     units = partition_checklist(pw)
     assert len(units) == 1
@@ -157,21 +164,25 @@ def test_undeclared_type_atomic():
 # ---
 
 def test_can_standalone_true():
+    """PROPERTY: standalone decision rule"""
     pw = make_pw([make_goal(1), make_goal(2)])
     assert can_standalone(make_goal(1), pw) is True
 
 
 def test_standalone_false_on_dep():
+    """PROPERTY: dependencies are never standalone"""
     pw = make_pw([make_goal(1), make_goal(2, depends_on=[1])])
     assert can_standalone(pw["goals"][1], pw) is False
 
 
 def test_can_standalone_false_with_group():
+    """PROPERTY: grouped goals are never standalone"""
     pw = make_pw([make_goal(1, group="g1")])
     assert can_standalone(pw["goals"][0], pw) is False
 
 
 def test_standalone_false_bad_ref():
+    """PROPERTY: dangling refs are never standalone"""
     pw = make_pw([make_goal(1)])
     goal = make_goal(1, context_refs=["goal:99"])
     assert can_standalone(goal, pw) is False
@@ -180,6 +191,7 @@ def test_standalone_false_bad_ref():
 
 
 def test_standalone_true_good_refs():
+    """PROPERTY: good refs stay standalone"""
     pw = make_pw([make_goal(1), make_goal(2)])
     goal = make_goal(2, context_refs=["goal:1", "objective", "development_rules"])
     assert can_standalone(goal, pw) is True
@@ -190,6 +202,7 @@ def test_standalone_true_good_refs():
 # ---
 
 def test_demo_exactly_3_t3_units():
+    """MIXED: structural outcome is a property; exact counts and id shapes are pins"""
     units = partition_checklist(demo_pw())
     assert len(units) == 3
     assert [u["goal_n"] for u in units] == [1, 2, 3]
@@ -201,11 +214,13 @@ def test_demo_exactly_3_t3_units():
 
 
 def test_demo_dependent_goal_never_in_t3():
+    """PROPERTY: dependent goals never in T3"""
     units = partition_checklist(demo_pw())
     assert {u["goal_n"] for u in units} == {1, 2, 3}  # goals 4,5,6 absent
 
 
 def test_demo_oversize_reported():
+    """MIXED: oversize reported verbatim is a property; field names are pins"""
     units = partition_checklist(demo_pw())
     big = next(u for u in units if u["goal_n"] == 3)
     assert big["oversize"]["reported"] is True
@@ -215,6 +230,7 @@ def test_demo_oversize_reported():
 
 
 def test_demo_determinism_hash_stable():
+    """PROPERTY: partition deterministic"""
     pw = demo_pw()
     hashes = set()
     for _ in range(3):
@@ -229,6 +245,7 @@ def test_demo_determinism_hash_stable():
 # ---
 
 def test_demo_exactly_2_t2_bundles():
+    """MIXED: structural outcome is a property; exact counts and id shapes are pins"""
     pw = demo_pw()
     bundles = group_related(pw, partition_checklist(pw))
     assert len(bundles) == 2
@@ -239,6 +256,7 @@ def test_demo_exactly_2_t2_bundles():
 
 
 def test_demo_grouped_goals_single_bundle():
+    """MIXED: grouped goals forming one bundle is a property; exact goal lists are pins"""
     pw = demo_pw()
     bundles = group_related(pw, partition_checklist(pw))
     g1 = next(b for b in bundles if b["group_id"] == "g1")
@@ -248,6 +266,7 @@ def test_demo_grouped_goals_single_bundle():
 
 
 def test_demo_bundle_t3_refs():
+    """PROPERTY: bundles reference their dependency units"""
     pw = demo_pw()
     units = partition_checklist(pw)
     bundles = group_related(pw, units)
@@ -261,6 +280,7 @@ def test_demo_bundle_t3_refs():
 
 
 def test_demo_bundle_completion():
+    """CHANGE-DETECTION: pins completion text"""
     pw = demo_pw()
     bundles = group_related(pw, partition_checklist(pw))
     g1 = next(b for b in bundles if b["group_id"] == "g1")
@@ -271,6 +291,7 @@ def test_demo_bundle_completion():
 def test_depends_on_bundles_emitted():
     # Cross-bundle depends_on: bundle B (goals dep on bundle A's goals)
     # records A's bundle_id; T3-resolved deps and self-deps are excluded.
+    """MIXED: dependency wiring is a property; exact wiring and determinism are pins"""
     goals = [
         make_goal(1, body="base"),                    # -> T3
         make_goal(2, depends_on=[1], group="g1"),    # -> bundle A {2}
@@ -292,6 +313,7 @@ def test_depends_on_bundles_emitted():
 
 
 def test_subdivided_grouped_stays():
+    """PROPERTY: grouped goal never becomes T3"""
     registry = [{"goal_type": "longform", "subdivision_permitted": True}]
     goals = [
         make_goal(1, body="standalone"),
@@ -312,12 +334,14 @@ def test_subdivided_grouped_stays():
 # ---
 
 def test_i64_guard_rejects():
+    """PROPERTY: numeric contract enforced"""
     pw = make_pw([make_goal(2 ** 63)])
     with pytest.raises(ValueError, match="i64"):
         partition_checklist(pw)
 
 
 def test_depends_on_cycle_does_not_hang():
+    """PROPERTY: cycles become T2; never hang"""
     goals = [make_goal(1, depends_on=[2]), make_goal(2, depends_on=[1])]
     pw = make_pw(goals, registry=GENERIC_REGISTRY)
     units = partition_checklist(pw)
@@ -328,6 +352,7 @@ def test_depends_on_cycle_does_not_hang():
 
 
 def test_empty_work_order():
+    """MIXED: empty in empty out is a property; hash length is a pin"""
     pw = make_pw([], registry=GENERIC_REGISTRY)
     units = partition_checklist(pw)
     bundles = group_related(pw, units)
@@ -336,6 +361,7 @@ def test_empty_work_order():
 
 
 def test_partition_hash_changes_with_content():
+    """PROPERTY: hash is content-sensitive"""
     pw = demo_pw()
     h1 = partition_hash(partition_checklist(pw), group_related(pw, partition_checklist(pw)))
     pw2 = demo_pw()
@@ -347,6 +373,7 @@ def test_partition_hash_changes_with_content():
 def test_t3_carries_deterministic_flags():
     # MED 2026-10-10: deterministic/artifact_file ride the goal dict into
     # the T3 assignment so the driver can honor them at dispatch.
+    """MIXED: deterministic flags carried is a property; field names are pins"""
     from workorder import parse_workorder
     text = (
         "Objective: det carry.\n\n"

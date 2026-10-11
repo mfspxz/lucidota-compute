@@ -27,6 +27,7 @@ def _fake_tree(tmp_path):
 
 
 def test_c24_mode_and_scope_recorded(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins mode and scope recording"""
     cdir, pdir = _fake_tree(tmp_path)
     monkeypatch.setenv("PIPELINE_MODE", "enforced")
     monkeypatch.setenv("PIPELINE_CANARY_SCOPE", "track-e")
@@ -36,6 +37,7 @@ def test_c24_mode_and_scope_recorded(tmp_path, monkeypatch):
 
 
 def test_c24_mode_absent_is_none(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins absent-is-none"""
     cdir, pdir = _fake_tree(tmp_path)
     monkeypatch.delenv("PIPELINE_MODE", raising=False)
     monkeypatch.delenv("PIPELINE_CANARY_SCOPE", raising=False)
@@ -45,6 +47,7 @@ def test_c24_mode_absent_is_none(tmp_path, monkeypatch):
 
 
 def test_c24_rpm_state_recorded(tmp_path):
+    """MIXED: state recorded never hashed is a property; the exact key is a pin"""
     cdir, pdir = _fake_tree(tmp_path)
     adir = cdir / "adapters"
     adir.mkdir()
@@ -60,6 +63,7 @@ def test_c24_rpm_state_recorded(tmp_path):
 
 
 def test_c24_rpm_state_absent_is_none(tmp_path):
+    """CHANGE-DETECTION: pins absent-is-none"""
     cdir, pdir = _fake_tree(tmp_path)
     ref = _pipeline_code_ref(pdir)
     assert ref["gemini_rpm_state_sha256_at_start"] is None

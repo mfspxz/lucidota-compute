@@ -80,6 +80,7 @@ class _FileGen:
 
 
 def test_ok_returns_contract(tmp_path):
+    """CHANGE-DETECTION: pins adapter response contract"""
     a = GeminiDirectAdapter(_generate=_FileGen(tmp_path),
                             usage_log=tmp_path / "u.jsonl")
     out = a.execute(_env())
@@ -90,6 +91,7 @@ def test_ok_returns_contract(tmp_path):
 
 
 def test_rate_limited_raises(tmp_path):
+    """PROPERTY: rate-limited raises fail-closed"""
     def gen(prompt, max_tokens):
         return {"status": "rate_limited", "error": {"message": "429"},
                 "cost": {}, "execution_id": "e", "raw_output_ref": ""}
@@ -99,6 +101,7 @@ def test_rate_limited_raises(tmp_path):
 
 
 def test_empty_text_raises(tmp_path):
+    """PROPERTY: empty output raises"""
     a = GeminiDirectAdapter(_generate=_FileGen(tmp_path, text=""),
                             usage_log=tmp_path / "u.jsonl")
     with pytest.raises(AdapterError, match="empty"):
@@ -106,6 +109,7 @@ def test_empty_text_raises(tmp_path):
 
 
 def test_usage_log_written(tmp_path):
+    """MIXED: one line per call and no credential material are properties; exact field set is a pin"""
     log = tmp_path / "u.jsonl"
     a = GeminiDirectAdapter(_generate=_FileGen(tmp_path), usage_log=log)
     a.execute(_env(envelope_id="env-7", tier=2))
@@ -124,6 +128,7 @@ def test_usage_log_written(tmp_path):
 
 
 def test_prompt_assembly_deterministic():
+    """MIXED: determinism is a property; exact substrings are pins"""
     p1 = _build_prompt(_env())
     p2 = _build_prompt(_env())
     assert p1 == p2
@@ -133,6 +138,7 @@ def test_prompt_assembly_deterministic():
 
 
 def test_prompt_has_no_secret_material():
+    """PROPERTY: no secrets in prompts"""
     p = _build_prompt(_env())
     low = p.lower()
     assert "api_key" not in low and "apikey" not in low
@@ -176,6 +182,7 @@ class _DsFileGen:
 
 
 def test_ds_ok_contract(tmp_path):
+    """CHANGE-DETECTION: pins DeepSeek contract and token-budget policy"""
     gen = _DsFileGen(tmp_path)
     a = DeepSeekDirectAdapter(_generate=gen, usage_log=tmp_path / "u.jsonl")
     out = a.execute(_env())
@@ -191,6 +198,7 @@ def test_ds_ok_contract(tmp_path):
 
 
 def test_ds_429_raises_no_retry(tmp_path):
+    """PROPERTY: 429 raises and is never retried; failed calls never count as generation"""
     def gen(prompt, max_tokens):
         return {"status": "rate_limited", "error": {"message": "HTTP 429"},
                 "cost": {}, "execution_id": "e", "raw_output_ref": "",
@@ -203,6 +211,7 @@ def test_ds_429_raises_no_retry(tmp_path):
 
 
 def test_ds_402_raises(tmp_path):
+    """PROPERTY: 402 raises"""
     def gen(prompt, max_tokens):
         return {"status": "payment_required",
                 "error": {"message": "HTTP 402"},
@@ -215,6 +224,7 @@ def test_ds_402_raises(tmp_path):
 
 
 def test_ds_empty_visible_raises(tmp_path):
+    """PROPERTY: empty visible output raises"""
     gen = _DsFileGen(tmp_path, text="   \n  ")
     a = DeepSeekDirectAdapter(_generate=gen, usage_log=tmp_path / "u.jsonl")
     with pytest.raises(AdapterError, match="empty"):
@@ -222,6 +232,7 @@ def test_ds_empty_visible_raises(tmp_path):
 
 
 def test_ds_usage_log_fields(tmp_path):
+    """MIXED: usage honesty and no credential material are properties; exact field values are pins"""
     log = tmp_path / "u.jsonl"
     a = DeepSeekDirectAdapter(_generate=_DsFileGen(tmp_path), usage_log=log)
     a.execute(_env(envelope_id="env-ds1", tier=3))
@@ -237,6 +248,7 @@ def test_ds_usage_log_fields(tmp_path):
 
 
 def test_ds_pacing_holds_interval():
+    """MIXED: pacing enforced is a property; exact interval math is a pin"""
     now = [1000.0]
     slept = []
 
@@ -257,6 +269,7 @@ def test_ds_pacing_holds_interval():
 
 
 def test_ds_pacing_skips_when_due():
+    """PROPERTY: no pointless wait when due"""
     now = [1000.0]
     slept = []
     a = DeepSeekDirectAdapter(
@@ -285,6 +298,7 @@ def test_raw_dir_matches_standalone_adapter_convention():
     # Path(__file__).resolve().parent[.parent] / "raw" == compute/raw/.
     # _read_text refused every successful real-adapter call. The root must
     # be the writers' convention.
+    """CHANGE-DETECTION: pins raw-dir path convention"""
     import live_adapters as _la
     repo = _repo_root()
     assert _la._raw_dir().resolve() == (repo / "raw").resolve()
@@ -302,6 +316,7 @@ def test_read_text_accepts_standalone_adapter_ref():
     # Faithful replay of the defect: adapters/gemini.py writes
     # ADAPTER_DIR.parent / "raw" / "<execution_id>.txt" and sets
     # raw_output_ref to it. _read_text must read it, not refuse.
+    """PROPERTY: standalone adapter refs readable; the defect regression"""
     import live_adapters as _la
     repo = _repo_root()
     gemini_py = repo / "adapters" / "gemini.py"
@@ -316,6 +331,7 @@ def test_read_text_accepts_standalone_adapter_ref():
 def test_read_text_still_refuses_outside_raw_dir(tmp_path):
     # C17-002 containment survives the move: a ref outside compute/raw/
     # is still a named AdapterError, never a silent "".
+    """PROPERTY: containment; outside refs refused"""
     import live_adapters as _la
     from live_adapters import _read_text, AdapterError
     outside = tmp_path / "evil.txt"
@@ -330,6 +346,7 @@ def test_read_refused_still_logs_usage(tmp_path):
     # investigation): when _read_text refuses the raw ref, the provider
     # call already happened — the usage log must keep its one-line-per-
     # call promise (status "read_refused"), never silently understate.
+    """PROPERTY: refused reads still logged; one-line-per-call promise"""
     from live_adapters import DeepSeekDirectAdapter, AdapterError
     import json as _json
     log = tmp_path / "usage.jsonl"
@@ -370,6 +387,7 @@ def _seed_raw(d, n, size=100, mtime_step=10):
 
 
 def test_prune_raw_dir_enforces_file_cap(tmp_path, monkeypatch):
+    """PROPERTY: oldest-first pruning enforces the file cap"""
     import live_adapters
     d = tmp_path / "raw"
     d.mkdir()
@@ -383,6 +401,7 @@ def test_prune_raw_dir_enforces_file_cap(tmp_path, monkeypatch):
 
 
 def test_prune_raw_dir_enforces_byte_cap(tmp_path, monkeypatch):
+    """PROPERTY: oldest-first pruning enforces the byte cap"""
     import live_adapters
     d = tmp_path / "raw"
     d.mkdir()
@@ -395,6 +414,7 @@ def test_prune_raw_dir_enforces_byte_cap(tmp_path, monkeypatch):
 
 
 def test_prune_raw_dir_noop_under_caps(tmp_path):
+    """PROPERTY: under caps nothing pruned"""
     d = tmp_path / "raw"
     d.mkdir()
     _seed_raw(d, 3)
@@ -403,6 +423,7 @@ def test_prune_raw_dir_noop_under_caps(tmp_path):
 
 
 def test_prune_raw_dir_missing_dir_is_noop(tmp_path):
+    """CHANGE-DETECTION: pins missing-dir edge"""
     assert _prune_raw_dir(tmp_path / "nope") == 0
 
 
@@ -413,6 +434,7 @@ def test_prune_raw_dir_missing_dir_is_noop(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_t1_prompt_instructs_integration():
+    """MIXED: integration instruction is the fix; exact strings are pins"""
     p = _build_prompt(_env(tier=1, kit_ref="kit-1",
                            context_scope={"item": {"goal_n": 1},
                                           "t3_artifact_texts": {"u1": "evidence text"}}))
@@ -423,12 +445,14 @@ def test_t1_prompt_instructs_integration():
 
 
 def test_t3_prompt_keeps_generic_requirement():
+    """MIXED: generic requirement kept is a regression property; exact strings are pins"""
     p = _build_prompt(_env(tier=3))
     assert "tier-1 integration" not in p
     assert "Stay within the assignment above" in p
 
 
 def test_t1_prompt_carries_evidence():
+    """PROPERTY: evidence carried into the prompt"""
     p = _build_prompt(_env(tier=1, kit_ref="kit-1",
                            context_scope={"item": {"goal_n": 1},
                                           "t3_artifact_texts": {"u1": "evidence text"}}))

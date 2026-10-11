@@ -49,6 +49,7 @@ def _run(capsys, argv):
 # -- Goal 1: CLI skeleton ---------------------------------------------
 
 def test_help_exits_0_shows_flags(capsys):
+    """CHANGE-DETECTION: pins help flag list"""
     code, out = _run(capsys, ["--help"])
     assert code == 0
     for flag in ("--dry-run", "--shadow", "--live", "--provider",
@@ -57,27 +58,32 @@ def test_help_exits_0_shows_flags(capsys):
 
 
 def test_no_mode_exits_2(capsys):
+    """CHANGE-DETECTION: pins exit code"""
     code, out = _run(capsys, [REAL_WO])
     assert code == 2
 
 
 def test_two_modes_exits_2(capsys):
+    """CHANGE-DETECTION: pins exit code"""
     code, out = _run(capsys, ["--dry-run", "--live", REAL_WO])
     assert code == 2
 
 
 def test_bad_timeout_exits_2(capsys):
+    """CHANGE-DETECTION: pins exit code"""
     code, out = _run(capsys, ["--dry-run", "--timeout-secs", "0", REAL_WO])
     assert code == 2
 
 
 def test_missing_file_exits_1(capsys):
+    """CHANGE-DETECTION: pins exit code and message"""
     assert driver.main(["--dry-run", "/no/such/wo.txt"]) == 1
     out = capsys.readouterr()
     assert "not found" in out.err
 
 
 def test_main_entrypoint_exists():
+    """CHANGE-DETECTION: pins exit-code constants"""
     assert callable(driver.main)
     assert driver.EXIT_OK == 0
     assert driver.EXIT_RUN_FAILED == 1
@@ -87,6 +93,7 @@ def test_main_entrypoint_exists():
 # -- Goal 2: dry-run path ---------------------------------------------
 
 def test_malformed_wo_exits_1(tmp_path, capsys):
+    """CHANGE-DETECTION: pins malformed exit"""
     bad = _write(tmp_path, "this is not a work order\n")
     assert driver.main(["--dry-run", bad]) == 1
     out = capsys.readouterr()
@@ -94,6 +101,7 @@ def test_malformed_wo_exits_1(tmp_path, capsys):
 
 
 def test_dryrun_sample_exits_0(tmp_path, capsys):
+    """CHANGE-DETECTION: pins dry-run output lines"""
     wo = _write(tmp_path, SAMPLE_WO)
     assert driver.main(["--dry-run", wo]) == 0
     out, _ = capsys.readouterr()
@@ -103,6 +111,7 @@ def test_dryrun_sample_exits_0(tmp_path, capsys):
 
 
 def test_dryrun_tier_counts(tmp_path):
+    """CHANGE-DETECTION: pins sample work-order partition counts"""
     wo = _write(tmp_path, SAMPLE_WO)
     raw = open(wo, "rb").read()
     plan = driver.plan_dry_run(raw.decode(), hashlib.sha256(raw).hexdigest(),
@@ -116,6 +125,7 @@ def test_dryrun_tier_counts(tmp_path):
 
 
 def test_dryrun_prints_wo_sha(tmp_path, capsys):
+    """CHANGE-DETECTION: pins sha printing"""
     wo = _write(tmp_path, SAMPLE_WO)
     raw = open(wo, "rb").read()
     expect = hashlib.sha256(raw).hexdigest()
@@ -125,6 +135,7 @@ def test_dryrun_prints_wo_sha(tmp_path, capsys):
 
 
 def test_dryrun_plan_deterministic(tmp_path):
+    """PROPERTY: dry-run plan deterministic"""
     wo = _write(tmp_path, SAMPLE_WO)
     raw = open(wo, "rb").read()
     sha = hashlib.sha256(raw).hexdigest()
@@ -136,6 +147,7 @@ def test_dryrun_plan_deterministic(tmp_path):
 
 
 def test_dryrun_reservations_synthetic(tmp_path):
+    """PROPERTY: dry-run never spends; synthetic reservations only"""
     wo = _write(tmp_path, SAMPLE_WO)
     raw = open(wo, "rb").read()
     plan = driver.plan_dry_run(raw.decode(), hashlib.sha256(raw).hexdigest(),
@@ -147,6 +159,7 @@ def test_dryrun_reservations_synthetic(tmp_path):
 
 
 def test_provider_override_applies(tmp_path, capsys):
+    """CHANGE-DETECTION: pins provider override output"""
     wo = _write(tmp_path, SAMPLE_WO)
     assert driver.main(["--dry-run", "--provider", "acme", wo]) == 0
     out, _ = capsys.readouterr()
@@ -154,6 +167,7 @@ def test_provider_override_applies(tmp_path, capsys):
 
 
 def test_runnable_t0_is_subset(tmp_path):
+    """PROPERTY: runnable is a subset of allocated; T3 dispatchable at t=0"""
     wo = _write(tmp_path, SAMPLE_WO)
     raw = open(wo, "rb").read()
     plan = driver.plan_dry_run(raw.decode(), hashlib.sha256(raw).hexdigest(),
@@ -166,6 +180,7 @@ def test_runnable_t0_is_subset(tmp_path):
 
 
 def test_dryrun_real_workorder_exits_0(capsys):
+    """CHANGE-DETECTION: pins real work-order shape"""
     assert driver.main(["--dry-run", REAL_WO]) == 0
     out, _ = capsys.readouterr()
     assert "tier 3 units: 1" in out
@@ -177,6 +192,7 @@ def test_dryrun_real_workorder_exits_0(capsys):
 def test_shadow_stub_exits_1(tmp_path, capsys, monkeypatch):
     # Goal 6 (integration lane) superseded the lane-A stub: --shadow now
     # runs the full fake-adapter dispatch loop and exits 0.
+    """CHANGE-DETECTION: pins shadow loop behavior"""
     monkeypatch.chdir(tmp_path)
     rc = driver.main(["--shadow", REAL_WO, "--run-dir",
                       str(tmp_path / "runs")])
@@ -187,6 +203,7 @@ def test_shadow_stub_exits_1(tmp_path, capsys, monkeypatch):
 
 def test_live_stub_exits_1(capsys):
     # Goal 6: --live with no injected adapter is a plain error, exit 1.
+    """CHANGE-DETECTION: pins live no-adapter error"""
     assert driver.main(["--live", REAL_WO]) == 1
     out = capsys.readouterr()
     assert "adapter" in out.err

@@ -72,6 +72,7 @@ def _run(tmp_path, monkeypatch, tamper_snapshot):
 
 
 def test_drifted_run_fails_and_seals(tmp_path, monkeypatch):
+    """PROPERTY: non-empty drift fails the run; sealed; materialization blocked"""
     rc, receipt, report, rdir = _run(tmp_path, monkeypatch, True)
     assert rc == 1
     assert receipt["code_ref_drifted"] is True
@@ -86,6 +87,7 @@ def test_drifted_run_fails_and_seals(tmp_path, monkeypatch):
 
 
 def test_clean_run_stays_green(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: control pin"""
     rc, receipt, report, rdir = _run(tmp_path, monkeypatch, False)
     assert rc == 0
     assert receipt["code_ref_drifted"] is False
@@ -95,7 +97,9 @@ def test_clean_run_stays_green(tmp_path, monkeypatch):
 
 
 def test_receipt_defaults_drifted_false():
-    """_build_run_receipt without the new kwarg seals drifted=False
+    """CHANGE-DETECTION: pins backward compatibility
+
+_build_run_receipt without the new kwarg seals drifted=False
     (backward compatible for older callers)."""
     r = driver._build_run_receipt(
         run_id="r", work_order_id="w", work_order_sha256="s",
@@ -107,7 +111,9 @@ def test_receipt_defaults_drifted_false():
 
 
 def test_drift_none_is_not_drift():
-    """code_ref_drift None (honest unknown, different tree) must not
+    """PROPERTY: None and empty are not drift; only a non-empty list fails
+
+code_ref_drift None (honest unknown, different tree) must not
     count as drifted -- only a non-empty list fails the run."""
     assert bool(({}).get("code_ref_drift")) is False
     assert bool({"code_ref_drift": None}.get("code_ref_drift")) is False

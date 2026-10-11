@@ -42,6 +42,7 @@ def _fake_tree(tmp_path):
 
 
 def test_c17_code_ref_covers_compute_files(tmp_path):
+    """MIXED: behavior-determining files all hashed is a property; exact rel names and kind are pins"""
     cdir, pdir = _fake_tree(tmp_path)
     rels = [r for r, _ in _code_ref_files(pdir)]
     assert "pipeline/a.py" in rels
@@ -65,7 +66,9 @@ def test_c17_code_ref_covers_compute_files(tmp_path):
 
 
 def test_c17_measurer_inside_measured_set():
-    """pipeline/driver.py (which contains _pipeline_code_ref) is itself
+    """PROPERTY: the measurer is measured
+
+pipeline/driver.py (which contains _pipeline_code_ref) is itself
     hashed: the measurer is measured. For clean trees the trust root is
     the git commit (identity_basis=git)."""
     pdir = Path(driver.__file__).resolve().parent
@@ -78,6 +81,7 @@ def test_c17_measurer_inside_measured_set():
 
 
 def test_c17_runtime_config_recorded(tmp_path, monkeypatch):
+    """MIXED: config recorded not hashed is a property; exact keys are pins"""
     _cdir, pdir = _fake_tree(tmp_path)
     monkeypatch.delenv("PIPELINE_SEAL_KEY", raising=False)
     ref = _pipeline_code_ref(pdir, adapter="MOD:CLS", provider="deepseek")
@@ -105,6 +109,7 @@ def test_c17_identity_basis_git_vs_tree(tmp_path):
     # no longer granted for any clean tree -- a commit is mintable by
     # anyone with commit access. A clean-but-unpinned-unsigned tree
     # falls back to "tree" with the honest rejection label.
+    """MIXED: honest trust-root labeling is a property; exact labels are pins"""
     cdir, pdir = _fake_tree(tmp_path)
     _git(cdir, "init", "-q")
     _git(cdir, "add", "-A")
@@ -123,7 +128,9 @@ def test_c17_identity_basis_git_vs_tree(tmp_path):
 
 
 def test_c17_receipt_carries_expanded_ref(tmp_path, monkeypatch):
-    """A live driver run seals the expanded code ref into the receipt."""
+    """MIXED: receipt sealing the expanded ref is a property; exact keys are pins
+
+A live driver run seals the expanded code ref into the receipt."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PIPELINE_SEAL_KEY", raising=False)
     wo = tmp_path / "wo.txt"

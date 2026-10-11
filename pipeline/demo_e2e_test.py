@@ -85,6 +85,7 @@ def _envelope(assignment_id: str, tier: int, context_scope: dict,
 
 def test_e2e_synthetic_workorder_three_tiers(tmp_path):
     # ---- 1. parse ------------------------------------------------------
+    """CHANGE-DETECTION: end-to-end acceptance pin; pins exact partition and schedule outcomes"""
     pw, errors = parse_workorder(WORK_ORDER_TEXT, created_by="demo")
     assert pw is not None, f"parse failed: {errors}"
     assert errors == []

@@ -212,7 +212,7 @@ def _run_comp_wo(tmp_path, monkeypatch, beta_src):
 
 def test_c15_composition_fail_gates_materialize(tmp_path, monkeypatch):
     # MIXED: gate semantics (PROPERTY); exact message string + copied==[] pins (CHANGE-DETECTION)
-    """PROPERTY: composition fail gates materialization
+    """MIXED: composition fail gates materialization; exact message + copied==[] are pins
 
 Drift (beta imports helper_b, undefined anywhere): the receipt
     seals composition_gate=fail AND the broken app does not
@@ -229,7 +229,7 @@ Drift (beta imports helper_b, undefined anywhere): the receipt
 
 def test_c15_composition_pass_materializes(tmp_path, monkeypatch):
     # MIXED: gate open (PROPERTY); len(copied)==3 pin (CHANGE-DETECTION)
-    """CHANGE-DETECTION: control pin
+    """MIXED: control pin; gate-open semantics are the property, exact copied==3 is the pin
 
 Control: no drift -> gate open -> materialize proceeds."""
     rc, receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_GOOD_PY)

@@ -109,6 +109,7 @@ def _fake_dispatch():
 # ---------------------------------------------------------------------------
 
 def test_shadow_3goal_3_receipts(tmp_path):
+    """MIXED: every dispatch sealed and verified is a property; exact schema string is a pin"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     assert len(sched) == 3
@@ -129,6 +130,7 @@ def test_shadow_3goal_3_receipts(tmp_path):
 
 def test_live_fake_adapter_3_receipts(tmp_path):
     # Live mode with an injected (fake) adapter: same sealed receipts.
+    """MIXED: sealed receipts in live mode is a property; exact schema string is a pin"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     records = dispatch_plan(sched, None, FakeAdapter(), tmp_path / "run",
@@ -141,6 +143,7 @@ def test_live_fake_adapter_3_receipts(tmp_path):
 
 
 def test_would_dispatch_log_written(tmp_path):
+    """MIXED: live never writing would-dispatch log is a property; log rows are pins"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     dispatch_plan(sched, None, None, tmp_path / "run", mode="shadow",
@@ -162,6 +165,7 @@ def test_would_dispatch_log_written(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_dry_run_refuses_dispatch(tmp_path):
+    """PROPERTY: dry-run never dispatches"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     with pytest.raises(DispatchError):
@@ -172,6 +176,7 @@ def test_dry_run_refuses_dispatch(tmp_path):
 
 
 def test_live_needs_adapter(tmp_path):
+    """PROPERTY: live without adapter refused"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     with pytest.raises(DispatchError):
@@ -180,6 +185,7 @@ def test_live_needs_adapter(tmp_path):
 
 
 def test_unknown_mode_rejected(tmp_path):
+    """PROPERTY: unknown mode rejected"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     with pytest.raises(DispatchError):
@@ -188,6 +194,7 @@ def test_unknown_mode_rejected(tmp_path):
 
 
 def test_dispatch_order_kept(tmp_path):
+    """CHANGE-DETECTION: pins dispatch order"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     records = dispatch_plan(sched, None, None, tmp_path / "run",
@@ -201,6 +208,7 @@ def test_dispatch_order_kept(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_artifact_dir_per_task(tmp_path):
+    """MIXED: receipt binding artifact hash is a property; layout is a pin"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     records = dispatch_plan(sched, None, None, tmp_path / "run",
@@ -218,6 +226,7 @@ def test_artifact_dir_per_task(tmp_path):
 
 
 def test_fake_adapter_synth_text(tmp_path):
+    """CHANGE-DETECTION: pins synthetic adapter text"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     adapter = FakeAdapter()
@@ -236,6 +245,7 @@ def test_fake_adapter_synth_text(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_reject_mode_fails_attempt(tmp_path):
+    """MIXED: failures becoming failed attempts not exceptions is a property; reason prefix and violations are pins"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     records = dispatch_plan(sched, None, FakeAdapter(behavior="reject"),
@@ -248,6 +258,7 @@ def test_reject_mode_fails_attempt(tmp_path):
 
 
 def test_raise_mode_fails_attempt(tmp_path):
+    """MIXED: exceptions becoming failed attempts is a property; reason prefix is a pin"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     records = dispatch_plan(sched, None, FakeAdapter(behavior="raise"),
@@ -259,6 +270,7 @@ def test_raise_mode_fails_attempt(tmp_path):
 
 
 def test_fake_adapter_bad_behavior(tmp_path):
+    """CHANGE-DETECTION: pins constructor validation"""
     with pytest.raises(DispatchError):
         FakeAdapter(behavior="chaos")
 
@@ -268,6 +280,7 @@ def test_fake_adapter_bad_behavior(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_t2_gets_t3_results(tmp_path):
+    """MIXED: T3 results flowing into T2 is a property; context key is a pin"""
     prep = _prepare(WO_2GOAL_DEP, tmp_path)
     allocs = prep["allocs"]
     t3 = [a for a in allocs if a["tier"] == 3]
@@ -317,6 +330,7 @@ def test_t2_gets_t3_results(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_envelopes_callable_used(tmp_path):
+    """CHANGE-DETECTION: pins envelope plumbing"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     seen = []
@@ -333,6 +347,7 @@ def test_envelopes_callable_used(tmp_path):
 
 
 def test_envelopes_missing_task_rejected(tmp_path):
+    """PROPERTY: missing envelope rejected"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     with pytest.raises(DispatchError):
@@ -341,6 +356,7 @@ def test_envelopes_missing_task_rejected(tmp_path):
 
 
 def test_bad_tier_rejected(tmp_path):
+    """PROPERTY: tier contract enforced"""
     alloc = {"task_id": "task-bad", "tier": 4, "unit_ref": "u4",
              "assignment": {"tier": 4}}
     with pytest.raises(DispatchError):
@@ -357,6 +373,7 @@ def test_envelope_build_fail_closed(tmp_path):
     # T2 bundle whose t3_result_refs are unsatisfiable: t2_envelope would
     # drop the ref, so build_envelope succeeds; verify the fail-closed path
     # instead with a bundle that has no bundle_id-compatible context.
+    """PROPERTY: malformed bundle fails closed"""
     prep = _prepare(WO_2GOAL_DEP, tmp_path)
     t2 = [a for a in prep["allocs"] if a["tier"] == 2][0]
     bad = dict(t2)
@@ -370,6 +387,7 @@ def test_envelope_build_fail_closed(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_now_fn_deterministic(tmp_path):
+    """PROPERTY: receipts deterministic under a fixed clock"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     stamp = "2026-10-09T12:00:00+00:00"
@@ -387,12 +405,14 @@ def test_now_fn_deterministic(tmp_path):
 
 
 def test_empty_schedule_returns_empty(tmp_path):
+    """PROPERTY: vacuous dispatch is a no-op"""
     records = dispatch_plan([], None, None, tmp_path / "run", mode="shadow",
                             dispatch_client=_fake_dispatch())
     assert records == []
 
 
 def test_run_dir_required(tmp_path):
+    """PROPERTY: fail-closed without run dir"""
     prep = _prepare(WO_3GOAL, tmp_path)
     sched = schedule_order(prep["allocs"], {})
     with pytest.raises(DispatchError):

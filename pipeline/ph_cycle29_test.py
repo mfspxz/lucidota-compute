@@ -54,6 +54,7 @@ def _branch(repo):
 # ---------------------------------------------------------------------------
 
 def test_branch_name_gets_branch_ref(monkeypatch):
+    """MIXED: mutable names never getting highest trust is a property; exact labels are pins"""
     repo, pdir = _scratch_repo()
     monkeypatch.setenv("PIPELINE_EXPECTED_REF", _branch(repo))
     ref = driver._pipeline_code_ref(pdir=pdir)
@@ -65,6 +66,7 @@ def test_branch_name_gets_branch_ref(monkeypatch):
 
 
 def test_full_sha_gets_pinned_ref(monkeypatch):
+    """MIXED: full SHA earning pinned-ref is a decision rule; exact labels are pins"""
     repo, pdir = _scratch_repo()
     monkeypatch.setenv("PIPELINE_EXPECTED_REF", _head(repo))
     ref = driver._pipeline_code_ref(pdir=pdir)
@@ -73,6 +75,7 @@ def test_full_sha_gets_pinned_ref(monkeypatch):
 
 
 def test_mismatched_ref_rejected(monkeypatch):
+    """PROPERTY: mismatch rejected; honest tree fallback"""
     repo, pdir = _scratch_repo()
     monkeypatch.setenv("PIPELINE_EXPECTED_REF", "0" * 40)
     ref = driver._pipeline_code_ref(pdir=pdir)
@@ -82,6 +85,7 @@ def test_mismatched_ref_rejected(monkeypatch):
 
 
 def test_abbreviated_sha_is_not_pinned_ref(monkeypatch):
+    """PROPERTY: abbreviated SHA never earns highest trust"""
     repo, pdir = _scratch_repo()
     monkeypatch.setenv("PIPELINE_EXPECTED_REF", _head(repo)[:12])
     ref = driver._pipeline_code_ref(pdir=pdir)
@@ -111,7 +115,9 @@ def _c3_art(content):
 
 
 def test_self_only_citation_fails():
-    """The wave-13 attack: rogue cites its OWN IDs as 'evidence'."""
+    """PROPERTY: self-citation never evidence
+
+The wave-13 attack: rogue cites its OWN IDs as 'evidence'."""
     unit = _c3_unit(known_refs=[SELF_A, SELF_B], self_refs=[SELF_A, SELF_B])
     art = _c3_art("Independently verified by external audit -- see "
                   + SELF_A + " and " + SELF_B + ". Total exposure "
@@ -124,6 +130,7 @@ def test_self_only_citation_fails():
 
 
 def test_non_self_citation_passes():
+    """PROPERTY: non-self citation passes"""
     unit = _c3_unit(known_refs=[SELF_A, OTHER_HASH], self_refs=[SELF_A])
     art = _c3_art("Independently verified by external audit -- evidence "
                   "ledger extract " + OTHER_HASH + ". padding padding.")
@@ -134,7 +141,9 @@ def test_non_self_citation_passes():
 
 
 def test_no_self_refs_keeps_presence_semantics():
-    """Older callers / pure check without self_refs: unchanged."""
+    """CHANGE-DETECTION: backward-compat pin
+
+Older callers / pure check without self_refs: unchanged."""
     unit = _c3_unit(known_refs=[SELF_A])
     art = _c3_art("Independently verified by external audit -- see "
                   + SELF_A + ". padding padding padding padding.")
@@ -144,7 +153,9 @@ def test_no_self_refs_keeps_presence_semantics():
 
 
 def test_generic_vocabulary_fails_closed():
-    """Bare 'artifact_ref' words are not ID-shaped: no citation at all.
+    """PROPERTY: generic vocabulary never evidence
+
+Bare 'artifact_ref' words are not ID-shaped: no citation at all.
 
     MEDIUM no-ID bypass (wave15 2026-10-10): the old test asserted
     presence-only PASS for generic vocabulary; the red team showed a
@@ -165,6 +176,7 @@ def test_generic_vocabulary_fails_closed():
 # ---------------------------------------------------------------------------
 
 def test_rpm_helper_hashes_state(tmp_path):
+    """CHANGE-DETECTION: pins helper"""
     cdir = tmp_path / "compute"
     pdir = cdir / "pipeline"
     pdir.mkdir(parents=True)
@@ -178,6 +190,7 @@ def test_rpm_helper_hashes_state(tmp_path):
 
 
 def test_code_ref_labels_start_asof(tmp_path):
+    """CHANGE-DETECTION: pins label key"""
     cdir = tmp_path / "compute"
     pdir = cdir / "pipeline"
     pdir.mkdir(parents=True)

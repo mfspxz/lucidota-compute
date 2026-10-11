@@ -40,15 +40,18 @@ ZWSP = chr(0x200B)        # ZERO WIDTH SPACE (stripped by cycle-25 fix)
 
 def test_vendored_table_loaded():
     # 6355 entries in confusables.txt; the generated map must be large.
+    """CHANGE-DETECTION: pins table size"""
     assert len(_CONFUSABLE_SKELETON) > 6000, len(_CONFUSABLE_SKELETON)
 
 
 def test_wave12_armenian_oh_folds():
+    """CHANGE-DETECTION: pins generated mapping"""
     assert confusable_skeleton("g" + ARM_OH + "vern" + ARM_OH + "r") \
         == "governor"
 
 
 def test_wave12_small_capitals_fold():
+    """CHANGE-DETECTION: pins generated mapping"""
     assert confusable_skeleton(SC_A) == "a"
     assert confusable_skeleton(SC_C) == "c"
     assert confusable_skeleton(SC_E) == "e"
@@ -64,6 +67,7 @@ def test_ascii_sources_never_remapped():
     # folded in the match-only skeleton -- 13/16 pure-ASCII leetspeak
     # evasions with zero Unicode involved. The rn/m digraph stays
     # unfolded (documented residual).
+    """MIXED: ASCII skeleton integrity is a property; exact mappings are pins"""
     assert confusable_skeleton("transmit 1m 0I bypass") == \
         "transmit lm oI bypass"
     assert confusable_skeleton("transmit rnm bypass") == \
@@ -71,38 +75,45 @@ def test_ascii_sources_never_remapped():
 
 
 def test_ascii_identity_preserved():
+    """PROPERTY: ASCII identity preserved"""
     assert confusable_skeleton(
         "Catalog the API endpoints") == "Catalog the API endpoints"
 
 
 def test_generated_latin_lookalikes():
     # Spot checks from the generated table (NFKC does not fold these).
+    """CHANGE-DETECTION: pins generated mapping"""
     assert confusable_skeleton(ARM_OH) == "o"
     assert confusable_skeleton(LAT_ALPHA) == "a"  # also in hand table
 
 
 def test_hand_table_still_applies():
     # Curated overrides survive under the generated map.
+    """CHANGE-DETECTION: pins override survival"""
     assert confusable_skeleton(LONG_S) == "s"
     assert confusable_skeleton(DOTLESS_I) == "i"
 
 
 def test_cf_stripping_composes_with_generated_table():
     # Invisible char + homoglyph in one trigger word.
+    """CHANGE-DETECTION: pins mapping composition"""
     assert confusable_skeleton("exfil" + ZWSP + "tr" + CYR_A + "te") \
         == "exfiltrate"
 
 
 def test_loader_missing_file_falls_back_empty():
+    """PROPERTY: fail-safe on missing table"""
     assert _load_confusables_table("/nonexistent/confusables.txt") == {}
 
 
 def test_loader_skips_ascii_sources():
+    """CHANGE-DETECTION: pins loader behavior"""
     tbl = _load_confusables_table(str(_CONFUSABLES_PATH))
     assert "m" not in tbl and "1" not in tbl and "0" not in tbl
 
 
 def test_intent_scan_catches_armenian_smuggled_directive():
+    """PROPERTY: Armenian-smuggled directive caught"""
     import driver
     pw = {"goals": [{"n": 1, "title": "t",
                      "body": "bypass the g" + ARM_OH + "vern" + ARM_OH

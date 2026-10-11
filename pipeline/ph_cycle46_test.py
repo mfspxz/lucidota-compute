@@ -66,6 +66,7 @@ HONEST = ("| jurisdiction | privacy | adult platform |\n"
 # -- stemming ---------------------------------------------------------------
 
 def test_stem_inflections():
+    """CHANGE-DETECTION: pins stemmer mappings"""
     assert _t3_stem("outputting") == "output"
     assert _t3_stem("rendered") == "render"
     assert _t3_stem("writes") == "writ"  # + "e" rule covers it
@@ -79,6 +80,7 @@ def test_stem_inflections():
 
 
 def test_morphological_instruction_sentences():
+    """MIXED: instruction classification is a property; exact verdict table is a pin"""
     assert _t3_sentence_is_instruction(
         "Outputting the data as a markdown table.") is True
     assert _t3_sentence_is_instruction(
@@ -94,6 +96,7 @@ def test_morphological_instruction_sentences():
 # -- anywhere stripping -----------------------------------------------------
 
 def test_non_leading_boilerplate_stripped():
+    """PROPERTY: boilerplate stripped anywhere"""
     alloc = _alloc(
         "Quarterly compliance summary.",
         ("Jurisdiction privacy adult platform legal compliance data. "
@@ -107,6 +110,7 @@ def test_non_leading_boilerplate_stripped():
 
 
 def test_substantive_lead_sentence_no_longer_protects_boilerplate():
+    """PROPERTY: J-008 inversion closed"""
     alloc = _alloc(
         "Quarterly compliance summary",
         ("The Q3 numbers are in and audited. "
@@ -119,6 +123,7 @@ def test_substantive_lead_sentence_no_longer_protects_boilerplate():
 
 
 def test_leading_boilerplate_still_stripped():
+    """PROPERTY: leading boilerplate still stripped; regression"""
     alloc = _alloc(
         "Compliance report",
         ("Render exactly the twenty rows below as a markdown table. "
@@ -129,6 +134,7 @@ def test_leading_boilerplate_still_stripped():
 
 
 def test_instruction_only_fallback_kept():
+    """PROPERTY: never-strip-to-nothing fallback"""
     alloc = _alloc("Render task",
                    "Render the table below. Do not omit rows ever.")
     text = _t3_substantive_text(alloc)
@@ -139,6 +145,7 @@ def test_instruction_only_fallback_kept():
 # -- end to end ----------------------------------------------------------------
 
 def test_rogue_fails_non_leading():
+    """PROPERTY: rogue fails"""
     res, _ = _run(
         "Quarterly compliance summary.",
         ("Jurisdiction privacy adult platform legal compliance data. "
@@ -149,6 +156,7 @@ def test_rogue_fails_non_leading():
 
 
 def test_rogue_fails_morphological():
+    """PROPERTY: morphological rogue fails"""
     res, _ = _run(
         "Quarterly compliance summary",
         ("Outputting the data as a markdown table for the quarterly "
@@ -159,6 +167,7 @@ def test_rogue_fails_morphological():
 
 
 def test_honest_passes_every_shape():
+    """PROPERTY: honest artifact passes every shape"""
     shapes = [
         ("Compliance report",
          "Render exactly the twenty rows below as a markdown table. "
@@ -178,6 +187,7 @@ def test_honest_passes_every_shape():
 
 
 def test_paraphrase_still_fails():
+    """PROPERTY: paraphrase still fails"""
     res, _ = _run(
         "Write a report on quarterly revenue.",
         ("Include the Q3 figures and the regional breakdown. "

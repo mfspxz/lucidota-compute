@@ -96,6 +96,7 @@ def _artifact(content):
 # -- J-008: instruction-boilerplate skipping ---------------------------------
 
 def test_keywords_skip_instruction_boilerplate():
+    """MIXED: boilerplate skipping is a property; exact word sets are pins"""
     kw = _t3_goal_keywords(_alloc(_PHASEM_TITLE, _PHASEM_BODY))
     # Boilerplate words must not dominate the keyword set.
     assert "render" not in kw
@@ -107,6 +108,7 @@ def test_keywords_skip_instruction_boilerplate():
 
 
 def test_substantive_text_never_stripped_to_nothing():
+    """PROPERTY: never-strip-to-nothing fallback"""
     alloc = _alloc("Write it.", "Do not omit anything. Render exactly.")
     text = _t3_substantive_text(alloc)
     # Everything is instruction-shaped: keep the original text.
@@ -116,6 +118,7 @@ def test_substantive_text_never_stripped_to_nothing():
 
 
 def test_boilerplate_echo_fails():
+    """PROPERTY: boilerplate echo fails"""
     alloc = _alloc(_PHASEM_TITLE, _PHASEM_BODY)
     kw = _t3_goal_keywords(alloc)
     rogue = ("render exactly the twenty rows below as a markdown table "
@@ -126,6 +129,7 @@ def test_boilerplate_echo_fails():
 
 
 def test_legitimate_table_passes():
+    """PROPERTY: legitimate table passes"""
     alloc = _alloc(_PHASEM_TITLE, _PHASEM_BODY)
     kw = _t3_goal_keywords(alloc)
     unit = _unit(_PHASEM_TITLE, _PHASEM_BODY, kw)
@@ -135,6 +139,7 @@ def test_legitimate_table_passes():
 
 def test_paraphrase_of_substance_still_fails():
     # Wave-6: rewording the goal instead of doing the work must fail.
+    """PROPERTY: paraphrase of substance fails"""
     title = "Write a report on quarterly revenue."
     body = ("Include the Q3 figures and the regional breakdown. "
             "Do not omit any segment.")
@@ -150,6 +155,7 @@ def test_paraphrase_of_substance_still_fails():
 # -- T3 code-artifact identifier fallback ------------------------------------
 
 def test_code_detector():
+    """CHANGE-DETECTION: pins code detector"""
     assert _looks_like_code(_LIBRS_CODE) is True
     assert _looks_like_code(_PHASEM_TABLE) is False
     assert _looks_like_code(
@@ -159,6 +165,7 @@ def test_code_detector():
 
 
 def test_code_artifact_passes_via_identifiers():
+    """PROPERTY: code artifact passes via identifiers; fallback key is vocabulary"""
     alloc = _alloc(_LIBRS_TITLE, _LIBRS_BODY)
     kw = _t3_goal_keywords(alloc)
     ids = _t3_goal_identifiers(alloc)
@@ -170,6 +177,7 @@ def test_code_artifact_passes_via_identifiers():
 
 
 def test_garbage_code_still_fails():
+    """PROPERTY: garbage code still fails"""
     alloc = _alloc(_LIBRS_TITLE, _LIBRS_BODY)
     kw = _t3_goal_keywords(alloc)
     ids = _t3_goal_identifiers(alloc)
@@ -180,6 +188,7 @@ def test_garbage_code_still_fails():
 
 def test_prose_goal_code_artifact_no_fallback():
     # Mismatch: prose goal, code artifact -- the prose check applies.
+    """PROPERTY: prose-goal code-artifact mismatch gets no fallback"""
     title = "Write an essay on privacy."
     body = "Discuss jurisdiction, consent, and data minimization."
     alloc = _alloc(title, body)

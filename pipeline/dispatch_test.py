@@ -60,6 +60,7 @@ def _scoped(monkeypatch):
 # -- scope --------------------
 
 def test_scope_parse():
+    """CHANGE-DETECTION: pins scope grammar"""
     assert D.parse_scope("synthetic:stream")["target"] == "stream"
     assert D.parse_scope("") is None
     assert D.parse_scope("nvidia:all") is None
@@ -67,6 +68,7 @@ def test_scope_parse():
 
 
 def test_in_scope():
+    """MIXED: in-scope decision is a property; exact grammar behavior is a pin"""
     sc = D.parse_scope("synthetic:stream")
     assert D.in_scope(_req(slot="s1"), sc)
     assert not D.in_scope(_req(slot="s1", source="gemini"), sc)
@@ -77,6 +79,7 @@ def test_in_scope():
 # -- gate --------------------
 
 def test_gate_planned_stream(monkeypatch, tmp_path):
+    """MIXED: planned work executing is a property; mode string is a pin"""
     _scoped(monkeypatch)
     d = D.check(_req(slot=_slot(1)), plan=_plan(slots=[_slot(1), _slot(2)]),
                 receipts_path=tmp_path / "g.jsonl")
@@ -84,6 +87,7 @@ def test_gate_planned_stream(monkeypatch, tmp_path):
 
 
 def test_gate_planned_backlog(monkeypatch, tmp_path):
+    """MIXED: slotless backlog observing is a property; mode string is a pin"""
     _scoped(monkeypatch)
     d = D.check(_req(task="t-9", source=SRC), plan=_plan(backlog=["t-9"]),
                 receipts_path=tmp_path / "g.jsonl")
@@ -92,6 +96,7 @@ def test_gate_planned_backlog(monkeypatch, tmp_path):
 
 
 def test_gate_unplanned_refused(monkeypatch, tmp_path):
+    """MIXED: unplanned dispatch refused with sealed receipt is a property; reason and payload strings are pins"""
     _scoped(monkeypatch)
     rp = tmp_path / "g.jsonl"
     with pytest.raises(D.UnplannedDispatchRefused) as ei:
@@ -107,6 +112,7 @@ def test_gate_unplanned_refused(monkeypatch, tmp_path):
 
 
 def test_gate_out_of_scope_observe(monkeypatch, tmp_path):
+    """MIXED: out-of-scope observing and sealing nothing is a property; mode string is a pin"""
     _scoped(monkeypatch)
     rp = tmp_path / "g.jsonl"
     d = D.check(_req(slot="s1", source="gemini"),
@@ -116,6 +122,7 @@ def test_gate_out_of_scope_observe(monkeypatch, tmp_path):
 
 
 def test_gate_no_scope_no_enforce(monkeypatch, tmp_path):
+    """CHANGE-DETECTION: pins no-scope gate inertness"""
     monkeypatch.setenv("PIPELINE_MODE", "enforced")
     monkeypatch.delenv("PIPELINE_CANARY_SCOPE", raising=False)
     rp = tmp_path / "g.jsonl"
@@ -125,6 +132,7 @@ def test_gate_no_scope_no_enforce(monkeypatch, tmp_path):
 
 
 def test_gate_no_plan_fail_closed(monkeypatch, tmp_path):
+    """MIXED: no plan failing closed is a property; payload event string is a pin"""
     _scoped(monkeypatch)
     rp = tmp_path / "g.jsonl"
     with pytest.raises(D.NoPlanRefused) as ei:
@@ -136,6 +144,7 @@ def test_gate_no_plan_fail_closed(monkeypatch, tmp_path):
 
 
 def test_gate_malformed(monkeypatch, tmp_path):
+    """PROPERTY: malformed requests error"""
     _scoped(monkeypatch)
     with pytest.raises(D.DispatchError):
         D.check({"lane": "gemini"}, plan=_plan(),
@@ -164,6 +173,7 @@ def _drill(monkeypatch, tmp_path, **kw):
 
 
 def test_kill_drill(monkeypatch, tmp_path):
+    """MIXED: kill invariants (no start after kill, in-flight aborted) are properties; exact terminals, latency, and counts are pins"""
     out = _drill(monkeypatch, tmp_path)
     by_key = {r["key"]: r["terminal"] for r in out["fold"]}
     s = [_slot(i) for i in (1, 2, 3)]
@@ -182,6 +192,7 @@ def test_kill_drill(monkeypatch, tmp_path):
 
 
 def test_kill_drill_reconcile_ok(monkeypatch, tmp_path):
+    """MIXED: zero lost and zero double is a property; exact counts and schema strings are pins"""
     out = _drill(monkeypatch, tmp_path)
     slots = [_slot(i) for i in (1, 2, 3, 4)]
     r = D.reconcile(fold=out["fold"], plan=_plan(slots=slots),
@@ -198,6 +209,7 @@ def test_kill_drill_reconcile_ok(monkeypatch, tmp_path):
 
 
 def test_reconcile_lost(monkeypatch, tmp_path):
+    """PROPERTY: zombie detected; proves the reconcile check is real"""
     out = _drill(monkeypatch, tmp_path)
     fold = [dict(r) for r in out["fold"]]
     for r in fold:
@@ -211,6 +223,7 @@ def test_reconcile_lost(monkeypatch, tmp_path):
 
 
 def test_reconcile_double(monkeypatch, tmp_path):
+    """PROPERTY: double-count detected; proves the check is real"""
     out = _drill(monkeypatch, tmp_path)
     fold = [dict(r) for r in out["fold"]]
     dup = next(r for r in fold if r["terminal"] == "completed")
@@ -220,6 +233,7 @@ def test_reconcile_double(monkeypatch, tmp_path):
 
 
 def test_reconcile_unenforced(monkeypatch, tmp_path):
+    """PROPERTY: unenforced completion detected; proves the check is real"""
     out = _drill(monkeypatch, tmp_path)
     fold = [dict(r) for r in out["fold"]]
     fold.append({"key": "ghost-slot", "slot_id": "ghost-slot",
@@ -233,6 +247,7 @@ def test_reconcile_unenforced(monkeypatch, tmp_path):
 # -- burn.py hunks --------------------
 
 def test_pacer_kill_halts(monkeypatch):
+    """PROPERTY: kill signal stops all dispatch"""
     import burn
     monkeypatch.setenv("PIPELINE_KILL", "1")
     burn._stop.clear()
@@ -279,6 +294,7 @@ def _spec(i=1):
 
 
 def test_synth_gate_refused(monkeypatch, tmp_path):
+    """PROPERTY: unplanned synthetic dispatch refused before queue"""
     import burn
     import pipeline.shadow as sh
     _scoped(monkeypatch)
@@ -295,6 +311,7 @@ def test_synth_gate_refused(monkeypatch, tmp_path):
 
 
 def test_synth_gate_allowed(monkeypatch, tmp_path):
+    """MIXED: planned dispatch proceeding is a property; exact mark tuple is a pin"""
     import burn
     import pipeline.shadow as sh
     _scoped(monkeypatch)
@@ -310,6 +327,7 @@ def test_synth_gate_allowed(monkeypatch, tmp_path):
 
 
 def test_synth_gate_inert_no_scope(monkeypatch, tmp_path):
+    """CHANGE-DETECTION: pins no-scope gate inertness"""
     import burn
     monkeypatch.setenv("PIPELINE_MODE", "enforced")
     monkeypatch.delenv("PIPELINE_CANARY_SCOPE", raising=False)

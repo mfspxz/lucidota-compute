@@ -89,12 +89,14 @@ def _nvidia_pool(guard):
 # ---------------------------------------------------------------------------
 
 def test_t3_check_dispatch_pass():
+    """MIXED: pass routing is a property; op string is a pin"""
     r = run_tier_check(3, _t3_unit(), _t3_artifact())
     assert isinstance(r, checks.CheckResult)
     assert r.passed is True and r.op == "t3-completion"
 
 
 def test_t3_check_dispatch_fail():
+    """PROPERTY: fail routing"""
     bad = dict(_t3_artifact())
     del bad["out"]
     r = run_tier_check(3, _t3_unit(), bad)
@@ -102,16 +104,19 @@ def test_t3_check_dispatch_fail():
 
 
 def test_t2_check_dispatch_pass():
+    """MIXED: pass routing is a property; op string is a pin"""
     r = run_tier_check(2, _t2_bundle(), _t2_artifacts())
     assert r.passed is True and r.op == "t2-consistency"
 
 
 def test_t1_check_dispatch_pass():
+    """MIXED: pass routing is a property; op string is a pin"""
     r = run_tier_check(1, _t1_kit(), {"content": "done"})
     assert r.passed is True and r.op == "t1-coherence"
 
 
 def test_bad_tier_rejected():
+    """PROPERTY: bad tier rejected"""
     with pytest.raises(ValueError):
         run_tier_check(4, {}, {})
 
@@ -121,35 +126,41 @@ def test_bad_tier_rejected():
 # ---------------------------------------------------------------------------
 
 def test_check_ref_terminal_both_outcomes():
+    """PROPERTY: pass and fail are terminal; absent is not"""
     assert check_ref_terminal("cr-1", {"cr-1": "pass"})
     assert check_ref_terminal("cr-2", {"cr-2": "fail"})
     assert not check_ref_terminal("cr-9", {})
 
 
 def test_t2_gated_until_members_terminal():
+    """PROPERTY: T2 gated until members terminal"""
     assert not t2_check_ready(_t2_bundle(), {})
     assert not t2_check_ready(_t2_bundle(), {"cr-i1": "pass"})
     assert t2_check_ready(_t2_bundle(), {"cr-i1": "pass", "cr-i2": "fail"})
 
 
 def test_t2_empty_refs_not_ready():
+    """PROPERTY: empty refs never ready"""
     b = dict(_t2_bundle())
     b["t3_result_refs"] = []
     assert not t2_check_ready(b, {})
 
 
 def test_t1_gated_until_t2_terminal():
+    """PROPERTY: T1 gated until T2 terminal"""
     assert not t1_check_ready(_t1_kit(), {})
     assert not t1_check_ready(_t1_kit(), {"c1": "pass"})
     assert t1_check_ready(_t1_kit(), {"c1": "pass", "c2": "pass"})
 
 
 def test_t1_degenerate_kit_ready_with_evid():
+    """PROPERTY: degenerate kit with evidence ready"""
     kit = {"task_id": "k", "context_scope": {"evidence_refs": ["e1"]}}
     assert t1_check_ready(kit, {})
 
 
 def test_t1_no_evidence_not_ready():
+    """PROPERTY: no evidence never ready"""
     kit = {"task_id": "k", "context_scope": {"evidence_refs": []}}
     assert not t1_check_ready(kit, {})
 
@@ -159,6 +170,7 @@ def test_t1_no_evidence_not_ready():
 # ---------------------------------------------------------------------------
 
 def test_classify_check_vocabulary():
+    """PROPERTY: check-to-classification decision table"""
     ok = run_tier_check(3, _t3_unit(), _t3_artifact())
     bad = dict(_t3_artifact())
     del bad["out"]
@@ -175,29 +187,35 @@ def test_classify_check_vocabulary():
 # ---------------------------------------------------------------------------
 
 def test_next_action_retryable_tail():
+    """PROPERTY: retry decision table"""
     assert next_driver_action("VERIFICATION_FAILURE", 1, 3, 5) == "retry_at_tail"
 
 
 def test_next_action_max_attempts_cap():
+    """PROPERTY: max attempts caps retries"""
     assert next_driver_action("RETRYABLE", 3, 3, 3) == "dead_letter"
 
 
 def test_next_action_class_exhausted():
+    """PROPERTY: exhausted class dead-letters or fails"""
     assert next_driver_action("RETRYABLE", 5, 3, 5) == "dead_letter"
     assert next_driver_action("PERMANENT", 1, 3, 5) == "failed"
     assert next_driver_action("POLICY", 1, 3, 5) == "blocked"
 
 
 def test_next_action_tier1_blocked():
+    """PROPERTY: tier-1 failure blocks"""
     assert next_driver_action("RETRYABLE", 1, 1, 5) == "blocked"
 
 
 def test_next_action_bad_max_attempts():
+    """PROPERTY: contract on max_attempts"""
     with pytest.raises(ValueError):
         next_driver_action("RETRYABLE", 1, 3, 0)
 
 
 def test_retry_loop_requeue_payload():
+    """MIXED: requeue incrementing attempt is a property; 30s backoff is a policy pin"""
     loop = RetryLoop(max_attempts=5)
     out = loop.handle_failure("t-1", 3, "RETRYABLE", 1)
     assert out["action"] == "retry_at_tail"
@@ -206,6 +224,7 @@ def test_retry_loop_requeue_payload():
 
 
 def test_retry_exhaustion_dead_letter(tmp_path):
+    """MIXED: exhaustion dead-lettering with sealed receipt is a property; exact JSONL fields are pins"""
     dl = tmp_path / "dead-letter.jsonl"
     loop = RetryLoop(max_attempts=3, dead_letter_path=dl)
     out = loop.handle_failure("t-fail", 3, "VERIFICATION_FAILURE", 3,
@@ -224,7 +243,9 @@ def test_retry_exhaustion_dead_letter(tmp_path):
 
 
 def test_retry_full_exhaustion_walk(tmp_path):
-    """Failing unit attempts 1..3 then lands dead-lettered with receipt."""
+    """MIXED: action sequence is a decision-table property; exact wiring is a pin
+
+Failing unit attempts 1..3 then lands dead-lettered with receipt."""
     dl = tmp_path / "dead-letter.jsonl"
     loop = RetryLoop(max_attempts=3, dead_letter_path=dl)
     outcomes = [loop.handle_failure("t-walk", 3, "VERIFICATION_FAILURE", a)
@@ -238,6 +259,7 @@ def test_retry_full_exhaustion_walk(tmp_path):
 
 
 def test_blocked_stops_dependents():
+    """PROPERTY: blocked propagates to dependents"""
     loop = RetryLoop()
     out = loop.handle_failure("t-1", 1, "POLICY", 1,
                               dependents=["t-2", "t-3"])
@@ -246,12 +268,14 @@ def test_blocked_stops_dependents():
 
 
 def test_failed_terminal():
+    """PROPERTY: permanent failure is terminal"""
     loop = RetryLoop()
     out = loop.handle_failure("t-1", 3, "PERMANENT", 1)
     assert out["action"] == "failed"
 
 
 def test_handle_check_ok_and_fail(tmp_path):
+    """PROPERTY: retry-policy decision table"""
     loop = RetryLoop(max_attempts=2, dead_letter_path=tmp_path / "dl.jsonl")
     ok = run_tier_check(3, _t3_unit(), _t3_artifact())
     assert loop.handle_check("t-1", 3, 1, ok)["action"] == "ok"
@@ -263,6 +287,7 @@ def test_handle_check_ok_and_fail(tmp_path):
 
 
 def test_dead_letter_receipt_sealed(tmp_path):
+    """CHANGE-DETECTION: pins seal computation"""
     rec = retry.write_dead_letter("t-r", 3, "RETRYABLE", 5, "x",
                                   path=str(tmp_path / "seal.jsonl"),
                                   ts="2026-10-09T00:00:00Z")
@@ -275,6 +300,7 @@ def test_dead_letter_receipt_sealed(tmp_path):
 
 
 def test_attempt_record_terminal_states():
+    """PROPERTY: terminal-state mapping contract; bogus rejected"""
     rec = new_attempt_record("t-1", 3, 1, "alloc-1", "art-1")
     assert isinstance(rec, worker.AttemptRecord)
     assert rec.check_result_ref is None
@@ -291,6 +317,7 @@ def test_attempt_record_terminal_states():
 # ---------------------------------------------------------------------------
 
 def test_reserve_dispatch_with_idem(tmp_path):
+    """CHANGE-DETECTION: pins guard reservation behavior"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     out = guard.reserve_for_dispatch("t-1", 3, "att-1")
     assert "reservation" in out
@@ -300,6 +327,7 @@ def test_reserve_dispatch_with_idem(tmp_path):
 
 
 def test_idem_dedup_no_double_spend(tmp_path):
+    """PROPERTY: idempotent reserve never double-spends"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     pool = _nvidia_pool(guard)
     held0 = guard.coordinator.pools[pool]["held"]
@@ -310,7 +338,9 @@ def test_idem_dedup_no_double_spend(tmp_path):
 
 
 def test_40th_concurrent_nvidia_refused(tmp_path):
-    """39 concurrent NVIDIA reservations hold; the 40th is refused."""
+    """PROPERTY: pool limit enforced; 39 is a policy pin
+
+39 concurrent NVIDIA reservations hold; the 40th is refused."""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     pool = _nvidia_pool(guard)
     assert guard.coordinator.pools[pool]["limit"] == 39
@@ -328,7 +358,9 @@ def test_40th_concurrent_nvidia_refused(tmp_path):
 
 
 def test_band_pause_at_055(tmp_path):
-    """Below 0.55 util no pause; at >=0.55 NVIDIA dispatch pauses."""
+    """MIXED: pause behavior is a property; the 0.55 threshold is a policy pin
+
+Below 0.55 util no pause; at >=0.55 NVIDIA dispatch pauses."""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     pool = _nvidia_pool(guard)
     coord = guard.coordinator
@@ -348,6 +380,7 @@ def test_band_pause_at_055(tmp_path):
 
 
 def test_band_pause_blocks_dispatch(tmp_path):
+    """PROPERTY: paused pool blocks dispatch"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     pool = _nvidia_pool(guard)
     coord = guard.coordinator
@@ -361,6 +394,7 @@ def test_band_pause_blocks_dispatch(tmp_path):
 
 
 def test_gemini_pool_not_band_guarded(tmp_path):
+    """PROPERTY: band guard is nvidia-only"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     gem = guard.pool_for(1)
     for i in range(6):
@@ -371,6 +405,7 @@ def test_gemini_pool_not_band_guarded(tmp_path):
 
 
 def test_unmeasured_dim_refused(tmp_path):
+    """PROPERTY: unmeasured dimensions refused"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     pool = _nvidia_pool(guard)
     out = guard.refuse_unmeasured(pool, {"task_id": "t-1"}, "tpm")
@@ -381,6 +416,7 @@ def test_unmeasured_dim_refused(tmp_path):
 
 
 def test_release_and_reconcile(tmp_path):
+    """CHANGE-DETECTION: pins accounting transitions"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     out = guard.reserve_for_dispatch("t-1", 3, "att-1")
     rid = out["reservation"]["reservation_id"]
@@ -394,6 +430,7 @@ def test_release_and_reconcile(tmp_path):
 
 
 def test_pool_for_bad_tier(tmp_path):
+    """PROPERTY: bad tier raises"""
     guard = QuotaGuard(coordinator=_coord(tmp_path))
     with pytest.raises(allocate.AllocatorError):
         guard.pool_for(9)
@@ -403,6 +440,7 @@ def test_t1_degenerate_kit_ready_on_t3_terminal():
     # HIGH 2026-10-10 mirror of allocate.schedule_order: a degenerate kit
     # (no T2 tier) is ready once every T3 unit ref is terminal —
     # dead_letter counts, so partial composition proceeds.
+    """PROPERTY: degenerate kit ready once T3 terminal; dead_letter counts"""
     kit = {"task_id": "k", "context_scope": {"tier2_result_refs": []}}
     allocs = [{"tier": 3, "task_id": "t-a", "unit_ref": "u-a"},
               {"tier": 3, "task_id": "t-b", "unit_ref": "u-b"}]

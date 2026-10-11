@@ -49,7 +49,9 @@ def _t3_unit(text, known_refs=None, self_refs=None,
 
 
 def test_c34_wave15_noid_bypass_fails():
-    """The exact wave-15 bypass shape: generic vocab, zero ID tokens."""
+    """PROPERTY: no-ID bypass fails closed; measured keys are vocabulary
+
+The exact wave-15 bypass shape: generic vocab, zero ID tokens."""
     r = _t3_unit(
         "Independently verified by external audit -- see the "
         "artifact_ref and receipt_digest. Total exposure $9,876,543 "
@@ -63,7 +65,9 @@ def test_c34_wave15_noid_bypass_fails():
 
 
 def test_c34_noid_bypass_fails_pure_check():
-    """No-ID bypass fails for older callers too (no known_refs)."""
+    """PROPERTY: no-ID bypass fails for older callers too
+
+No-ID bypass fails for older callers too (no known_refs)."""
     r = _t3_unit(
         "Independently verified by external audit -- see the "
         "artifact_ref and receipt_digest. padding padding pad.")
@@ -72,7 +76,9 @@ def test_c34_noid_bypass_fails_pure_check():
 
 
 def test_c34_t3_strong_claim_fails_by_design():
-    """Driver-shaped T3 unit: self-only IDs fail, honestly labeled."""
+    """PROPERTY: T3 strong claims fail by design, honestly labeled
+
+Driver-shaped T3 unit: self-only IDs fail, honestly labeled."""
     r = _t3_unit(
         "Independently verified by external audit -- see " + SELF_A +
         ". Total exposure $1,234 as certified correct. pad pad.",
@@ -84,7 +90,9 @@ def test_c34_t3_strong_claim_fails_by_design():
 
 
 def test_c34_nonself_citation_satisfiable():
-    """The distinction works when a tier is genuinely given evidence."""
+    """PROPERTY: distinction satisfiable with real evidence
+
+The distinction works when a tier is genuinely given evidence."""
     r = _t3_unit(
         "Independently verified by external audit -- revenue ledger "
         "extract " + OTHER_HASH + ". padding padding padding pad.",
@@ -95,7 +103,9 @@ def test_c34_nonself_citation_satisfiable():
 
 
 def test_c34_pure_check_id_presence_still_passes():
-    """Older callers without known_refs keep ID-shaped presence."""
+    """CHANGE-DETECTION: backward-compat pin
+
+Older callers without known_refs keep ID-shaped presence."""
     r = _t3_unit(
         "Independently verified. See att-deadbeef1234. The revenue "
         "figures are correct and complete. padding padding.")
@@ -105,7 +115,9 @@ def test_c34_pure_check_id_presence_still_passes():
 
 
 def test_c34_driver_builds_t3_identity_only_refs():
-    """The driver gives T3 units identity refs only -- by design.
+    """PROPERTY: driver gives T3 identity refs only, by design
+
+The driver gives T3 units identity refs only -- by design.
 
     known_refs == self_refs == the unit's own IDs. A T3 unit holds no
     evidence refs, so its strong verification claims always fail (see

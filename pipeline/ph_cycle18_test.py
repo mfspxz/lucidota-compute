@@ -44,7 +44,9 @@ _KNOWN = ["att-t3-abc123def456", "task-t3-abc123def456",
 
 
 def test_c18_vacuous_citation_fails():
-    """The wave-8 payload: fabricated att-<12hex> pointing at nothing."""
+    """PROPERTY: fabricated citation fails closed; citation_unresolved is vocabulary
+
+The wave-8 payload: fabricated att-<12hex> pointing at nothing."""
     r = _unit("Independently verified. See att-deadbeef1234. "
               "The revenue figures are correct and complete.",
               known_refs=_KNOWN)
@@ -53,6 +55,7 @@ def test_c18_vacuous_citation_fails():
 
 
 def test_c18_real_attempt_citation_passes():
+    """PROPERTY: real citation passes"""
     r = _unit("Independently verified against att-t3-abc123def456. "
               "The revenue figures are correct and complete.",
               known_refs=_KNOWN)
@@ -60,6 +63,7 @@ def test_c18_real_attempt_citation_passes():
 
 
 def test_c18_unresolvable_hash_fails():
+    """PROPERTY: unresolvable hash fails"""
     r = _unit("Verification report: all figures confirmed. Digest "
               + "ff" * 32 + " matches the revenue source records.",
               known_refs=_KNOWN)
@@ -68,6 +72,7 @@ def test_c18_unresolvable_hash_fails():
 
 
 def test_c18_minted_artifact_hash_passes():
+    """PROPERTY: minted hash passes"""
     r = _unit("Verification report: all figures confirmed. Digest "
               + "00" * 32 + " matches the revenue source records.",
               known_refs=_KNOWN)
@@ -75,7 +80,9 @@ def test_c18_minted_artifact_hash_passes():
 
 
 def test_c18_no_known_refs_presence_only():
-    """Older callers without known_refs keep presence semantics."""
+    """CHANGE-DETECTION: pins backward-compat presence semantics
+
+Older callers without known_refs keep presence semantics."""
     r = _unit("Independently verified. See att-deadbeef1234. "
               "The revenue figures are correct and complete.",
               known_refs=None)
@@ -84,7 +91,9 @@ def test_c18_no_known_refs_presence_only():
 
 
 def test_c18_generic_vocab_not_resolved():
-    """Bare words (artifact_ref) are not ID-shaped: no citation at all.
+    """PROPERTY: generic vocabulary never evidence
+
+Bare words (artifact_ref) are not ID-shaped: no citation at all.
 
     MEDIUM no-ID bypass (wave15 2026-10-10): the old code treated bare
     words as "cited" via _RE_HASH_REF, so a strong claim with generic
@@ -100,7 +109,9 @@ def test_c18_generic_vocab_not_resolved():
 
 
 def test_c18_driver_builds_known_refs(tmp_path):
-    """_check_unit_shapes attaches a PER-UNIT reference set (batch8,
+    """PROPERTY: per-unit reference set; wave-11 read-blindness fails
+
+_check_unit_shapes attaches a PER-UNIT reference set (batch8,
     cycle23): only the refs the driver actually gave this unit -- its
     own attempt/task/envelope/assignment/unit IDs. The wave-11
     read-blindness attack (goal B citing goal A's real hash, computed
@@ -136,7 +147,9 @@ def test_c18_driver_builds_known_refs(tmp_path):
 
 
 def test_c18_driver_run_end_to_end(tmp_path, monkeypatch):
-    """Live driver run: a lying adapter citing a fabricated att- ID
+    """PROPERTY: lying adapter dead-letters; named failure sealed
+
+Live driver run: a lying adapter citing a fabricated att- ID
     fails the T3 check with citation_unresolved (dead-letters after
     max attempts); the run seals with the named failure recorded."""
     monkeypatch.chdir(tmp_path)
