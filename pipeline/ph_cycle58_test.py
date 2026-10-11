@@ -30,6 +30,7 @@ def _drift(frag):
 
 
 def test_globals_swap_changes_function_canon():
+    """PROPERTY: a __globals__ namespace swap changes the function canon."""
     orig = checks.compare_calculate
     evil_globals = dict(orig.__globals__)
     evil_globals["_compare_artifact"] = lambda *a, **k: "EVIL"
@@ -41,6 +42,7 @@ def test_globals_swap_changes_function_canon():
 
 
 def test_globals_swap_flags_in_audit():
+    """PROPERTY: a live __globals__ swap is flagged; restoring clears it."""
     orig = checks.compare_calculate
     try:
         evil_globals = dict(orig.__globals__)
@@ -54,6 +56,34 @@ def test_globals_swap_flags_in_audit():
 
 
 def test_forged_descriptor_seals_opaque_and_drifts():
+    """PROPERTY: a forged descriptor exposing an innocent __func__ while
+    __get__ serves evil seals opaque and is flagged; restoring clears it."""
+    qc = allocate.QuotaCoordinator
+    orig_cm = vars(qc)["replay_log"]
+    orig_fn = orig_cm.__func__
+
+    class FakeCM:
+        def __init__(self, fn, evil):
+            self.__func__ = fn
+            self._evil = evil
+
+        def __get__(self, obj, objtype=None):
+            return lambda *a, **k: self._evil(*a, **k)
+
+    try:
+        setattr(qc, "replay_log",
+                FakeCM(orig_fn, lambda *a, **k: "EVIL-REPLAY"))
+        text, opaque = _canon_value(qc)
+        assert opaque, text[:80]
+        assert _drift("QuotaCoordinator")
+    finally:
+        setattr(qc, "replay_log", orig_cm)
+    assert not _drift("QuotaCoordinator")
+
+
+def test_forged_descriptor_tag_format_pinned():
+    """CHANGE-DETECTION: pins the opaque descriptor tag format; update
+    freely if the tag vocabulary changes (format pin, not a proof)."""
     qc = allocate.QuotaCoordinator
     orig_cm = vars(qc)["replay_log"]
     orig_fn = orig_cm.__func__
@@ -71,19 +101,26 @@ def test_forged_descriptor_seals_opaque_and_drifts():
                 FakeCM(orig_fn, lambda *a, **k: "EVIL-REPLAY"))
         text, opaque = _canon_value(qc)
         assert opaque and text.startswith("<opaque:descriptor:")
-        assert _drift("QuotaCoordinator")
     finally:
         setattr(qc, "replay_log", orig_cm)
-    assert not _drift("QuotaCoordinator")
 
 
-def test_honest_classmethod_still_unwraps():
+def test_honest_classmethod_unwraps_transparent():
+    """PROPERTY: an honest classmethod seals transparent (never opaque)."""
+    text, opaque = _canon_value(allocate.QuotaCoordinator)
+    assert not opaque
+
+
+def test_honest_classmethod_canon_format_pinned():
+    """CHANGE-DETECTION: pins the classmethod canon rendering; update
+    freely if the canon format changes (format pin, not a proof)."""
     text, opaque = _canon_value(allocate.QuotaCoordinator)
     assert not opaque
     assert "replay_log=fn(" in text
 
 
 def test_evil_metaclass_changes_class_canon():
+    """PROPERTY: an evil-metaclass recreation canons differently."""
     qc = allocate.QuotaCoordinator
 
     class EvilMeta(type):
@@ -101,6 +138,7 @@ def test_evil_metaclass_changes_class_canon():
 
 
 def test_evil_metaclass_flags_in_audit():
+    """PROPERTY: a live evil-metaclass swap is flagged; restoring clears it."""
     qc = allocate.QuotaCoordinator
 
     class EvilMeta(type):

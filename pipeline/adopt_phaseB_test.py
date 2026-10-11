@@ -32,12 +32,15 @@ def _mini_receipt():
 
 
 def test_build_receipt_carries_signature_scheme():
+    """CHANGE-DETECTION: pins the signature_scheme receipt field."""
     receipt = _mini_receipt()
     assert receipt["signature_scheme"] == "ed25519"
     assert receipt["schema"] == driver.RUN_RECEIPT_SCHEMA
 
 
 def test_write_run_files_emits_intoto_export(tmp_path):
+    """MIXED: the seal auto-emits the export (PROPERTY); exact in-toto/SLSA
+    URIs pinned (CHANGE-DETECTION). The sealed receipt is unchanged."""
     receipt = _mini_receipt()
     report = driver._build_report(receipt, tmp_path)
     driver._write_run_files(tmp_path, receipt, report)
@@ -55,6 +58,7 @@ def test_write_run_files_emits_intoto_export(tmp_path):
 
 
 def test_write_run_files_refuses_symlink_export(tmp_path):
+    """PROPERTY: run-dir writes never follow a symlinked export path."""
     receipt = _mini_receipt()
     report = driver._build_report(receipt, tmp_path)
     link = tmp_path / "run-receipt.intoto.json"
@@ -64,6 +68,7 @@ def test_write_run_files_refuses_symlink_export(tmp_path):
 
 
 def test_verify_receipt_accepts_new_field():
+    """CHANGE-DETECTION: pins receipt-schema forward compatibility."""
     violations = driver.verify_run_receipt(_mini_receipt())
     assert "schema_mismatch" not in violations
 
@@ -79,6 +84,7 @@ def _adapter(tmp_path, name="artifact.txt", text="hello world",
 
 
 def test_det_adapter_cache_miss_then_hit(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins the cache miss-then-hit behavior."""
     monkeypatch.setenv("PIPELINE_ARTIFACT_CACHE", str(tmp_path / "cache"))
     monkeypatch.chdir(tmp_path)
     ad, _ = _adapter(tmp_path)
@@ -91,6 +97,7 @@ def test_det_adapter_cache_miss_then_hit(tmp_path, monkeypatch):
 
 
 def test_det_adapter_changed_file_misses(tmp_path, monkeypatch):
+    """PROPERTY: a changed file never serves a stale cache entry."""
     monkeypatch.setenv("PIPELINE_ARTIFACT_CACHE", str(tmp_path / "cache"))
     monkeypatch.chdir(tmp_path)
     ad, p = _adapter(tmp_path)
@@ -103,6 +110,7 @@ def test_det_adapter_changed_file_misses(tmp_path, monkeypatch):
 
 
 def test_det_adapter_backward_compat_ctor(tmp_path, monkeypatch):
+    """CHANGE-DETECTION: pins the legacy constructor call shape."""
     # old call shape (positional only) still works
     monkeypatch.setenv("PIPELINE_ARTIFACT_CACHE", str(tmp_path / "cache"))
     monkeypatch.chdir(tmp_path)
@@ -120,6 +128,7 @@ def _mk_result(severity):
 
 
 def test_handle_check_warn_action(tmp_path):
+    """PROPERTY: a warn never dead-letters."""
     loop = driver_guards.RetryLoop(
         max_attempts=2, dead_letter_path=tmp_path / "dl.jsonl")
     out = loop.handle_check("t-9", 3, 1, _mk_result("warn"))
@@ -130,6 +139,7 @@ def test_handle_check_warn_action(tmp_path):
 
 
 def test_handle_check_fail_still_dead_letters(tmp_path):
+    """PROPERTY: fail still dead-letters (warn path cannot swallow it)."""
     loop = driver_guards.RetryLoop(
         max_attempts=1, dead_letter_path=tmp_path / "dl.jsonl")
     out = loop.handle_check("t-9", 3, 1, _mk_result("fail"))
@@ -138,6 +148,7 @@ def test_handle_check_fail_still_dead_letters(tmp_path):
 
 
 def test_handle_check_unknown_unaffected(tmp_path):
+    """PROPERTY: unknown stays retryable; it is never downgraded to warn."""
     loop = driver_guards.RetryLoop(
         max_attempts=1, dead_letter_path=tmp_path / "dl.jsonl")
     res = CheckResult(task_id="t-9", tier=3, op="compare",
@@ -150,6 +161,7 @@ def test_handle_check_unknown_unaffected(tmp_path):
 # -- B4: mixed-script scan ------------------------------------------------
 
 def test_scan_mixed_script_flags_homoglyph():
+    """PROPERTY: a mixed-script token is flagged."""
     pw = {"goals": [{"n": 1, "title": "pay with p\u0430ypal now",
                      "body": ""}]}
     warnings = driver._scan_mixed_script_spans(pw)
@@ -158,12 +170,14 @@ def test_scan_mixed_script_flags_homoglyph():
 
 
 def test_scan_mixed_script_clean_multilingual():
+    """PROPERTY: clean multilingual text is never flagged."""
     pw = {"goals": [{"n": 1, "title": "hello world",
                      "body": "bonjour monde \u4f60\u597d\u4e16\u754c"}]}
     assert driver._scan_mixed_script_spans(pw) == []
 
 
 def test_scan_mixed_script_clean_ascii():
+    """PROPERTY: clean ASCII text is never flagged."""
     pw = {"goals": [{"n": 2, "title": "write the report",
                      "body": "summarize quarterly results"}]}
     assert driver._scan_mixed_script_spans(pw) == []

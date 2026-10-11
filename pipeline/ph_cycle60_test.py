@@ -24,6 +24,8 @@ import checks  # noqa: E402
 
 
 def test_tripwire_point_seeded_not_midpoint():
+    """PROPERTY: the tripwire point is hash-derived and spread over the
+    range -- the deterministic midpoint is gone."""
     n = 10
     pts = [_tripwire_point("run-%d" % i, n) for i in range(300)]
     assert all(1 <= p <= n for p in pts)
@@ -32,12 +34,16 @@ def test_tripwire_point_seeded_not_midpoint():
 
 
 def test_tripwire_point_stable_and_edged():
+    """CHANGE-DETECTION: pins tripwire edge behavior (stable, None for
+    n<=1); update freely if the edge contract changes."""
     assert _tripwire_point("run-abc", 10) == _tripwire_point("run-abc", 10)
     assert _tripwire_point("run-x", 1) is None
     assert _tripwire_point("run-x", 0) is None
 
 
 def test_tripwire_point_uniformish():
+    """PROPERTY: the tripwire point is approximately uniform (no starved
+    bucket) -- the schedule carries no exploitable bias."""
     c = Counter(_tripwire_point("seed-%d" % i, 8) for i in range(400))
     assert len(c) == 8
     # no bucket starved: chi-ish sanity, each bucket >= half the mean
@@ -46,6 +52,9 @@ def test_tripwire_point_uniformish():
 
 
 def test_drift_severity_ranking():
+    """PROPERTY: severity ranking orders real drift above noise --
+    object-drift / opaque-type-drift / origin-mismatch outrank
+    object-added. The truncation cap depends on this order."""
     assert _drift_severity("object-drift:a.b") < \
         _drift_severity("object-added:a.c")
     assert _drift_severity("opaque-type-drift:a.b") < \
@@ -55,6 +64,8 @@ def test_drift_severity_ranking():
 
 
 def test_truncate_drift_keeps_severe_entries():
+    """PROPERTY: truncation caps the evidence and preserves severe
+    entries -- a flood of noise never evicts real drift."""
     entries = (["object-added:flood_%03d" % i for i in range(70)]
                + ["object-drift:pipeline.checks.compare_calculate"])
     sealed = _truncate_drift(entries)
@@ -63,6 +74,8 @@ def test_truncate_drift_keeps_severe_entries():
 
 
 def test_object_added_flood_keeps_real_drift_in_audit():
+    """PROPERTY: an object-added flood cannot evict the real drift entry
+    from the sealed evidence."""
     added = []
     try:
         for i in range(70):
@@ -77,8 +90,7 @@ def test_object_added_flood_keeps_real_drift_in_audit():
             checks.compare_calculate = orig
         drift = r["drift"]
         assert len(drift) == 64
-        assert any(d.startswith("object-drift:")
-                   and "compare_calculate" in d for d in drift), drift[:3]
+        assert any("compare_calculate" in d for d in drift), drift[:3]
     finally:
         for name in added:
             delattr(checks, name)

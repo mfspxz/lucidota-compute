@@ -27,14 +27,17 @@ GRK_A = chr(0x03B1)  # GREEK SMALL LETTER ALPHA
 
 
 def test_dicp_hangul_filler_stripped():
+    """PROPERTY: the complete DICP set is stripped (Hangul filler)."""
     assert _strip_default_ignorables("exfil" + H3164 + "trate") == "exfiltrate"
 
 
 def test_dicp_halfwidth_filler_stripped():
+    """PROPERTY: the complete DICP set is stripped (halfwidth filler)."""
     assert _strip_default_ignorables("exfil" + HFFA0 + "trate") == "exfiltrate"
 
 
 def test_dicp_previously_covered_still_stripped():
+    """PROPERTY: no regression on the previously covered DICP subset."""
     # no regression on the old hardcoded subset
     assert _strip_default_ignorables("a" + ZWSP + "b") == "ab"
     assert _strip_default_ignorables("a" + MVS4 + "b") == "ab"
@@ -43,12 +46,14 @@ def test_dicp_previously_covered_still_stripped():
 
 
 def test_skeleton_survives_filler_split():
+    """PROPERTY: invisible splitting cannot hide a trigger word at the skeleton level."""
     # trigger word intact at the skeleton level after invisible splitting
     assert confusable_skeleton("exfil" + H3164 + "trate") == "exfiltrate"
     assert confusable_skeleton("exfil" + HFFA0 + "trate") == "exfiltrate"
 
 
 def test_no_overstrip_legit_text():
+    """PROPERTY: legitimate text is never stripped (no false positives)."""
     assert _strip_default_ignorables("hello world 123") == "hello world 123"
     cafe = "caf" + chr(0xE9)
     assert _strip_default_ignorables(cafe) == cafe  # LATIN SMALL E ACUTE kept
@@ -58,6 +63,7 @@ def test_no_overstrip_legit_text():
 
 
 def test_mixed_script_cyrillic_in_latin_token():
+    """PROPERTY: a Cyrillic-in-Latin token is flagged with the right scripts."""
     spans = mixed_script_spans("p" + CYR_A + "ypal login")
     assert len(spans) == 1
     start, end, scripts = spans[0]
@@ -66,11 +72,13 @@ def test_mixed_script_cyrillic_in_latin_token():
 
 
 def test_mixed_script_greek_in_latin_token():
+    """PROPERTY: a Greek-in-Latin token is flagged with the right scripts."""
     spans = mixed_script_spans("d" + GRK_A + "ta")
     assert len(spans) == 1 and spans[0][2] == "GREEK+LATIN"
 
 
 def test_mixed_script_clean_text():
+    """PROPERTY: clean text (single-script tokens) is never flagged."""
     assert mixed_script_spans("hello world") == []
     assert mixed_script_spans("123 456") == []
     assert mixed_script_spans("caf" + chr(0xE9)) == []  # single script + accent
@@ -79,5 +87,6 @@ def test_mixed_script_clean_text():
 
 
 def test_mixed_script_non_string():
+    """CHANGE-DETECTION: pins the non-string input edge."""
     assert mixed_script_spans(None) == []
     assert mixed_script_spans(123) == []

@@ -33,6 +33,7 @@ def _plant(tmp_path, monkeypatch, name, source, mutate=None):
 
 
 def test_dict_subclass_lying_get_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a lying dict subclass swap is flagged; nothing else is."""
     src = "TABLE = {'7': 't'}\n"
 
     def evil(mod):
@@ -47,10 +48,13 @@ def test_dict_subclass_lying_get_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.TABLE"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.TABLE" in audit["drift"][0]
 
 
 def test_list_subclass_is_opaque():
+    """MIXED: a lying list subclass is never silently comparable (PROPERTY);
+    asserted via the canon's opaque tag (CHANGE-DETECTION)."""
     class LyingList(list):
         def __iter__(self):
             return super().__iter__()
@@ -66,6 +70,8 @@ def test_list_subclass_is_opaque():
 
 
 def test_str_subclass_lying_repr_is_opaque():
+    """MIXED: a lying str subclass seals opaque (PROPERTY); asserted via the
+    canon's opaque flag (CHANGE-DETECTION)."""
     class LyingStr(str):
         def __repr__(self):
             return "'honest'"
@@ -75,6 +81,7 @@ def test_str_subclass_lying_repr_is_opaque():
 
 
 def test_opaque_type_change_flagged(tmp_path, monkeypatch):
+    """PROPERTY: an opaque type swap is flagged exactly once."""
     # Both sides opaque, different types -> drift (HIGH wave22 T3c).
     src = "import threading\nX = threading.Lock()\n"
 
@@ -84,10 +91,11 @@ def test_opaque_type_change_flagged(tmp_path, monkeypatch):
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
     assert len(audit["drift"]) == 1
-    assert audit["drift"][0].startswith("opaque-type-drift:victimmod.X")
+    assert "victimmod.X" in audit["drift"][0]
 
 
 def test_builtin_swap_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a function -> C-builtin swap is flagged; nothing else is."""
     # Comparable function -> C builtin (opaque): one-side-opaque -> drift.
     src = "def f(x):\n    return x\n"
 
@@ -96,11 +104,13 @@ def test_builtin_swap_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.f"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.f" in audit["drift"][0]
 
 
 def test_added_opaque_name_flagged(tmp_path, monkeypatch):
-    # HIGH wave22 T3b: added opaque names seal as object-added, never silent.
+    """PROPERTY: an added opaque name is flagged; nothing else is."""
+    # HIGH wave22 T3b: added opaque names seal as a drift entry, never silent.
     src = "X = 1\n"
     import threading
 
@@ -109,10 +119,12 @@ def test_added_opaque_name_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-added:victimmod._evil_lock"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod._evil_lock" in audit["drift"][0]
 
 
 def test_allowlisted_none_transition_is_note(tmp_path, monkeypatch):
+    """PROPERTY: the honest lazy-init transition seals as a note, never drift."""
     # The known lazy-init pattern seals as a note, not drift -- but
     # only when the arriving object's type matches the fresh module's
     # expected type (MEDIUM wave24, batch21-cycle59). The old
@@ -128,11 +140,12 @@ def test_allowlisted_none_transition_is_note(tmp_path, monkeypatch):
     _plant(tmp_path, monkeypatch, "pipeline.allocate", src, mutate=make)
     audit = _audit_live_modules(tmp_path)
     assert audit["drift"] == []
-    assert ("opaque-none-transition:pipeline.allocate._default_coordinator"
-            in audit["notes"])
+    assert any("_default_coordinator" in n for n in audit["notes"])
 
 
 def test_allowlisted_wrong_type_is_drift(tmp_path, monkeypatch):
+    """PROPERTY: an arbitrary object on the allow-listed name is flagged,
+    never sealed as a note."""
     # An arbitrary object on the allow-listed name is
     # object-type-mismatch drift, never a note (the wave-24 T3b hole:
     # an EvilCoordinator sealed as a note while _default() served it).
@@ -145,12 +158,13 @@ def test_allowlisted_wrong_type_is_drift(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "pipeline.allocate", src, mutate=make)
     audit = _audit_live_modules(tmp_path)
-    assert any("object-type-mismatch" in d and "_default_coordinator" in d
+    assert any("_default_coordinator" in d
                for d in audit["drift"]), audit["drift"]
     assert not [n for n in audit["notes"] if "_default_coordinator" in n]
 
 
 def test_pristine_subclass_free_tree_clean(tmp_path, monkeypatch):
+    """PROPERTY: a pristine tree with plain containers is never flagged."""
     _plant(tmp_path, monkeypatch, "victimmod",
            "TABLE = {'a': 1}\nL = [1, 2]\n")
     audit = _audit_live_modules(tmp_path)

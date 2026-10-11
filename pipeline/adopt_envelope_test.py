@@ -39,6 +39,7 @@ def _receipt_copy(tmp_path):
 
 
 def test_export_envelope_types():
+    """PROPERTY: the export is a well-formed in-toto/SLSA statement."""
     receipt = json.loads(REAL_RECEIPT.read_text())
     stmt = export_intoto_statement(receipt)
     assert stmt["_type"] == INTOTO_STATEMENT_TYPE
@@ -47,6 +48,7 @@ def test_export_envelope_types():
 
 
 def test_export_signature_scheme_discriminator():
+    """PROPERTY: the export carries the signatureScheme discriminator."""
     receipt = json.loads(REAL_RECEIPT.read_text())
     stmt = export_intoto_statement(receipt)
     params = stmt["predicate"]["buildDefinition"]["internalParameters"]
@@ -54,6 +56,7 @@ def test_export_signature_scheme_discriminator():
 
 
 def test_export_subjects_dual_digested():
+    """PROPERTY: subjects carry dual digests that verify against recomputation."""
     receipt = json.loads(REAL_RECEIPT.read_text())
     stmt = export_intoto_statement(receipt)
     names = [s["name"] for s in stmt["subject"]]
@@ -69,6 +72,7 @@ def test_export_subjects_dual_digested():
 
 
 def test_export_code_ref_resolved_deps():
+    """CHANGE-DETECTION: pins the internal resolved-dependency URI vocabulary."""
     receipt = json.loads(REAL_RECEIPT.read_text())
     stmt = export_intoto_statement(receipt)
     deps = stmt["predicate"]["buildDefinition"]["resolvedDependencies"]
@@ -77,6 +81,7 @@ def test_export_code_ref_resolved_deps():
 
 
 def test_export_bespoke_fields_preserved():
+    """PROPERTY: the export loses nothing (bespoke fields round-trip)."""
     receipt = json.loads(REAL_RECEIPT.read_text())
     stmt = export_intoto_statement(receipt)
     custom = stmt["predicate"]["custom"]["lucidota-sched/1#run-receipt"]
@@ -84,6 +89,7 @@ def test_export_bespoke_fields_preserved():
 
 
 def test_write_export_deterministic_and_nonmutating(tmp_path):
+    """PROPERTY: export is deterministic and never mutates the sealed receipt."""
     rp = _receipt_copy(tmp_path)
     before = rp.read_bytes()
     out1 = write_export(rp)
@@ -97,5 +103,6 @@ def test_write_export_deterministic_and_nonmutating(tmp_path):
 
 
 def test_export_rejects_non_dict():
+    """CHANGE-DETECTION: pins the input-validation edge (non-dict rejected)."""
     with pytest.raises(ValueError):
         export_intoto_statement("not a dict")

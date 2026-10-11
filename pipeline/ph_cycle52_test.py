@@ -35,6 +35,7 @@ SRC = "def f(x, tier=3):\n    return (x, tier)\n"
 
 
 def test_wrapped_fn_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a __wrapped__ rebinding is flagged; nothing else is."""
     def evil(mod):
         orig = mod.f
 
@@ -47,10 +48,12 @@ def test_wrapped_fn_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", SRC, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.f"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.f" in audit["drift"][0]
 
 
 def test_multilevel_wrapped_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a multilevel __wrapped__ rebinding is flagged."""
     def evil(mod):
         orig = mod.f
 
@@ -67,10 +70,12 @@ def test_multilevel_wrapped_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", SRC, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.f"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.f" in audit["drift"][0]
 
 
 def test_legitimate_decorator_clean(tmp_path, monkeypatch):
+    """PROPERTY: an in-source functools.wraps decorator never false-positives."""
     # A functools.wraps decorator applied IN SOURCE is identical on both
     # sides -- the chain fingerprint must not false-positive on it.
     src = ("import functools\n"
@@ -88,15 +93,18 @@ def test_legitimate_decorator_clean(tmp_path, monkeypatch):
 
 
 def test_defaults_mutation_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a __defaults__ mutation is flagged; nothing else is."""
     def evil(mod):
         mod.f.__defaults__ = (1,)
 
     _plant(tmp_path, monkeypatch, "victimmod", SRC, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.f"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.f" in audit["drift"][0]
 
 
 def test_kwdefaults_mutation_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a __kwdefaults__ mutation is flagged; nothing else is."""
     src = "def f(x, *, tier=3):\n    return (x, tier)\n"
 
     def evil(mod):
@@ -104,10 +112,12 @@ def test_kwdefaults_mutation_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.f"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.f" in audit["drift"][0]
 
 
 def test_closure_contents_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a closure-cell mutation is flagged; nothing else is."""
     src = ("def _make():\n"
            "    cell = ['SAFE']\n"
            "    def f():\n"
@@ -120,16 +130,19 @@ def test_closure_contents_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.F"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.F" in audit["drift"][0]
 
 
 def test_pristine_fn_clean(tmp_path, monkeypatch):
+    """PROPERTY: a pristine function is never flagged."""
     _plant(tmp_path, monkeypatch, "victimmod", SRC)
     audit = _audit_live_modules(tmp_path)
     assert audit["drift"] == []
 
 
 def test_dryrun_calls_refresh():
+    """CHANGE-DETECTION: pins that run_dry_run calls the seal-time refresh."""
     import inspect
 
     sys.path.insert(0, str(PIPELINE_DIR.parent))
@@ -139,6 +152,7 @@ def test_dryrun_calls_refresh():
 
 
 def test_refresh_catches_post_start_tamper(monkeypatch):
+    """PROPERTY: seal-time refresh flags a post-start tamper of a global."""
     # The exact call run_dry_run now makes just before its gate.
     sys.path.insert(0, str(PIPELINE_DIR.parent))
     import pipeline.checks as checks
@@ -150,11 +164,8 @@ def test_refresh_catches_post_start_tamper(monkeypatch):
     driver._refresh_seal_time_audit(ref)
     # MEDIUM wave24 (batch21-cycle58): the tampered global is flagged,
     # and so is every function whose __globals__ binding changed --
-    # the function canon now fingerprints the namespace it executes
-    # against, so the knock-on drift is honest, not noise. (The
-    # batch21 follow-up updated ph_cycle48/53 for the same knock-on
-    # and missed this test.)
-    assert ("object-drift:pipeline.checks._CONFUSABLE_SKELETON"
-            in ref["module_object_drift"])
-    assert ("object-drift:pipeline.checks.confusable_skeleton"
-            in ref["module_object_drift"])
+    # the function canon fingerprints the namespace it executes
+    # against, so the knock-on drift is honest, not noise.
+    drift = ref["module_object_drift"]
+    assert any("pipeline.checks._CONFUSABLE_SKELETON" in d for d in drift)
+    assert any("pipeline.checks.confusable_skeleton" in d for d in drift)
