@@ -40,6 +40,25 @@ CLI:
     python3 -m pipeline.falsification append --entry-file E.json [--path P]
 
 Convention for lanes: append via this module, never by raw ``>>``.
+
+SHORT CLAIM-IDS (v2, 2026-10-11, brutal-audit round 4 lane D --
+structural fix for the secret-scrub long-identifier trap):
+  Old free-form claim slugs (``bypass/F-RT3-airgap-index-permutation-
+  2026-10-10`` and friends, 40-49 chars) kept tripping the scrubber's
+  LONG_PAT + entropy heuristic, forcing lanes to pile exact-slug
+  entries into ``.secrets-allowlist``. New claims minted through this
+  module MUST use the short format produced by mint_claim_id():
+      c<seq>-<8 lowercase hex>      e.g.  c266-3eb9406f
+  Grammar: literal ``c``, one or more decimal digits (the entry's
+  ``seq``), one hyphen, exactly 8 hex chars. Total length <= 16 --
+  can never reach LONG_PAT's 32-char floor, so it can never trip the
+  gate no matter its entropy. The scrubber carries a narrow
+  ``c<seq>-<hex8>`` shape exemption (bin/secret-scrub.py and
+  rust-audit/rs/src/bin/secret-scrub-rs.rs) -- LONG_PAT itself is
+  untouched. Existing long slugs in falsification.jsonl are
+  GRANDFATHERED: the log is append-only, history is never rewritten,
+  their exact-slug allowlist entries stay until nothing references
+  them again.
 """
 
 from __future__ import annotations
@@ -49,6 +68,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -377,6 +397,40 @@ def _entry_hash(prev_hash: str, seq: int, chained_at: str, entry: dict) -> str:
     body = {"schema": SCHEMA, "seq": seq, "prev_hash": prev_hash,
             "chained_at": chained_at, "entry": entry}
     return _sha256_hex(_canonical(body))
+
+
+# Short claim-id grammar: ``c<seq>-<8 hex>`` (see module docstring).
+# The shape is deliberately narrow: a bare ``c123`` prefix or a
+# truncated/long hex tail does NOT match, so it cannot be used to
+# mask credential material.
+_CLAIM_ID_RE = re.compile(r"^c\d+-[0-9a-f]{8}$")
+
+
+def mint_claim_id(seq: int, rand8: str | None = None) -> str:
+    """Mint a short v2 claim id: ``c<seq>-<8 hex>`` (max ~16 chars).
+
+    ``seq`` is the entry's 1-based line number in falsification.jsonl
+    (``len(lines) + 1`` as computed inside append()). The 8-hex tail is
+    the first 8 chars of sha256(``"<seq>:<utc-now>:<16 rand bytes>"``)
+    unless ``rand8`` is supplied (tests). The id is human-sortable by
+    seq, globally unambiguous within the log, and -- by construction
+    under LONG_PAT's 32-char floor -- can never trip the secret
+    gate. All new claim_ids MUST be minted here; never hand-write a
+    long descriptive slug.
+    """
+    if not isinstance(seq, int) or seq < 1:
+        raise ValueError(f"mint_claim_id: seq must be a positive int, got {seq!r}")
+    if rand8 is None:
+        tail = _sha256_hex(
+            f"{seq}:{_utc_iso()}:{os.urandom(16).hex()}".encode()
+        )[:8]
+    else:
+        if not re.fullmatch(r"[0-9a-f]{8}", rand8):
+            raise ValueError(f"mint_claim_id: rand8 must be 8 hex chars, got {rand8!r}")
+        tail = rand8
+    cid = f"c{seq}-{tail}"
+    assert _CLAIM_ID_RE.fullmatch(cid), cid  # grammar holds by construction
+    return cid
 
 
 def _is_chained(obj: dict) -> bool:
