@@ -50,6 +50,7 @@ def _plan(tmp_path, n=3, **kw):
 
 
 def test_plan_builds_and_chains(tmp_path):
+    # MIXED: plans chain (PROPERTY); exact plan field pins (CHANGE-DETECTION)
     p1 = _plan(tmp_path)
     assert p1["schema"] == shadow.PLAN_SCHEMA
     assert p1["mode"] == "shadow" and p1["cycle"] == 7
@@ -67,6 +68,7 @@ def test_plan_builds_and_chains(tmp_path):
 
 
 def test_plan_bounded(tmp_path):
+    # MIXED: bounded allocation (PROPERTY); MAX_PLAN_UNITS cap pin (CHANGE-DETECTION)
     p = _plan(tmp_path, n=100)
     assert len(p["allocations"]) == shadow.MAX_PLAN_UNITS
     qo = p["queue_observed"]
@@ -76,6 +78,7 @@ def test_plan_bounded(tmp_path):
 
 
 def test_plan_empty_queue(tmp_path):
+    # CHANGE-DETECTION: pins empty-queue behavior; update freely on behavior change; never cite as proof
     p = _plan(tmp_path, n=0)
     assert p["allocations"] == [] and p["allocator_crashes"] == 0
     assert p["queue_observed"]["queued_total"] == 0
@@ -165,6 +168,7 @@ def test_receipts_chain_across_cycles(tmp_path):
 
 
 def test_actuals_readers(tmp_path):
+    # CHANGE-DETECTION: pins reader parsing details; update freely on behavior change; never cite as proof
     fold = tmp_path / "d.jsonl"
     fold.write_text(
         '{"event":"dispatched","task_id":"t-001","source":"nvidia",'
@@ -195,11 +199,13 @@ def test_actuals_missing_file(tmp_path):
 
 
 def test_window_id_format():
+    # CHANGE-DETECTION: pins window-id format; update freely on behavior change; never cite as proof
     wid = shadow.window_id(_now)
     assert wid == "w-20261009T120000Z"
 
 
 def test_latest_plan(tmp_path):
+    # CHANGE-DETECTION: pins latest-plan selection; update freely on behavior change; never cite as proof
     assert shadow.latest_plan(
         plans_path=tmp_path / "p.jsonl") is None
     _plan(tmp_path, cycle=1, window_id="w-a")
@@ -216,6 +222,7 @@ def test_latest_plan(tmp_path):
 
 
 def test_actuals_from_queue(tmp_path):
+    # MIXED: unknown provider/order never false-DIFFs (PROPERTY); exact class mapping pins (CHANGE-DETECTION)
     plan = _plan(tmp_path, n=3)
     cur = [{"task_id": "t-000", "status": "completed"},
            {"task_id": "t-001", "status": "queued"},
@@ -236,6 +243,7 @@ def test_actuals_from_queue(tmp_path):
 
 
 def test_queued_ids_recorded(tmp_path):
+    # CHANGE-DETECTION: pins queued_ids field; update freely on behavior change; never cite as proof
     p = _plan(tmp_path, n=5)
     assert p["queued_ids"] == [f"t-{i:03d}" for i in range(5)]
     assert p["queued_ids_capped"] is False
@@ -280,6 +288,7 @@ def _cand(i, lane="nvidia", rnd=1):
 
 
 def test_slot_id_roundtrip():
+    # MIXED: roundtrip/stability (PROPERTY); slot- prefix + len==21 format pin (CHANGE-DETECTION)
     spec = {"kind": "cross_review", "objective": "obj-a",
             "required_artifact": "audit report for x.rs"}
     s1 = shadow.slot_id_for("nvidia", 3, spec)
@@ -305,6 +314,7 @@ def test_slot_id_roundtrip():
 
 
 def test_plan_stream_scope(tmp_path):
+    # CHANGE-DETECTION: pins stream scope shape; update freely on behavior change; never cite as proof
     cands = [_cand(i) for i in range(4)]
     p = _plan(tmp_path, n=2, pacer_candidates=cands)
     allocs = p["allocations"]
@@ -376,6 +386,7 @@ def test_actuals_new_tasks(tmp_path):
 
 
 def test_known_ids_full_snapshot(tmp_path):
+    # CHANGE-DETECTION: pins 256-cap legacy field; update freely on behavior change; never cite as proof
     p = _plan(tmp_path, n=300)
     assert p["queued_ids_capped"] is True
     assert len(p["queued_ids"]) == 256  # legacy capped field kept
@@ -403,6 +414,7 @@ def test_new_tasks_ignore_old_history(tmp_path):
 
 
 def test_known_ids_fallback_old_plan(tmp_path):
+    # CHANGE-DETECTION: pins backward-compat behavior; update freely on behavior change; never cite as proof
     plan = _plan(tmp_path, n=2)
     old = {"queued_ids": plan["queued_ids"]}  # no new fields
     assert shadow._plan_known_ids(old) == {"t-000", "t-001"}
@@ -473,6 +485,7 @@ def _fake_corpus():
 
 
 def test_corpus_peek_pure():
+    # MIXED: peek purity, zero side effects (PROPERTY); exact index/round contract pin (CHANGE-DETECTION)
     c = _fake_corpus()
     peeked = c.peek("nvidia", 3)
     # 2-item base: the 2nd take wraps the index, so it stamps the NEW

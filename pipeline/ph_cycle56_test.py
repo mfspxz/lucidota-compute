@@ -37,11 +37,13 @@ def _run(title, body, artifact_text):
 
 
 def test_single_token_doubles_count_one():
+    # CHANGE-DETECTION: pins exact counts == 1; update freely on behavior change; never cite as proof
     assert _identifier_use_count("zzzq", "fn zzzq_zzzq() {}") == 1
     assert _identifier_use_count("zzzq", "fn zzzqZzzq() {}") == 1
 
 
 def test_distinct_tokens_count_distinctly():
+    # CHANGE-DETECTION: pins exact counts; update freely on behavior change; never cite as proof
     assert _identifier_use_count("zzzq", "fn zzzq() {}\nzzzq();") == 2
     assert _identifier_use_count(
         "items",

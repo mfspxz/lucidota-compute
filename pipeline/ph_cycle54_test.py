@@ -33,6 +33,10 @@ def _plant(tmp_path, monkeypatch, name, source, mutate=None):
 
 
 def test_deep_leaf_tamper_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a deep leaf tamper is always flagged. Name-membership +
+    cardinality (R-7): the exact "object-drift:..." label string is
+    mechanism vocabulary -- a fingerprint-mechanism change must not
+    force an expectation rewrite (the batch-21 failure shape)."""
     # HIGH wave22 T3a: no depth cap -- a deep leaf tamper drifts.
     src = ("CFG = {'l1': {'l2': {'l3': {'l4': {'l5': {'l6': {'l7': "
            "{'secret': 'ORIGINAL'}}}}}}}}\n")
@@ -43,7 +47,8 @@ def test_deep_leaf_tamper_flagged(tmp_path, monkeypatch):
 
     _plant(tmp_path, monkeypatch, "victimmod", src, mutate=evil)
     audit = _audit_live_modules(tmp_path)
-    assert audit["drift"] == ["object-drift:victimmod.CFG"]
+    assert len(audit["drift"]) == 1
+    assert "victimmod.CFG" in audit["drift"][0]
 
 
 def test_deep_pristine_clean(tmp_path, monkeypatch):
@@ -55,6 +60,7 @@ def test_deep_pristine_clean(tmp_path, monkeypatch):
 
 
 def test_cycle_is_opaque_no_hang():
+    # MIXED: opaque=cycle never hangs (PROPERTY); <cycle> tag rendering (CHANGE-DETECTION)
     cyc = {}
     cyc["self"] = cyc
     t, o = _canon_value(cyc)
@@ -63,6 +69,7 @@ def test_cycle_is_opaque_no_hang():
 
 
 def test_shared_dag_not_a_cycle():
+    # MIXED: shared refs comparable (PROPERTY); <cycle> tag absence (CHANGE-DETECTION)
     # Shared (not nested) references are comparable, not <cycle>.
     shared = [1, 2]
     d = {"a": shared, "b": shared}
@@ -72,6 +79,9 @@ def test_shared_dag_not_a_cycle():
 
 
 def test_loader_mismatch_flagged(tmp_path, monkeypatch):
+    """PROPERTY: a spec-origin/loader-path mismatch is always flagged.
+    Name-membership + cardinality (R-7): the "origin-loader-mismatch:"
+    label prefix is mechanism vocabulary."""
     # LOW wave22: spec origin and loader path must agree.
     f = tmp_path / "victimmod.py"
     f.write_text("X = 1\n")
@@ -86,11 +96,12 @@ def test_loader_mismatch_flagged(tmp_path, monkeypatch):
 
     mod.__loader__ = FakeLoader()
     audit = _audit_live_modules(tmp_path)
-    assert any(d.startswith("origin-loader-mismatch:pipeline.victimmod")
-               for d in audit["drift"])
+    assert len(audit["drift"]) == 1
+    assert any("pipeline.victimmod" in d for d in audit["drift"])
 
 
 def test_attests_is_seal_time_only():
+    # CHANGE-DETECTION: pins attestation wording; update freely on behavior change; never cite as proof
     sys.path.insert(0, str(PIPELINE_DIR.parent))
     import pipeline.driver as driver
 
@@ -101,6 +112,10 @@ def test_attests_is_seal_time_only():
 
 
 def test_identity_discontinuity_flagged():
+    """PROPERTY: an identity discontinuity (tamper -> re-exec pristine ->
+    restore NEW objects: canon matches but identity changed) is always
+    flagged. Name-membership + cardinality (R-7): the
+    "object-identity-changed:" label prefix is mechanism vocabulary."""
     # Tamper -> re-exec pristine -> restore NEW objects: canon matches
     # but identity changed -> drift.
     sys.path.insert(0, str(PIPELINE_DIR.parent))
@@ -113,9 +128,9 @@ def test_identity_discontinuity_flagged():
     try:
         checks._CONFUSABLE_SKELETON = dict(orig)  # new object, same canon
         driver._refresh_seal_time_audit(ref)
-        assert (any("object-identity-changed:"
-                    "pipeline.checks._CONFUSABLE_SKELETON" in d
-                    for d in ref["module_object_drift"]))
+        assert len(ref["module_object_drift"]) == 1
+        assert any("pipeline.checks._CONFUSABLE_SKELETON" in d
+                   for d in ref["module_object_drift"])
     finally:
         checks._CONFUSABLE_SKELETON = orig
 
@@ -138,6 +153,9 @@ def test_restore_identical_object_invisible_documented():
 
 
 def test_midrun_tripwire_records():
+    """PROPERTY: an unrestored mid-run tamper is always recorded by the
+    tripwire. Name-membership + cardinality (R-7): the exact
+    "midrun-object-drift:..." label string is mechanism vocabulary."""
     sys.path.insert(0, str(PIPELINE_DIR.parent))
     import pipeline.checks as checks
     import pipeline.driver as driver
@@ -147,8 +165,8 @@ def test_midrun_tripwire_records():
     try:
         checks._CONFUSABLE_SKELETON = {}  # mid-run tamper, not restored
         driver._midrun_object_tripwire(ref)
-        assert ref["midrun_object_drift"] == [
-            "midrun-object-drift:pipeline.checks"]
+        assert len(ref["midrun_object_drift"]) == 1
+        assert "pipeline.checks" in ref["midrun_object_drift"][0]
     finally:
         checks._CONFUSABLE_SKELETON = orig
 

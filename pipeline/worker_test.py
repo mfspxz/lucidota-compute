@@ -322,6 +322,7 @@ ADVERSARIAL = [
 
 
 def test_forbidden_names_mirror_governor_sanitize():
+    # CHANGE-DETECTION: pins FORBIDDEN_RESPONSE_FIELDS vocabulary mirror; update freely on behavior change; never cite as proof
     base = {k: v for k, v in FORBIDDEN_RESPONSE_FIELDS.items()
             if k in ("authority", "verified", "execute", "claim_status")}
     assert base == {"authority": "authority", "verified": "verified",
@@ -360,6 +361,7 @@ def test_none_valued_forbidden_field_is_not_a_violation():
 # ---------------------------------------------------------------- run_unit
 
 def test_run_unit_success_path(tmp_path):
+    # MIXED: success path + lifecycle contract (PROPERTY); exact receipt-field pins (CHANGE-DETECTION)
     disp = FakeDispatch()
     adapter = FakeAdapter(response={"claim": "done"}, elapsed_seconds=2)
     env = _envelope()
@@ -475,6 +477,7 @@ def test_run_unit_rejects_bad_tier():
 
 
 def test_deadline_passed_to_dispatch_is_deterministic(tmp_path):
+    # CHANGE-DETECTION: pins deadline_seconds passthrough; update freely on behavior change; never cite as proof
     disp = FakeDispatch()
     worker.run_unit(_envelope(), _allocation(), FakeAdapter(),
                     artifact_dir=tmp_path, dispatch_client=disp,

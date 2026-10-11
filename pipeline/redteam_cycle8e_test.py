@@ -86,6 +86,7 @@ def test_8e_unknown_provider_fails_closed():
 
 
 def test_8e_deepseek_pool_seeded():
+    # MIXED: pool seeded with policy provenance (PROPERTY); limit==6 pin (CHANGE-DETECTION)
     pools = allocate.seed_pools()["pools"]
     pid = _ds_pool()
     assert pid in pools

@@ -31,6 +31,7 @@ def _tmp(p):
 
 
 def test_policy_file_loads():
+    # CHANGE-DETECTION: pins policy file content; update freely on behavior change; never cite as proof
     pol = rigor_policy.load_policy()
     assert pol["verdicts"]["evidence"] == ["PROVEN", "DISPROVEN", "UNKNOWN"]
     assert pol["verdicts"]["work"] == ["DONE", "IN_FLIGHT", "QUEUED",
@@ -146,6 +147,7 @@ def test_append_gate_rejects(tmp_path):
 
 
 def test_append_accepts_plain_entry(tmp_path):
+    # MIXED: plain entry accepted + typed (PROPERTY); seq==1 pin (CHANGE-DETECTION)
     log, wit = _tmp(tmp_path)
     log.write_text("", encoding="utf-8")
     sealed = falsification.append(log, {"claim_id": "OK-1"},

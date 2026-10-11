@@ -209,6 +209,7 @@ def test_11c_batch_equivalence(tmp_path):
 
 
 def test_11c_comparator_10k_perf(tmp_path):
+    # MIXED: completes with coverage (PROPERTY); dt<30 perf pin (CHANGE-DETECTION)
     """10k queue records through plan -> compare -> coverage: must
     finish in a sane budget (no O(n^2) blowup) with sane coverage."""
     recs = _recs10k(10_000)

@@ -67,6 +67,7 @@ def _trial(tmp_path, **kw):
 # --- clean trial ---
 
 def test_clean_trial_coverage_1_0(tmp_path):
+    # MIXED: coverage 1.0 (PROPERTY); exact quota dict pin (CHANGE-DETECTION)
     r = _trial(tmp_path)
     assert r["coverage"]["coverage"] == 1.0
     assert r["by_class"] == {shadow.MATCH: 7}
@@ -78,6 +79,7 @@ def test_clean_trial_coverage_1_0(tmp_path):
 
 
 def test_clean_trial_actuals_carry_metadata(tmp_path):
+    # CHANGE-DETECTION: pins actuals metadata fields; update freely on behavior change; never cite as proof
     r = _trial(tmp_path)
     for a in r["actuals"]:
         assert a["provider"] == syn.PROVIDER_ID
@@ -169,6 +171,7 @@ def test_virtual_quota_pure_counter():
 # --- adapter contract ---
 
 def test_adapter_execute_contract(tmp_path):
+    # MIXED: determinism (PROPERTY); exact output-shape + seed-in-text pins (CHANGE-DETECTION)
     ad = syn.SyntheticDispatchAdapter(
         seed=3, usage_log=tmp_path / "usage.jsonl")
     env = {"envelope_id": "e1", "unit_ref": "u-1",
@@ -199,6 +202,7 @@ def test_adapter_execute_fail_closed(tmp_path):
 
 
 def test_complete_spec_fold_record(tmp_path):
+    # MIXED: raises on bad input (PROPERTY); exact fold-record field pins (CHANGE-DETECTION)
     ad = syn.SyntheticDispatchAdapter(
         seed=5, usage_log=tmp_path / "u.jsonl")
     spec = {"kind": "audit", "objective": "check x",
@@ -226,6 +230,7 @@ def test_zero_network_imports():
 # -- burn.py flag gate ---------------------------------------------------------
 
 def test_burn_flag_off_by_default(monkeypatch):
+    # MIXED: off by default (PROPERTY); seed 7 / junk->7 pins (CHANGE-DETECTION)
     import burn  # noqa: E402  (heavy import: established pattern)
     monkeypatch.delenv("PIPELINE_SYNTHETIC_DISPATCH", raising=False)
     assert burn._synthetic_on() is False
@@ -239,6 +244,7 @@ def test_burn_flag_off_by_default(monkeypatch):
 
 
 def test_fold_row_backwards_compat(tmp_path):
+    # CHANGE-DETECTION: pins backward-compat row shape; update freely on behavior change; never cite as proof
     fold = tmp_path / "d.jsonl"
     fold.write_text(
         '{"event":"dispatched","task_id":"t-1","source":"nvidia",'

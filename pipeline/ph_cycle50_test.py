@@ -98,6 +98,7 @@ def test_honest_code_passes_via_engaged_identifier():
 
 
 def test_use_count_mirrors_identifier_splitting():
+    # CHANGE-DETECTION: pins _identifier_use_count exact counts; update freely on behavior change; never cite as proof
     # 'items' never appears as a bare token -- component counting still
     # finds both positions.
     assert _identifier_use_count(
@@ -129,6 +130,7 @@ def test_not_engaged_when_defined_once():
 
 
 def test_rust_attribute_not_a_comment():
+    # CHANGE-DETECTION: pins comment-detection edge for #[derive]; update freely on behavior change; never cite as proof
     # #[derive] is not a line comment -- 'derive' must not count as
     # comment-engaged.
     assert _identifier_engaged(
@@ -138,6 +140,7 @@ def test_rust_attribute_not_a_comment():
 # -- documented residual: engaged junk passes ----------------------------------
 
 def test_engaged_junk_passes_documented_residual():
+    # CHANGE-DETECTION: pins the documented engaged-junk residual; update if the residual is closed; never cite as proof
     res, _ = _run(CODE_TITLE, CODE_BODY,
                   JUNK_ECHO + "zzzq();\n")
     assert res.passed is True

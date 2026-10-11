@@ -244,6 +244,7 @@ def _gov_ok(proposal):
 
 
 def test_c19_plan_10k_bounded(tmp_path):
+    # MIXED: 10k bounded (PROPERTY); dt<300 perf pin (CHANGE-DETECTION)
     recs = [{"task_id": f"q-{i:05d}", "status": "queued"}
             for i in range(10000)]
     t0 = time.time()

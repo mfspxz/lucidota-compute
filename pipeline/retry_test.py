@@ -122,6 +122,7 @@ class Driver:
 # ---------------------------------------------------------------------------
 
 def test_vocabulary_closed():
+    # CHANGE-DETECTION: pins failure-class/action vocabulary + MAX_ATTEMPTS; update freely on behavior change; never cite as proof
     assert set(FAILURE_CLASSES) == {
         "RETRYABLE", "PERMANENT", "POLICY", "AUTH",
         "QUOTA", "CAPABILITY", "PROVIDER", "VERIFICATION_FAILURE"}
@@ -137,6 +138,7 @@ def test_vocabulary_closed():
     ("VERIFICATION_FAILURE", (0, 0, 0, 0)),
 ])
 def test_backoff_table_deterministic(cls, expected):
+    # CHANGE-DETECTION: pins exact backoff tuples; update freely on behavior change; never cite as proof
     got = tuple(backoff_for(cls, a) for a in (1, 2, 3, 4))
     assert got == expected
     # Deterministic: same inputs, same outputs, every time.
@@ -200,6 +202,7 @@ def _matrix():
 
 
 def test_fault_injection_matrix(tmp_path, monkeypatch):
+    # MIXED: 100% terminal, 0 lost (PROPERTY); dead-letter record schema pin (CHANGE-DETECTION)
     # 0 provider calls: any socket creation fails loudly.
     def _no_socket(*a, **k):
         raise AssertionError("provider call attempted: socket blocked")
@@ -284,6 +287,7 @@ def test_done_and_explicitly_unresolved_paths(tmp_path):
 
 
 def test_dead_letter_roundtrip(tmp_path):
+    # MIXED: roundtrip (PROPERTY); QUOTA_FAILURE taxonomy string pin (CHANGE-DETECTION)
     dead = tmp_path / "dead-letter.jsonl"
     rec = write_dead_letter("t-1", 2, "QUOTA", 5,
                             reason="quota exhausted", path=dead, ts="sim+0s")

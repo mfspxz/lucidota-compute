@@ -117,5 +117,6 @@ def test_7b_concurrent_runs_no_clobber(tmp_path):
 
 
 def test_7b_run_id_shape_kept():
+    # CHANGE-DETECTION: pins run- prefix/suffix shape; update freely on behavior change; never cite as proof
     rid = driver.make_run_id("ab" * 32)
     assert rid.startswith("run-") and rid.endswith("abababab")

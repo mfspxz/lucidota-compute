@@ -295,6 +295,7 @@ def test_9c_unplanned_and_unexecuted(tmp_path):
 
 
 def test_9c_500_scale(tmp_path):
+    # MIXED: 500 scale completes sealed (PROPERTY); dt<60 perf pin (CHANGE-DETECTION)
     """500 allocations + 500 actuals: completes fast, all sealed.
 
     (A 10k trial exposed O(n^2) receipt sealing: _append_with_tail

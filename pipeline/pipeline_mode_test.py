@@ -105,6 +105,7 @@ def _env(monkeypatch, mode=None, kill=None):
 
 
 def test_mode_off_means_legacy(tmp_path, monkeypatch):
+    # MIXED: off->legacy path (PROPERTY); exact flags dict pin (CHANGE-DETECTION)
     _env(monkeypatch, mode="off")
     r = burn.run_pipeline_cycle(_wo(tmp_path),
                                 dispatch_client=FakeDispatch(),
@@ -115,6 +116,7 @@ def test_mode_off_means_legacy(tmp_path, monkeypatch):
 
 
 def test_mode_unset_means_legacy(tmp_path, monkeypatch):
+    # MIXED: unset->legacy (PROPERTY); flags mode pin (CHANGE-DETECTION)
     _env(monkeypatch)
     r = burn.run_pipeline_cycle(_wo(tmp_path),
                                 dispatch_client=FakeDispatch(),
@@ -124,6 +126,7 @@ def test_mode_unset_means_legacy(tmp_path, monkeypatch):
 
 
 def test_shadow_plans_not_dispatch(tmp_path, monkeypatch):
+    # MIXED: shadow=observe+plan, enforced loop not run (PROPERTY); exact plan field pins (CHANGE-DETECTION)
     # PIPE-010 replaces the old shadow=>legacy-no-op pin. Migration
     # 11-migration.md section 4 Phase 1 is normative: shadow = observe +
     # plan. The enforced loop must NOT run (dispatch untouched), and the
@@ -151,6 +154,7 @@ def test_shadow_plans_not_dispatch(tmp_path, monkeypatch):
 
 
 def test_mode_bad_value_means_legacy(tmp_path, monkeypatch):
+    # MIXED: bad value->legacy (PROPERTY); mode()=="off" pin (CHANGE-DETECTION)
     _env(monkeypatch, mode="sometimes")
     assert flags.mode() == "off"
     r = burn.run_pipeline_cycle(_wo(tmp_path),
@@ -161,6 +165,7 @@ def test_mode_bad_value_means_legacy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforced"])
 def test_kill_overrides_any_mode(tmp_path, monkeypatch, mode):
+    # MIXED: kill overrides (PROPERTY); exact flags dict pin (CHANGE-DETECTION)
     _env(monkeypatch, mode=mode, kill="1")
     assert flags.killed() is True
     assert flags.enabled() is False
@@ -173,6 +178,7 @@ def test_kill_overrides_any_mode(tmp_path, monkeypatch, mode):
 
 
 def test_kill_truthy_spellings(tmp_path, monkeypatch):
+    # CHANGE-DETECTION: pins truthy/falsy spellings; update freely on behavior change; never cite as proof
     for v in ("1", "true", "yes", "TRUE", " Yes "):
         _env(monkeypatch, mode="enforced", kill=v)
         assert flags.killed() is True, v
@@ -182,6 +188,7 @@ def test_kill_truthy_spellings(tmp_path, monkeypatch):
 
 
 def test_flags_read_at_call_time(monkeypatch):
+    # CHANGE-DETECTION: pins flag semantics; update freely on behavior change; never cite as proof
     _env(monkeypatch)
     assert flags.mode() == "off"
     monkeypatch.setenv("PIPELINE_MODE", "enforced")
@@ -196,6 +203,7 @@ def test_flags_read_at_call_time(monkeypatch):
 
 
 def test_enforced_runs_pipeline(tmp_path, monkeypatch):
+    # MIXED: enforced->pipeline path (PROPERTY); exact partition/count pins (CHANGE-DETECTION)
     _env(monkeypatch, mode="enforced")
     disp = FakeDispatch()
     r = burn.run_pipeline_cycle(
@@ -220,6 +228,7 @@ def test_enforced_runs_pipeline(tmp_path, monkeypatch):
 
 
 def test_enforced_missing_wo_legacy(tmp_path, monkeypatch):
+    # MIXED: missing WO->legacy (PROPERTY); "error" in r pin (CHANGE-DETECTION)
     _env(monkeypatch, mode="enforced")
     r = burn.run_pipeline_cycle(tmp_path / "nope.txt",
                                 dispatch_client=FakeDispatch(),

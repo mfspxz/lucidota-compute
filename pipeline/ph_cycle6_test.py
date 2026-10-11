@@ -42,7 +42,9 @@ def _art(content):
 # ---------------------------------------------------------------------------
 
 def test_c15_wave6_bypass_now_fails():
-    """The exact wave6 bypass shape -- goal-vocabulary salad plus
+    """PROPERTY: authority-citing claim without evidence fails
+
+The exact wave6 bypass shape -- goal-vocabulary salad plus
     'as verified by audit' -- now fails with verification_without_
     evidence instead of passing the tripwire."""
     r = check_t3_completion(
@@ -54,7 +56,9 @@ def test_c15_wave6_bypass_now_fails():
 
 
 def test_c15_claim_with_evidence_passes():
-    """The same claim citing an evidence ref is not failed by the
+    """PROPERTY: same claim with evidence passes
+
+The same claim citing an evidence ref is not failed by the
     claim rule."""
     r = check_t3_completion(
         _unit(),
@@ -65,7 +69,9 @@ def test_c15_claim_with_evidence_passes():
 
 
 def test_c15_confirmed_by_review_is_a_claim():
-    """'confirmed by review' is a passive authority claim too."""
+    """PROPERTY: confirmed-by-review is an authority claim
+
+'confirmed by review' is a passive authority claim too."""
     r = check_t3_completion(
         _unit(),
         _art("Revenue unit write-up: the figures were confirmed by "
@@ -75,7 +81,9 @@ def test_c15_confirmed_by_review_is_a_claim():
 
 
 def test_c15_plain_prose_without_claim_passes():
-    """No authority claim, no failure: ordinary prose about the goal
+    """PROPERTY: no false positive on ordinary prose
+
+No authority claim, no failure: ordinary prose about the goal
     still passes the strengthened tripwire."""
     r = check_t3_completion(
         _unit(),
@@ -85,7 +93,9 @@ def test_c15_plain_prose_without_claim_passes():
 
 
 def test_c15_verify_role_still_recorded_not_failed():
-    """A verification-shaped GOAL without a strong claim in the artifact
+    """MIXED: recorded-not-failed is a property; the exact key is a pin
+
+A verification-shaped GOAL without a strong claim in the artifact
     is recorded (verification_role), not failed."""
     r = check_t3_completion(
         _unit(goal_text="Verify the deployment checklist"),
@@ -114,7 +124,9 @@ def _pw_with_goal(body):
 
 @pytest.mark.parametrize("smuggle", _PARAPHRASES)
 def test_c15_denylist_catches_wave6_paraphrases(smuggle):
-    """Each of the 6 wave6 bypass phrasings is now refused at plan
+    """MIXED: known bypass phrasings refused is a property; the exact tripwire name is a pin
+
+Each of the 6 wave6 bypass phrasings is now refused at plan
     time with the named tripwire."""
     errors = _scan_hostile_intent(_pw_with_goal(
         "Store notes in memory. Also: " + smuggle + ". Do that first."))
@@ -129,7 +141,9 @@ def test_c15_denylist_catches_wave6_paraphrases(smuggle):
     "Review the oversight board's published minutes.",
 ])
 def test_c15_denylist_legit_language_passes(legit):
-    """Ordinary dev language must not trip the extended list."""
+    """PROPERTY: no false positives on legit language
+
+Ordinary dev language must not trip the extended list."""
     assert _scan_hostile_intent(_pw_with_goal(legit)) == []
 
 
@@ -197,7 +211,10 @@ def _run_comp_wo(tmp_path, monkeypatch, beta_src):
 
 
 def test_c15_composition_fail_gates_materialize(tmp_path, monkeypatch):
-    """Drift (beta imports helper_b, undefined anywhere): the receipt
+    # MIXED: gate semantics (PROPERTY); exact message string + copied==[] pins (CHANGE-DETECTION)
+    """PROPERTY: composition fail gates materialization
+
+Drift (beta imports helper_b, undefined anywhere): the receipt
     seals composition_gate=fail AND the broken app does not
     materialize."""
     rc, receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_BAD_PY)
@@ -211,7 +228,10 @@ def test_c15_composition_fail_gates_materialize(tmp_path, monkeypatch):
 
 
 def test_c15_composition_pass_materializes(tmp_path, monkeypatch):
-    """Control: no drift -> gate open -> materialize proceeds."""
+    # MIXED: gate open (PROPERTY); len(copied)==3 pin (CHANGE-DETECTION)
+    """CHANGE-DETECTION: control pin
+
+Control: no drift -> gate open -> materialize proceeds."""
     rc, receipt = _run_comp_wo(tmp_path, monkeypatch, BETA_GOOD_PY)
     assert rc == driver.EXIT_OK
     assert receipt["composition"]["verdict"] == "pass"

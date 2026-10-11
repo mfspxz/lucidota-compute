@@ -147,6 +147,7 @@ def test_stale_policy_receipt_fails(tmp_path):
 
 
 def test_policy_version_pin():
+    # CHANGE-DETECTION: pins gov-1.1 policy version; update freely on behavior change; never cite as proof
     # Single source of truth is router.POLICY_VERSION (TM-6); this pin
     # fails on drift.
     assert GOVERNOR_POLICY_VERSION == router.POLICY_VERSION == "gov-1.1"

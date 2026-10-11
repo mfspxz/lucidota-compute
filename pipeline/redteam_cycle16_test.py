@@ -241,6 +241,7 @@ def _write_wo(tmp_path, text, name="wo.txt"):
 
 
 def test_c16_driver_retry_seals(tmp_path, monkeypatch):
+    # MIXED: retry seals attempts (PROPERTY); exact sleep schedule pin (CHANGE-DETECTION)
     """run_exec retry: attempt 1 fails (adapter_exception, retryable),
     attempt 2 completes. The two attempts land on distinct artifact paths
     and every sealed attempt receipt matches its own file bytes.
@@ -335,6 +336,7 @@ def test_c16_fifo_attempt_retry_recovers(tmp_path):
 
 
 def test_c16_tamper_event_shape(tmp_path):
+    # MIXED: tamper events recorded (PROPERTY); exact event-dict shape pin (CHANGE-DETECTION)
     """The driver's tamper event dict shape: task/tier/attempt/reason/
     artifact_ref/at — the run receipt seals exactly this list."""
     alloc = _one_alloc(tmp_path)

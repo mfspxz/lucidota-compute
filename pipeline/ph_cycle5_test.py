@@ -31,7 +31,10 @@ from falsification import append as fl_append, verify as fl_verify
 # ---------------------------------------------------------------------------
 
 def test_c14_code_ref_stable_and_shaped():
-    """Two reads of the live tree agree; shape is pinned."""
+    # MIXED: two reads agree (PROPERTY); kind/hash/files/git_head shape pins (CHANGE-DETECTION)
+    """MIXED: code-ref stability is a property; kind, hex length, and counts are pins
+
+Two reads of the live tree agree; shape is pinned."""
     a = _pipeline_code_ref()
     b = _pipeline_code_ref()
     assert a == b
@@ -42,7 +45,9 @@ def test_c14_code_ref_stable_and_shaped():
 
 
 def test_c14_code_ref_sensitive_to_bytes(tmp_path):
-    """One changed byte (or one added file) changes the tree hash: a
+    """PROPERTY: one-byte change moves the hash
+
+One changed byte (or one added file) changes the tree hash: a
     torn-but-valid edit produces a distinguishable receipt."""
     d = tmp_path / "p"
     d.mkdir()
@@ -56,7 +61,10 @@ def test_c14_code_ref_sensitive_to_bytes(tmp_path):
 
 
 def test_c14_code_ref_in_receipt(tmp_path, monkeypatch):
-    """A driver run seals pipeline_code_ref into the run receipt."""
+    # CHANGE-DETECTION: pins receipt code-ref field shape; update freely on behavior change; never cite as proof
+    """MIXED: receipt sealing the code ref is a property; equality with the live ref is a pin
+
+A driver run seals pipeline_code_ref into the run receipt."""
     monkeypatch.chdir(tmp_path)
     wo = tmp_path / "wo.txt"
     wo.write_text(
@@ -99,7 +107,9 @@ def _wlog(tmp_path):
 
 
 def test_c14_witness_truncation_detected(tmp_path):
-    """Dropping the tail entry: the in-file chain still verifies, but
+    """PROPERTY: out-of-band truncation detected
+
+Dropping the tail entry: the in-file chain still verifies, but
     the witness (published head ahead of the log tail) breaks."""
     log, wit = _wlog(tmp_path)
     for i in range(3):
@@ -113,7 +123,9 @@ def test_c14_witness_truncation_detected(tmp_path):
 
 
 def test_c14_witness_rewrite_detected(tmp_path):
-    """Rewriting the tail entry's severity and recomputing its hash by
+    """PROPERTY: out-of-band rewrite detected
+
+Rewriting the tail entry's severity and recomputing its hash by
     hand (without touching the witness): the witness hash diverges."""
     log, wit = _wlog(tmp_path)
     for i in range(2):
@@ -133,7 +145,10 @@ def test_c14_witness_rewrite_detected(tmp_path):
 
 
 def test_c14_witness_rewrite_boundary(tmp_path):
-    """Documented residual: a full rewrite performed THROUGH this
+    # CHANGE-DETECTION: pins the documented module-consistent rewrite residual; update if closed; never cite as proof
+    """CHANGE-DETECTION: pins the documented residual boundary
+
+Documented residual: a full rewrite performed THROUGH this
     module forges the witness consistently, so verify() passes. The
     witness defeats out-of-band edits, not a knowledgeable writer with
     access to both files (true independence needs the ledger)."""
@@ -148,7 +163,9 @@ def test_c14_witness_rewrite_boundary(tmp_path):
 
 
 def test_c14_witness_missing_is_not_a_violation(tmp_path):
-    """Fresh setups without a witness file still verify clean."""
+    """CHANGE-DETECTION: pins fresh-setup compatibility
+
+Fresh setups without a witness file still verify clean."""
     log, wit = _wlog(tmp_path)
     fl_append(log, {"claim_id": "c0", "severity": "LOW"},
               witness_path=tmp_path / "elsewhere.json")
@@ -182,7 +199,9 @@ HELLO_PY = '# write the deterministic hello unit\nprint("deterministic hello")\n
 
 
 def test_c14_deterministic_exempt_from_budget(tmp_path, monkeypatch):
-    """The track-f repro shape (budget 2: one live goal + one
+    """PROPERTY: deterministic units never spend budget
+
+The track-f repro shape (budget 2: one live goal + one
     deterministic goal + the T1 kit): the deterministic unit must not be
     blocked, and the budget must count true invocations only.
 

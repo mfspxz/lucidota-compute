@@ -227,6 +227,7 @@ MAT_WO = BASE_WO.replace(
 
 
 def test_materialize_dir_parses():
+    # CHANGE-DETECTION: pins materialize_dir parse; update freely on behavior change; never cite as proof
     pw, errors = workorder.parse_workorder(MAT_WO, created_by="test")
     assert pw is not None and errors == []
     assert pw.to_dict()["materialize_dir"] == "apphome"
@@ -265,6 +266,7 @@ def test_materialize_copies_artifacts(tmp_path, monkeypatch):
 
 
 def test_materialize_cli_flag_overrides(tmp_path, monkeypatch):
+    # CHANGE-DETECTION: pins CLI override behavior; update freely on behavior change; never cite as proof
     monkeypatch.chdir(tmp_path)
     wo = _write(tmp_path, BASE_WO)  # no trailer
     args = driver.parse_args([str(wo), "--live", "--run-dir", "runs",

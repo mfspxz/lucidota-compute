@@ -178,6 +178,7 @@ def test_10b_adapter_import_failures():
 
 
 def test_10b_adapter_contract():
+    # MIXED: adapter contract (PROPERTY); exact {'ok': True} dict pin (CHANGE-DETECTION)
     """A class without execute, or with a non-callable execute, is a
     plain spec error -- never a late AttributeError mid-dispatch."""
     with pytest.raises(AdapterSpecError):

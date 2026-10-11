@@ -237,6 +237,7 @@ def test_t_retryloop_exhaustion_dead_letters():
 # ---------------------------------------------------------------------------
 
 def test_t_prompt_version_ordering():
+    # CHANGE-DETECTION: pins version ordering; update freely on behavior change; never cite as proof
     from pipeline.prompts import _version_key
     assert sorted(["2", "10", "1.2.3", "1.10"],
                   key=_version_key) == ["1.2.3", "1.10", "2", "10"]
@@ -265,6 +266,7 @@ def test_t_prompt_wrong_sha_rejected():
 
 
 def test_t_prompt_pin_returns_latest():
+    # CHANGE-DETECTION: pins latest-version resolution; update freely on behavior change; never cite as proof
     from pipeline.prompts import PromptRegistry
     reg = PromptRegistry()
     reg.register("p", "1", "one", hashlib.sha256(b"one").hexdigest())

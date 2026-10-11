@@ -69,6 +69,7 @@ def parse_err(text, needle, **kw):
 # ---------------------------------------------------------------- valid shapes
 
 def test_valid_minimal_parses():
+    # CHANGE-DETECTION: pins exact parse output shape; update freely on behavior change; never cite as proof
     pw = parse_ok()
     d = pw.to_dict()
     assert d["schema"] == SCHEMA_ID
@@ -118,6 +119,7 @@ def test_goal_body_verbatim():
 
 
 def test_created_by_at_recorded():
+    # CHANGE-DETECTION: pins metadata fields; update freely on behavior change; never cite as proof
     pw = parse_ok(created_by="zack", created_at="2026-01-02T03:04:05+00:00")
     assert pw.created_by == "zack"
     assert pw.created_at == "2026-01-02T03:04:05+00:00"
@@ -144,12 +146,14 @@ def test_manifest_equal_values_no_conflict():
 
 
 def test_spec_documents_grammar():
+    # CHANGE-DETECTION: pins spec doc content; update freely on behavior change; never cite as proof
     for token in ("Objective:", "Development rules:", "Goal <N>",
                   "Depends-On:", "Group:", "Done-When:", "i64"):
         assert token in WORKORDER_TEXT_SPEC
 
 
 def test_required_allowed_fields_present():
+    # CHANGE-DETECTION: pins field vocabulary; update freely on behavior change; never cite as proof
     assert set(REQUIRED_FIELDS["typed-work-order"]) == {
         "schema", "work_order_id", "objective", "development_rules",
         "goals", "source_sha256", "created_by", "created_at"}
@@ -430,6 +434,7 @@ def test_validate_tiering_catches_bad_numbering():
 
 
 def test_tier_validators_registry():
+    # CHANGE-DETECTION: pins registry membership; update freely on behavior change; never cite as proof
     assert set(TIER_VALIDATORS) == {"tier3_eligible", "validate_tiering"}
 
 
@@ -471,6 +476,7 @@ def _parse(text):
 
 
 def test_max_provider_calls_parsed():
+    # CHANGE-DETECTION: pins budget-directive parse shape; update freely on behavior change; never cite as proof
     pw, errors = _parse(_WO_BUDGET)
     assert errors == []
     assert pw is not None
@@ -479,6 +485,7 @@ def test_max_provider_calls_parsed():
 
 
 def test_max_provider_calls_absent_is_none():
+    # CHANGE-DETECTION: pins absent-is-None; update freely on behavior change; never cite as proof
     text = _WO_BUDGET.replace("\nMax-Provider-Calls: 4\n", "\n")
     pw, errors = _parse(text)
     assert errors == []
@@ -533,6 +540,7 @@ Done-When: normal exists
 
 
 def test_deterministic_trailers_parsed():
+    # CHANGE-DETECTION: pins trailer parse shape; update freely on behavior change; never cite as proof
     pw, errors = _parse(_WO_DET)
     assert errors == []
     assert pw is not None

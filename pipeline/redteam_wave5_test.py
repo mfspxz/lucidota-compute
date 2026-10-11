@@ -390,6 +390,7 @@ def test_rt5_bad_tier_values_rejected(tier):
 # ---------------------------------------------------------------------------
 
 def test_rt5_thread_race_no_double_spend(tmp_path):
+    # MIXED: no double spend (PROPERTY); exact 39-thread count pin (CHANGE-DETECTION)
     c = make_coord(tmp_path)
     pool = nvidia_pool_id(c)
     ok_count = [0]

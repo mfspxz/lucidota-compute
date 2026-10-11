@@ -76,6 +76,7 @@ def test_same_text_different_version_allowed():
 
 
 def test_pin_resolves_latest_numeric_not_lexical():
+    # CHANGE-DETECTION: pins numeric-not-lexical resolution; update freely on behavior change; never cite as proof
     reg = PromptRegistry()
     for v in ("1", "2", "9", "10", "1.2"):
         reg.register("num", v, f"text {v}", _sha(f"text {v}"))
@@ -120,6 +121,7 @@ def test_get_returns_str_immutable():
 
 
 def test_prompt_ids_and_versions_deterministic():
+    # CHANGE-DETECTION: pins sorted ordering; update freely on behavior change; never cite as proof
     reg = PromptRegistry()
     reg.register("b-id", "1", "b", _sha("b"))
     reg.register("a-id", "2", "a2", _sha("a2"))
@@ -138,6 +140,7 @@ def test_registry_instances_are_isolated():
 # ---------------------------------------------------------------- default prompt
 
 def test_default_prompt_seeded_and_pinned():
+    # CHANGE-DETECTION: pins shipped default prompt content; update freely on behavior change; never cite as proof
     assert PROMPTS_VERSION == "prompts/1"
     assert DEFAULT_PROMPT_ID in prompt_ids()
     version, sha = pin(DEFAULT_PROMPT_ID)
@@ -148,6 +151,7 @@ def test_default_prompt_seeded_and_pinned():
 
 
 def test_default_prompt_is_marked_placeholder():
+    # CHANGE-DETECTION: pins placeholder wording; update freely on behavior change; never cite as proof
     text = get(DEFAULT_PROMPT_ID, DEFAULT_PROMPT_VERSION)
     lowered = text.lower()
     assert "placeholder" in lowered
@@ -172,6 +176,7 @@ def test_default_prompt_re_register_different_text_rejected():
 # ---------------------------------------------------------------- disk index
 
 def test_verify_disk_index_clean_on_shipped_index(tmp_path):
+    # CHANGE-DETECTION: pins shipped index state; update freely on behavior change; never cite as proof
     import pathlib
     shipped = pathlib.Path(__file__).resolve().parent.parent / "pipeline-prompts" / "INDEX.json"
     assert shipped.is_file(), "pipeline-prompts/INDEX.json missing"
@@ -213,6 +218,7 @@ def test_verify_disk_index_detects_unregistered_entry(tmp_path):
 
 
 def test_disk_file_bytes_identical_to_registry():
+    # CHANGE-DETECTION: pins disk/registry consistency; update freely on behavior change; never cite as proof
     import pathlib
     p = (pathlib.Path(__file__).resolve().parent.parent
          / "pipeline-prompts" / DEFAULT_PROMPT_ID
