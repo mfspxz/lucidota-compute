@@ -211,3 +211,39 @@ lane's seq 263 chains cleanly and is not the cause.
 
 **Tests:** `python3 -m pipeline.falsification append` — schema gate
 passed; entry sealed as seq 263 (entry_hash b7625a40…).
+
+## Brutal-audit rollout round 3, lane 9 — re-seal seq 262 (chain integrity repair, 2026-10-10 ~22:00 PDT)
+
+**Scope:** `falsification.jsonl` seq 265 (new).
+
+**Repair.** verify() reported `line 262: entry_hash mismatch` on the F-RT3
+class-closure entry (lane 1, commit `3eb9406`, claim_id
+`closure/F-RT3-airgap-chunk-tag-2026-10-10`). Diagnosis: NOT content
+tampering — line 262's bytes are byte-identical between `3eb9406` and HEAD.
+The stored seal `e0ebe8ad…` was computed at append time with a non-module
+canonicalization that does not match the module's `_entry_hash` over
+`{schema,seq,prev_hash,chained_at,entry}`; the module recomputes
+`bf05bc04…` → mismatch. History is append-only and fail-closed: line 262
+was NOT rewritten. Instead seq 265 (`claim_id=reseal/falsification-seq-262-2026-10-10`,
+kind=chain-reseal) was appended via the module's own append path (the
+module's canonicalization is the reference the seal must match), and it:
+(1) references seq 262; (2) declares the F-RT3 class-closure claim
+UNCHANGED (lane-1 round-3 report — chain closure held, airgap-toolkit
+commits `3222f9b`+`b1f79a2`, 20/20 closure tests green, 200/200 randomized
+scheme-knowing attacks fail closed); (3) declares seq 262's seal INVALID
+(mis-sealed at append, content verified untampered via git byte-identity);
+(4) marks 262 SUPERSEDED-BY-RESEAL with the link to seq 265.
+
+**verify() before/after.** BEFORE: `line 249: unchained entry after chained
+entries` (grandfathered scar, seq 260) + `line 262: entry_hash mismatch`.
+AFTER: verify() still mechanically reports both — a mis-sealed entry is
+hash-mismatched forever by design; the repair is documentary, not
+mechanical. The defined end state: the violation list is
+[249 = grandfathered scar (seq 260), 262 = documented mis-seal (re-sealed
+by seq 265)]; nothing new appeared, nothing was forced. Integrity status
+remains MISMATCH vs the ledger-published head (head published at seq 261,
+log tail now 265 — ledger-head tripwire, lane-5 coverage).
+
+**Prose generation:** DeepSeek deepseek-flash attempt (temp 0.1) CoT-leaked;
+fell back to `direct` authoring. Leak logged in
+`~/workspace/model-behavior/LEDGER.md` (2026-10-11T05:1xZ entry).
