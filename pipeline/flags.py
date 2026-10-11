@@ -1,3 +1,8 @@
+# DEPRECATED (2026-10-10, rust-audit converter B): ported to Rust at
+# ~/workspace/rust-audit/rs-compute/src/bin/flags-rs.rs — 5 Rust unit tests
+# green, 18 differential cases byte-identical vs this module.
+# ARCHIVED, not deleted: this file still runs unchanged. Do not modify;
+# fix the Rust port instead. See ~/workspace/rust-audit/RUST-AUDIT.md.
 """PIPE-006 -- pipeline feature flags.
 
 Exact contract: SPEC/11-migration.md section 3.
