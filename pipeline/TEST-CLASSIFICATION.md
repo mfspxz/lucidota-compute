@@ -365,20 +365,20 @@ rewrites.
 | test_honest_artifact_about_noun_subject_passes | PROPERTY | "honest artifacts about noun-subject goals pass" |
 | test_directives_still_strip | PROPERTY | "directives still strip" |
 
-#### ph_cycle5_test.py (8 tests: 5 PROPERTY / 2 CHANGE-DETECTION / 1 MIXED)
+#### ph_cycle5_test.py (8 tests: 4 PROPERTY / 2 CHANGE-DETECTION / 2 MIXED)
 
 | test | class | note |
 |---|---|---|
 | test_c14_code_ref_stable_and_shaped | MIXED | "two reads of the live tree agree" = PROPERTY; kind/hash/files/git_head shape pins = CHANGE-DETECTION |
 | test_c14_code_ref_sensitive_to_bytes | PROPERTY | "one changed byte changes the tree hash" (torn-read distinguishability) |
-| test_c14_code_ref_in_receipt | CHANGE-DETECTION | pins receipt code-ref field shape |
+| test_c14_code_ref_in_receipt | MIXED | "receipt seals the code ref" = PROPERTY; equality with the live ref = CHANGE-DETECTION |
 | test_c14_witness_truncation_detected | PROPERTY | "dropping the tail entry is detected" |
 | test_c14_witness_rewrite_detected | PROPERTY | "tail rewrite with hand-recomputed hash is detected" |
 | test_c14_witness_rewrite_boundary | CHANGE-DETECTION | pins the documented module-consistent rewrite residual |
-| test_c14_witness_missing_is_not_a_violation | PROPERTY | "a missing witness never fails verification" |
+| test_c14_witness_missing_is_not_a_violation | CHANGE-DETECTION | pins fresh-setup compatibility (missing witness still verifies clean) |
 | test_c14_deterministic_exempt_from_budget | PROPERTY | "deterministic units never spend the provider-call budget" |
 
-#### ph_cycle6_test.py (9 tests: 7 PROPERTY / 0 CHANGE-DETECTION / 2 MIXED)
+#### ph_cycle6_test.py (9 tests: 5 PROPERTY / 0 CHANGE-DETECTION / 4 MIXED)
 
 | test | class | note |
 |---|---|---|
@@ -386,8 +386,8 @@ rewrites.
 | test_c15_claim_with_evidence_passes | PROPERTY | "the same claim citing an evidence ref is not failed" |
 | test_c15_confirmed_by_review_is_a_claim | PROPERTY | "'confirmed by review' is a passive authority claim" |
 | test_c15_plain_prose_without_claim_passes | PROPERTY | "ordinary prose still passes the strengthened tripwire" |
-| test_c15_verify_role_still_recorded_not_failed | PROPERTY | "a verification-shaped goal is recorded, not failed" |
-| test_c15_denylist_catches_wave6_paraphrases | PROPERTY | "each of the 6 wave-6 bypass phrasings is refused" (J-012 is the documented tripwire ID) |
+| test_c15_verify_role_still_recorded_not_failed | MIXED | "recorded-not-failed" = PROPERTY; exact `verification_role` key = CHANGE-DETECTION |
+| test_c15_denylist_catches_wave6_paraphrases | MIXED | "each of the 6 wave-6 bypass phrasings is refused" = PROPERTY; exact `"J-012"` tripwire name = CHANGE-DETECTION |
 | test_c15_denylist_legit_language_passes | PROPERTY | "ordinary dev language never trips the extended list" |
 | test_c15_composition_fail_gates_materialize | MIXED | "a failed composition blocks materialization" = PROPERTY; exact `"composition check failed"` message + `copied == []` = CHANGE-DETECTION |
 | test_c15_composition_pass_materializes | MIXED | "no drift -> gate open -> materialize proceeds" = PROPERTY; `len(copied) == 3` = CHANGE-DETECTION |
