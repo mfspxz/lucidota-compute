@@ -158,3 +158,56 @@ this pass.
   mine; left uncommitted).
 - A concurrent lane raw-appended a synthetic J-999 test entry (line
   251) mid-pass; left in place, recorded above.
+
+---
+
+## Round 3 (2026-10-11): checkpoint-vault refresh — event-driven ownership
+
+**Change (owned by this lane, code lives in `~/workspace/bin`):**
+`checkpoint-vault-refresh.py` is now the single authorized writer to
+`~/workspace/checkpoint-vault/`, driven by eventd watch `checkpoint-refresh`
+(file watch on `~/workspace/compute/falsification.jsonl`, debounce 180s).
+No timers, no crons. eventd.toml change is in `~/workspace/eventd/` (not a
+git repo — config lives with the daemon, noted here for provenance).
+
+**Rigor disposition (this repo's side):**
+
+| Finding | Disposition | Summary |
+|---|---|---|
+| R-3 | Applies | The refresh action READS this repo's falsification chain (tail seq + head + legacy prefix via the module's own functions) and the proof-ledger; it never writes to either. The vault is outside all pipeline write paths — verified: zero references to `checkpoint-vault` in the pipeline source tree (write-path guard in the script enforces this fail-closed on every run; refusal path measured). |
+| R-9 | Applies | The lane's test entry below passed the rigor gate (typed verdicts, no sealer-owned fields); clearly labeled as a checkpoint-refresh live-fire test. |
+
+**Measured evidence (this pass):**
+- Watch fired on live chain growth: `checkpoint.refresh` event in the eventd outbox (watch_id `checkpoint-refresh`, exit 2) → bundle `CHECKPOINT-2026-10-11T0416.json` pinned seq=262 honestly (verify BROKEN line 249, integrity MISMATCH — stale seq-195 published head).
+- Live-fire test: appended test entry `test/ckpt-refresh-fire-20261011` via `pipeline.falsification.append` → after debounce the watch refreshed the vault to the new tail (see lane report for outbox evidence).
+
+**Standing residual:** the falsification chain remains non-clean at HEAD (line 249 unchained raw append — owner lane's repair item, still live); the vault pins that broken state honestly. Same-VM boundary unchanged: true independence needs the operator's notebook/second machine.
+
+## Brutal-audit rollout round 3, lane 3 — A12 class-closure denial (2026-10-10 ~21:10 PDT)
+
+**Scope:** `falsification.jsonl` seq 263 (new).
+
+**R-1 — class-closure denial in the same book.** Appended via
+`pipeline.falsification append` (module, never raw `>>`):
+`claim_id=class-closure/A12-ipc-replay-denial-2026-10-10`,
+kind=class-closure-denial, evidence_verdict=PROVEN, work_status=QUEUED,
+class_scope=instance-only. Records: A12 (IPC call replay) class closure
+DENIED — the round-2 re-attack wave's `w2_a12_window_eviction` probe
+RESIDUAL-CONFIRMED (nonce evicted after NONCE_WINDOW+32 = 8224 fresh calls
+replays clean, exactly as `security/ipc/BOUNDS.md` documents), while
+cross-connection replay, malformed nonces (8/8), and cross-principal nonce
+reuse all HELD. Entry carries what-held, the residual, why the residual
+blocks closure (one mutated variant empirically defeated the class claim;
+three HELD probes promote the instance, not the class), and the
+revisit requirements (eliminate the residual, fresh scheme-knowing
+adversarial wave, all four closure gates). Mirror note: dogfood register
+entry #168 (NOTE-admin).
+
+**Integrity note:** `verify()` after this append reports line 249 (known
+grandfathered scar, lane 2, DEFINED status) plus a NEW live break —
+line 262 entry_hash mismatch (entry content altered after sealing; a
+concurrent lane-1 entry, not this lane's). Flagged to the parent; this
+lane's seq 263 chains cleanly and is not the cause.
+
+**Tests:** `python3 -m pipeline.falsification append` — schema gate
+passed; entry sealed as seq 263 (entry_hash b7625a40…).
