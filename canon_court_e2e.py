@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 CDIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, CDIR)
@@ -68,8 +69,8 @@ def main() -> int:
     # --- sandbox claims + PL ledger (module-level redirect, test pattern) ---
     sb_claims = os.path.join(tmp, "claims.jsonl")
     sb_pl = os.path.join(tmp, "pl.jsonl")
-    court.CLAIMS_PATH = sb_claims
-    court.PL_LEDGER_PATH = sb_pl
+    court.CLAIMS_PATH = Path(sb_claims)
+    court.PL_LEDGER_PATH = Path(sb_pl)
 
     # --- craft a chained PL ledger with real hashes ---
     prev = "GENESIS"

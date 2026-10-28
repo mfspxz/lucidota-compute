@@ -217,9 +217,22 @@ def _canon_basis() -> tuple:
     import time as _t
     import os as _os
     now = _t.time()
-    # Cache key includes the canon binary path and CANON_DIR: a redirected
-    # (sandboxed) canon is a different normative authority.
-    cache_key = (CANON_BIN, _os.environ.get("CANON_DIR", ""))
+    # Cache key includes the canon binary path, CANON_DIR, AND the
+    # mtime/size fingerprint of all four stores. A redirected (sandboxed)
+    # canon is a different normative authority, and a tampered store must
+    # invalidate the cache within the TTL — otherwise a verified snapshot
+    # from before the tamper would still yield verdicts (Gate B e2e
+    # corrupt-canon case). Default dir mirrors canon store::canon_dir().
+    _store_dir = _os.environ.get("CANON_DIR", "/home/hatch/workspace/canon")
+    _fp = []
+    for _f in ("constitution.jsonl", "contracts.jsonl", "decisions.jsonl",
+               "supersessions.jsonl"):
+        try:
+            _st = _os.stat(_os.path.join(_store_dir, _f))
+            _fp.append((_f, _st.st_mtime_ns, _st.st_size))
+        except OSError:
+            _fp.append((_f, None, None))
+    cache_key = (CANON_BIN, _store_dir, tuple(_fp))
     cached = _canon_cache.get(cache_key)
     if cached and now - cached["at"] < _CANON_TTL_SECONDS:
         info = dict(cached["info"])
