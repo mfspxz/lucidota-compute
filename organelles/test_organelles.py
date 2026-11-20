@@ -79,7 +79,68 @@ def test_no_secrets():
         for op in m["contracts"]:
             assert len(op["op"]) <= 64
 
-TESTS = [test_manifests_ok, test_dispatch_cov, test_exec_json_ok, test_adapter_smoke, test_no_secrets]
+def test_socket_single_owner():
+    """Second adapter on a live socket path refuses; stale file is reclaimed.
+
+    Regression for the Step 5 socket collision: before the fix, B silently
+    stole A's path and A was orphaned. Socket lives in a temp dir (not /tmp
+    work product — ephemeral runtime socket, removed by the test).
+    """
+    import socket as _socket
+    import tempfile, time, signal
+    d = tempfile.mkdtemp(prefix="adapter-single-owner-")
+    sp = os.path.join(d, "organelle-host.sock")
+    procs = []
+
+    def start():
+        p = subprocess.Popen([sys.executable, os.path.join(ROOT, "adapter.py"),
+                              "--sock", sp], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        procs.append(p)
+        return p
+
+    def wait_listening(timeout=10.0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                s.settimeout(2)
+                s.connect(sp)
+                s.close()
+                return True
+            except OSError:
+                time.sleep(0.05)
+        return False
+
+    try:
+        a = start()
+        assert wait_listening(), "first adapter did not start listening"
+        b = start()
+        try:
+            rc = b.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _fail("second adapter did not refuse (still running after 10s)")
+        assert rc != 0, "second adapter exited 0; expected nonzero refusal"
+        out = b.stdout.read()
+        assert "live adapter already owns" in out, "refusal message missing: %r" % out[-300:]
+        assert a.poll() is None, "first adapter died during second start"
+        assert wait_listening(), "first adapter stopped answering after refusal"
+        # stale-file reclaim: kill -9 the owner, file remains, new start works
+        a.send_signal(signal.SIGKILL)
+        a.wait(timeout=5)
+        assert os.path.exists(sp), "killed owner's socket file vanished"
+        c = start()
+        assert wait_listening(), "replacement adapter did not reclaim stale socket"
+        assert c.poll() is None, "replacement adapter exited"
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+TESTS = [test_manifests_ok, test_dispatch_cov, test_exec_json_ok, test_adapter_smoke, test_no_secrets, test_socket_single_owner]
 
 def main():
     fails = 0
