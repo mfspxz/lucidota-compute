@@ -43,7 +43,13 @@ def _blake2b_bytes(data: bytes) -> str:
 
 
 def _canonical(obj: Any) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    # LCJ-1 (M5/M8a, 2026-11-20): ensure_ascii=False — raw UTF-8, matching
+    # the Rust LCJ-1 canonicalizer (fed-interop u1). Recompute-verified:
+    # all 238 stored run receipts are ASCII-only, so no stored export
+    # digest changes. Floats in a receipt still break canonicalization
+    # (LCJ-1 rejects floats) — callers must project floats first (M1 rule).
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
 
 
 def export_intoto_statement(receipt: Dict[str, Any],

@@ -1,0 +1,16 @@
+[package]
+name = "twotier"
+version = "0.1.0"
+edition = "2021"
+description = "Two-tier model routing + failure-triggered escalation ladder for the compute router (Karpathy lensA WO-ESCALATE)"
+
+[[bin]]
+name = "twotier"
+path = "src/main.rs"
+
+[lib]
+name = "twotier"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 2

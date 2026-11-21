@@ -17,6 +17,12 @@ Modes (per op — mechanical, no business logic):
 Default socket path: $XDG_RUNTIME_DIR/organelle-host.sock
 (env ORGANELLE_SOCK or --sock overrides).
 
+Single-owner discipline: serve() refuses to start when a live adapter
+already owns the socket path (connect probe); only a stale socket file
+(no listener) is unlinked. A second instance must use --sock /
+ORGANELLE_SOCK. (Before 2026-11-20 the file was unlinked unconditionally,
+so a second adapter silently stole the path and orphaned the first.)
+
 Wire replies mirror surface-unix WireResponse:
   {"id":N,"ok":bool,"output":...|null,"error":null|{"verdict":..,"reason":..},
    "receipt":"adapter-interim:sha256:<hex>"}
@@ -105,7 +111,9 @@ POSITIONAL = {
 
 def _receipt_id(payload):
     import hashlib
-    canon = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    # LCJ-1 (M8a, 2026-11-20): ensure_ascii=False — raw UTF-8.
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False).encode()
     return "adapter-interim:sha256:" + hashlib.sha256(canon).hexdigest()
 
 
@@ -255,14 +263,49 @@ def handle(req):
                                        "reason": "%s: %s" % (type(e).__name__, e)})
 
 
+def _live_owner(sock_path):
+    """True if a live server answers on sock_path (connect probe).
+
+    A connect that succeeds proves a listener owns the path; any OSError
+    (ENOENT, ECONNREFUSED, timeout) means no live owner — the file, if
+    present, is stale. The probe opens and closes without sending, so the
+    owner sees an empty connection and discards it.
+    """
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2)
+        s.connect(sock_path)
+    except OSError:
+        return False
+    s.close()
+    return True
+
+
 def serve(sock_path):
+    # SINGLE-OWNER discipline (Step 5 fix, 2026-11-20): the old code
+    # unconditionally unlinked an existing socket file, so a second
+    # adapter silently stole the path and orphaned the first (reproduced
+    # in lucidota-boot EVIDENCE/step5/sock-repro-BEFORE.log). Now a live
+    # owner refuses the start; only a STALE file (no listener) is
+    # unlinked. A second instance must use --sock/ORGANELLE_SOCK.
     if os.path.exists(sock_path):
+        if _live_owner(sock_path):
+            raise SystemExit(
+                "refusing to start: a live adapter already owns %s "
+                "(single-owner; use --sock or ORGANELLE_SOCK for a second "
+                "instance)" % sock_path)
         try:
             os.unlink(sock_path)
         except OSError:
             pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path)
+    try:
+        srv.bind(sock_path)
+    except OSError as e:
+        # Simultaneous-start race: probe passed, another adapter bound
+        # first. Fail closed with a clear message, not a traceback.
+        raise SystemExit("cannot bind %s: %s (another adapter may have "
+                         "just started; single-owner)" % (sock_path, e))
     srv.listen(16)
     shutdown = {"flag": False}
 
