@@ -480,5 +480,558 @@
       "notes": "wave-3: 18/28 hostile cases established; 10 fail open (documented, not hidden)"
     },
     "registered_at": "2026-10-08T22:35:32Z"
+  },
+  "cerebras/cerebras-hosted@free-2026-11-18": {
+    "identity": {
+      "source_id": "cerebras-hosted",
+      "provider_id": "cerebras",
+      "adapter_id": "adapters.cerebras",
+      "version": "free-2026-11-18",
+      "endpoint": "api.cerebras.ai",
+      "hardware": "hosted (unknown)",
+      "runtime": "hosted inference",
+      "model": "gpt-oss-120b, qwen-3.8-27b",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "chat_completion:gpt-oss-120b": {
+        "declared": null,
+        "measured": {
+          "latency_s": 0.68,
+          "rpm_limit": 1000,
+          "tpm_limit": 500000,
+          "req_per_hour": 60000,
+          "req_per_day": 1440000
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-11-19T01:52:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cerebras-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      },
+      "chat_completion:qwen-3.8-27b": {
+        "declared": null,
+        "measured": {
+          "latency_s": 0.67,
+          "rpm_limit": 450,
+          "tpm_limit": 150000,
+          "req_per_hour": 27000,
+          "req_per_day": 648000
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.95,
+          "tested_at": "2026-11-19T01:52:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cerebras-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "quota": "free tier; trial-expiry unknown (dashboard check needed)",
+      "rate_limit": "measured via headers",
+      "unit": "chat_call"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "2/2 probes OK 2026-11-18",
+      "notes": "Credential stored as custom.cerebras via authd surrogate. Shipped CLI custom.legacy-cerebras/bin/cerebras.py has a broken dynamic_credentials import path (see INFERENCE-DISCOVERY report); probes used the correct /opt/muse/skills/custom-connector-setup/bin path."
+    },
+    "registered_at": "2026-11-19T01:59:07Z"
+  },
+  "cloudflare/workers-ai-proxy@free-2026-11-18": {
+    "identity": {
+      "source_id": "workers-ai-proxy",
+      "provider_id": "cloudflare",
+      "adapter_id": "adapters.cloudflare-workers-ai",
+      "version": "free-2026-11-18",
+      "endpoint": "lucidota-ai.cutecity.workers.dev/v1/chat",
+      "hardware": "hosted (unknown)",
+      "runtime": "hosted inference (Workers AI)",
+      "model": "@cf/google/gemma-4-26b-a4b-it-external (chat); @cf/baai/bge-m3 (embed default, 1024d), bge-base-en-v1.5 (768d), bge-small-en-v1.5 (384d), bge-large-en-v1.5 (1024d), @cf/qwen/qwen3-embedding-0.6b (1024d, 8K ctx, long-chunk)",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "chat_completion:@cf/google/gemma-4-26b-a4b-it-external": {
+        "declared": null,
+        "measured": {
+          "latency_s": [
+            1.5,
+            9.21
+          ],
+          "neurons_per_tiny_request": 0.4636,
+          "daily_neuron_budget": 10000,
+          "free_allocation_resets": "00:00 UTC"
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:57:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-chat-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T02:15:51Z"
+        },
+        "status": "PROVEN"
+      },
+      "embeddings:@cf/baai/bge-m3": {
+        "declared": null,
+        "measured": {
+          "dims": 1024,
+          "latency_s": 9.05,
+          "vectors": 2,
+          "shape": [
+            2,
+            1024
+          ],
+          "usage": null,
+          "usage_note": "m3 returns no usage object (observed 2/2 calls)",
+          "neurons_per_m_tokens_docs": 1075,
+          "neurons_per_probe_est": 0.028,
+          "est_chunks_per_day_at_10k_neurons": 18600,
+          "default_model": true
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T02:10:54Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-proxy-embed-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T02:15:51Z"
+        },
+        "status": "PROVEN"
+      },
+      "embeddings:@cf/baai/bge-base-en-v1.5": {
+        "declared": null,
+        "measured": {
+          "dims": 768,
+          "latency_s": 16.44,
+          "vectors": 2,
+          "shape": [
+            2,
+            768
+          ],
+          "usage_prompt_tokens": 26,
+          "neurons_per_m_tokens_docs": 6058,
+          "neurons_per_probe_est": 0.158,
+          "est_chunks_per_day_at_10k_neurons": 3300
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T02:09:19Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-proxy-embed-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T02:15:51Z"
+        },
+        "status": "PROVEN"
+      },
+      "embeddings:@cf/baai/bge-small-en-v1.5": {
+        "declared": null,
+        "measured": {
+          "dims": 384,
+          "latency_s": 9.09,
+          "vectors": 2,
+          "shape": [
+            2,
+            384
+          ],
+          "usage_prompt_tokens": 26,
+          "neurons_per_m_tokens_docs": 1841,
+          "neurons_per_probe_est": 0.048,
+          "est_chunks_per_day_at_10k_neurons": 10900
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T02:06:12Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-proxy-embed-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T02:15:51Z"
+        },
+        "status": "PROVEN"
+      },
+      "embeddings:@cf/baai/bge-large-en-v1.5": {
+        "declared": null,
+        "measured": {
+          "dims": 1024,
+          "latency_s": 8.34,
+          "vectors": 2,
+          "shape": [
+            2,
+            1024
+          ],
+          "usage_prompt_tokens": 26,
+          "neurons_per_m_tokens_docs": 18582,
+          "neurons_per_probe_est": 0.483,
+          "est_chunks_per_day_at_10k_neurons": 1100
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T02:11:04Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-proxy-embed-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T02:15:51Z"
+        },
+        "status": "PROVEN"
+      },
+      "embeddings:@cf/qwen/qwen3-embedding-0.6b": {
+        "declared": null,
+        "measured": {
+          "dims": 1024,
+          "latency_s": 10.27,
+          "vectors": 2,
+          "shape": [
+            2,
+            1024
+          ],
+          "usage_prompt_tokens": 21,
+          "usage_neurons": 0.022566345243729295,
+          "neurons_per_m_tokens_measured": 1074.6,
+          "context_window_tokens_docs": 8192,
+          "truncation_test": {
+            "shared_prefix_tokens_measured": 871,
+            "full_text_tokens_measured": 1429,
+            "cos_fullA_fullB": 0.765607,
+            "cos_fullA_prefix": 0.872047,
+            "cos_fullB_prefix": 0.838504,
+            "truncated_at_512": false,
+            "long_call_latency_s": 15.95,
+            "long_call_tokens": 3728,
+            "long_call_neurons": 4.0060635746963245
+          },
+          "est_chunks_per_day_at_10k_neurons_500tok": 18600,
+          "est_chunks_per_day_at_10k_neurons_1400tok": 6600,
+          "long_chunk_alternative": true
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T02:14:37Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-proxy-qwen3-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T02:15:51Z"
+        },
+        "status": "PROVEN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "quota": "10000 Neurons/day free; $0.011/1000 Neurons above",
+      "rate_limit": "300 RPM text generation (non-paid models, per CF docs)",
+      "unit": "neuron"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "embeddings 5/5 models OK 2026-11-18 (via curl; urllib disconnects on long responses through the VM egress proxy); chat smoke OK post-deploy",
+      "notes": "POST /v1/embeddings is live (OpenAI-compatible, x-proxy-key auth, bge+qwen3 allowlist, default m3). No-key -> 401, bad model -> 400. qwen3 returns a usage object WITH neurons (measured 1074.6/M); m3 returns no usage object (small/base/large return prompt_tokens). BGE inputs truncate silently past ~512 tokens; qwen3 does NOT (truncation test 2026-11-18: ~871-token shared prefix + divergent tails -> cos 0.77/0.87, tails past 512 move the vectors). Neuron figures for qwen3 are measured; BGE figures are docs-rate estimates, not metered."
+    },
+    "registered_at": "2026-11-19T01:59:07Z"
+  },
+  "cloudflare/workers-ai-direct@free-2026-11-18": {
+    "identity": {
+      "source_id": "workers-ai-direct",
+      "provider_id": "cloudflare",
+      "adapter_id": "adapters.cloudflare-workers-ai",
+      "version": "free-2026-11-18",
+      "endpoint": "api.cloudflare.com/client/v4/accounts/243aabef9144fd3b8dd334cb19319e75/ai/run",
+      "hardware": "hosted (unknown)",
+      "runtime": "hosted inference (Workers AI)",
+      "model": "@cf/baai/bge-base-en-v1.5, @cf/baai/bge-m3",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "embeddings:@cf/baai/bge-base-en-v1.5": {
+        "declared": "Workers AI run endpoint serves bge embeddings",
+        "measured": null,
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:55:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/cf-embed-probe.json+~/workspace/inference-discovery/2026-11-18/cf-token-verify.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "UNKNOWN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "quota": "10000 Neurons/day free (shared with chat)",
+      "rate_limit": "unverified",
+      "unit": "neuron"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "0/2 (401 Authentication error, code 10000)",
+      "notes": "Stored CF API token is ACTIVE (tokens/verify 200) but lacks Workers AI scope \u2014 same token 401s on R2. Unblock: Zack broadens token scope or creates a Workers-AI-scoped token (secret freeze: his action), OR extend the lucidota-ai proxy with an embeddings route (build task, no token change)."
+    },
+    "registered_at": "2026-11-19T01:59:07Z"
+  },
+  "openrouter/openrouter-free@2026-11-18": {
+    "identity": {
+      "source_id": "openrouter-free",
+      "provider_id": "openrouter",
+      "adapter_id": "adapters.openrouter",
+      "version": "2026-11-18",
+      "endpoint": "openrouter.ai/api/v1",
+      "hardware": "hosted (unknown)",
+      "runtime": "hosted inference (aggregator)",
+      "model": "17 free models (see openrouter-free-models-2026-11-18.json)",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "chat_completion:nvidia/nemotron-3.5-lightning:free": {
+        "declared": null,
+        "measured": {
+          "latency_s": 1.22,
+          "cost": 0
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:51:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-free-probes.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      },
+      "chat_completion:baidu/ernie-5.5-flash-preview:free": {
+        "declared": null,
+        "measured": {
+          "latency_s": 1.78,
+          "cost": 0
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:51:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-free-probes.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      },
+      "chat_completion:cohere/north-mini-code:free": {
+        "declared": null,
+        "measured": {
+          "latency_s": 0.94,
+          "cost": 0
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:51:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-free-probes.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      },
+      "chat_completion:particle-ai/particle-1:free": {
+        "declared": null,
+        "measured": {
+          "latency_s": 1.39,
+          "cost": 0
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:51:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-free-probes.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      },
+      "chat_completion:openrouter/free": {
+        "declared": null,
+        "measured": {
+          "latency_s": 1.47,
+          "cost": 0
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:51:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-free-probes.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      },
+      "chat_completion:google/gemma-4-31b-it:free": {
+        "declared": null,
+        "measured": {
+          "http": 429,
+          "error": "temporarily rate-limited upstream"
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:51:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-free-probes.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "UNKNOWN"
+      },
+      "embeddings:any": {
+        "declared": "OpenRouter catalog contains embedding models",
+        "measured": {
+          "embedding_models_in_catalog": 0
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:50:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/openrouter-models-2026-11-18.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "DISPROVEN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "quota": "50 req/day on :free models (account holds $0 credits); 1000/day needs $10+ credits",
+      "rate_limit": "no x-ratelimit headers returned",
+      "unit": "chat_call"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "5/6 probes OK 2026-11-18 (1 transient upstream 429)",
+      "notes": "Free models are reasoning models: max_tokens=10 gets eaten by reasoning. 6 of 50 daily free requests used by these probes. Static list in openrouter.py is STALE (liquid/lfm-2.5-2.6b:free gone); use the dynamic catalog file openrouter-free-models-2026-11-18.json."
+    },
+    "registered_at": "2026-11-19T01:59:07Z"
+  },
+  "pollinations/pollinations-anonymous@2026-11-18": {
+    "identity": {
+      "source_id": "pollinations-anonymous",
+      "provider_id": "pollinations",
+      "adapter_id": "adapters.pollinations",
+      "version": "2026-11-18",
+      "endpoint": "text.pollinations.ai/openai/v1",
+      "hardware": "hosted (unknown)",
+      "runtime": "hosted inference",
+      "model": "openai (served gpt-oss-20b)",
+      "configuration": {},
+      "region": "",
+      "availability_class": "free-tier"
+    },
+    "capabilities": {
+      "chat_completion:openai": {
+        "declared": null,
+        "measured": {
+          "latency_s": 1.28,
+          "served_model": "gpt-oss-20b",
+          "user_tier": "anonymous"
+        },
+        "provenance": {
+          "source": "empirical_probe",
+          "confidence": 0.9,
+          "tested_at": "2026-11-19T01:52:00Z",
+          "environment": {},
+          "evidence_ref": "~/workspace/inference-discovery/2026-11-18/pollinations-probe.json",
+          "verified_by": "registry",
+          "verified_at": "2026-11-19T01:59:07Z"
+        },
+        "status": "PROVEN"
+      }
+    },
+    "cost_dims": {
+      "money": 0.0,
+      "quota": "anonymous tier; limits unknown",
+      "rate_limit": "unknown",
+      "unit": "chat_call"
+    },
+    "authority": {
+      "can_compute": true,
+      "can_read": false,
+      "can_write": false,
+      "can_execute": false,
+      "can_network": false,
+      "can_modify": false,
+      "can_delete": false,
+      "can_publish": false,
+      "can_access_secret": false
+    },
+    "reliability": {
+      "successful_execution_rate": "1/1 probe OK 2026-11-18",
+      "notes": "Anonymous tier, no key. /models returns exactly 1 anonymous text model (openai-fast = gpt-oss-20b reasoning). Usage shows 313 prompt tokens \u2014 provider injects a system prompt. Overflow only."
+    },
+    "registered_at": "2026-11-19T01:59:07Z"
   }
 }

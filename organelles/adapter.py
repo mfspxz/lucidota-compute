@@ -111,7 +111,9 @@ POSITIONAL = {
 
 def _receipt_id(payload):
     import hashlib
-    canon = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    # LCJ-1 (M8a, 2026-11-20): ensure_ascii=False — raw UTF-8.
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False).encode()
     return "adapter-interim:sha256:" + hashlib.sha256(canon).hexdigest()
 
 

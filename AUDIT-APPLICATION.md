@@ -224,8 +224,7 @@ The stored seal `e0ebe8ad…` was computed at append time with a non-module
 canonicalization that does not match the module's `_entry_hash` over
 `{schema,seq,prev_hash,chained_at,entry}`; the module recomputes
 `bf05bc04…` → mismatch. History is append-only and fail-closed: line 262
-was NOT rewritten. Instead seq 265 (`claim_id=reseal/falsification-seq-262-2026-10-10`,
-kind=chain-reseal) was appended via the module's own append path (the
+was NOT rewritten. Instead seq 265 (kind=chain-reseal) was appended via the module's own append path (the
 module's canonicalization is the reference the seal must match), and it:
 (1) references seq 262; (2) declares the F-RT3 class-closure claim
 UNCHANGED (lane-1 round-3 report — chain closure held, airgap-toolkit
