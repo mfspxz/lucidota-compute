@@ -514,15 +514,9 @@ def _flush_marks_locked() -> None:
     if not _mark_batch:
         return
     try:
-        recs = Q._load()
-        by_id = {r["task_id"]: r for r in recs}
-        for tid, status, dh in _mark_batch:
-            r = by_id.get(tid)
-            if r:
-                r["status"] = status
-                if dh:
-                    r["decision_hash"] = dh
-        Q._save(recs)
+        # WAVE5-3: locked batch mark; unlocked load+_save raced
+        # concurrent producers/claims and lost rows.
+        Q.mark_many(list(_mark_batch))
     except Exception as e:
         log(f"MARK-FLUSH-WARN {e}")
     _mark_batch.clear()

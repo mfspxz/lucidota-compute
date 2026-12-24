@@ -9,6 +9,7 @@ classification (PRODUCTION > VERIFICATION > MAINTENANCE > CHARACTERIZATION
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -40,6 +41,28 @@ CLASS_RANK = {"PRODUCTION": 0, "VERIFICATION": 1, "MAINTENANCE": 2,
 QUEUE_STATUSES = ("queued", "claimed", "dispatched", "executing",
                   "completed", "failed", "expired", "blocked")
 
+# WAVE5-3 lease design: claim() stamps claimed_at + lease_expires_at
+# (epoch seconds). reap_expired() returns expired "claimed" rows to
+# "queued" (version bumped = fencing token; a stale owner's later
+# _locked_update/renew_claim is refused). "dispatched"/"executing"
+# rows are NEVER reaped here — dispatch supervision owns them, and
+# requeueing one could double-dispatch. Legacy claimed rows with no
+# claimed_at have UNKNOWN age and are never reaped. Owners doing
+# long work renew_claim() before expiry.
+DEFAULT_CLAIM_TTL_SECONDS = 3600.0
+
+
+@contextlib.contextmanager
+def _lock():
+    """The one queue lock. Every read-modify-write (add append, mark,
+    claim, reap, _locked_update) holds it; the lock file itself is
+    never replaced, so all processes share one lock domain."""
+    lock_path = QUEUE_PATH.with_name(QUEUE_PATH.name + ".lock")
+    QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        yield
+
 
 def add(objective: str, required_artifact: str = "",
         priority: str = "P2", classification: str = "PRODUCTION",
@@ -60,8 +83,13 @@ def add(objective: str, required_artifact: str = "",
         "status": "queued",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    with open(QUEUE_PATH, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+    # Append under the queue lock: a concurrent mark/claim rewrite
+    # (load -> _save) can no longer lose this row, and vice versa.
+    with _lock():
+        with open(QUEUE_PATH, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
     return rec
 
 
@@ -94,9 +122,29 @@ def dropped_line_count() -> int:
 
 
 def _save(recs: list[dict]) -> None:
-    with open(QUEUE_PATH, "w") as f:
-        for r in recs:
-            f.write(json.dumps(r) + "\n")
+    """Atomic whole-file save: tmp in same dir -> fsync -> os.replace
+    -> dir fsync. A crash leaves the old or the new file, never a
+    truncated hybrid. Callers doing read-modify-write MUST hold
+    _lock() across load+save (mark/claim/reap/_locked_update do)."""
+    QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = QUEUE_PATH.with_name(
+        f"{QUEUE_PATH.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+    try:
+        with open(tmp, "w") as f:
+            for r in recs:
+                f.write(json.dumps(r) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, QUEUE_PATH)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
+    dir_fd = os.open(QUEUE_PATH.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def pending() -> list[dict]:
@@ -116,18 +164,38 @@ def to_features(rec: dict) -> TaskFeatures:
                         input_size=rec["input_size"], extra=extra)
 
 
-def mark(task_id: str, status: str, decision_hash: str = "") -> None:
-    assert status in QUEUE_STATUSES, f"unknown queue status: {status}"
-    recs = _load()
-    for r in recs:
-        if r["task_id"] == task_id:
+def mark(task_id: str, status: str, decision_hash: str = "") -> bool:
+    """Locked status mark. Returns True iff the row exists."""
+    return mark_many([(task_id, status, decision_hash)]) == 1
+
+
+def mark_many(marks: list[tuple[str, str, str]]) -> int:
+    """Batch mark under one lock + one atomic save (burn flush path).
+    Returns how many rows were found and marked."""
+    for _, status, _ in marks:
+        assert status in QUEUE_STATUSES, f"unknown queue status: {status}"
+    if not marks:
+        return 0
+    with _lock():
+        recs = _load()
+        by_id = {r["task_id"]: r for r in recs}
+        found = 0
+        for task_id, status, decision_hash in marks:
+            r = by_id.get(task_id)
+            if r is None:
+                continue
             r["status"] = status
             if decision_hash:
                 r["decision_hash"] = decision_hash
-    _save(recs)
+            found += 1
+        if found:
+            _save(recs)
+        return found
 
 
-def claim(task_id: str, claimant: str) -> int | None:
+def claim(task_id: str, claimant: str,
+          ttl_seconds: float = DEFAULT_CLAIM_TTL_SECONDS,
+          now: float | None = None) -> int | None:
     """CAS claim — org-030 ref-lease-queue adoption (INX-010).
 
     Mirrors ref-lease-queue's `Store::cas` + `LeaseQueue::claim`:
@@ -137,10 +205,14 @@ def claim(task_id: str, claimant: str) -> int | None:
     is still "queued" at that moment. Exactly one competing
     claimant can win a given row; every other claimant gets
     None and moves on. Returns the new version on a win.
+
+    WAVE5-3: the win also stamps claimed_at + lease_expires_at
+    (epoch seconds); reap_expired() requeues the row if the
+    lease lapses with no dispatch created.
     """
-    lock_path = QUEUE_PATH.with_name(QUEUE_PATH.name + ".lock")
-    with open(lock_path, "a") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    assert ttl_seconds > 0, ttl_seconds
+    now = time.time() if now is None else now
+    with _lock():
         recs = _load()
         for r in recs:
             if r["task_id"] == task_id:
@@ -150,20 +222,80 @@ def claim(task_id: str, claimant: str) -> int | None:
                 r["status"] = "claimed"
                 r["version"] = version
                 r["claimed_by"] = claimant
+                r["claimed_at"] = now
+                r["lease_expires_at"] = now + ttl_seconds
                 _save(recs)
                 return version
         return None
 
 
+def renew_claim(task_id: str, claimant: str, version: int,
+                ttl_seconds: float = DEFAULT_CLAIM_TTL_SECONDS,
+                now: float | None = None) -> bool:
+    """Extend a live claim lease. Fenced by claimant + version:
+    a reaped/re-claimed row refuses the stale owner."""
+    assert ttl_seconds > 0, ttl_seconds
+    now = time.time() if now is None else now
+    with _lock():
+        recs = _load()
+        for r in recs:
+            if r["task_id"] == task_id:
+                if (r.get("status") != "claimed"
+                        or r.get("claimed_by") != claimant
+                        or int(r.get("version", 0)) != version):
+                    return False
+                r["lease_expires_at"] = now + ttl_seconds
+                _save(recs)
+                return True
+        return False
+
+
+def reap_expired(now: float | None = None,
+                 exclude_task_ids: set[str] | None = None) -> list[str]:
+    """Requeue "claimed" rows whose lease has expired (dead owner
+    before create_dispatch). Version is bumped so the dead owner's
+    fencing token is stale. Rows with no claimed_at (legacy) have
+    UNKNOWN age and are left alone; "dispatched"/"executing" rows
+    are never touched. `exclude_task_ids` lets drain() protect
+    rows that already have an open dispatch. Returns reaped ids."""
+    now = time.time() if now is None else now
+    exclude = exclude_task_ids or set()
+    reaped: list[str] = []
+    with _lock():
+        recs = _load()
+        for r in recs:
+            if r.get("status") != "claimed" or r["task_id"] in exclude:
+                continue
+            claimed_at = r.get("claimed_at")
+            if claimed_at is None:
+                continue  # legacy row: age UNKNOWN, never reap
+            expires = r.get("lease_expires_at",
+                            float(claimed_at) + DEFAULT_CLAIM_TTL_SECONDS)
+            if float(expires) > now:
+                continue
+            r["status"] = "queued"
+            r["version"] = int(r.get("version", 0)) + 1
+            r["claimed_by"] = ""
+            r.pop("claimed_at", None)
+            r.pop("lease_expires_at", None)
+            r["reap_count"] = int(r.get("reap_count", 0)) + 1
+            r["last_reaped_at"] = now
+            reaped.append(r["task_id"])
+        if reaped:
+            _save(recs)
+    return reaped
+
+
 def _locked_update(task_id: str, expect_status: str,
-                   claimant: str | None, **fields) -> bool:
+                   claimant: str | None,
+                   expected_version: int | None = None,
+                   **fields) -> bool:
     """CAS-style row update under the queue lock: apply `fields` iff
-    the row is still in `expect_status` — and, when `claimant` is
-    given, still claimed by that claimant. `version` is the claim
-    generation (bumped by claim() only), so it is left untouched."""
-    lock_path = QUEUE_PATH.with_name(QUEUE_PATH.name + ".lock")
-    with open(lock_path, "a") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    the row is still in `expect_status` — and, when given, still
+    claimed by `claimant` at `expected_version` (the fencing token
+    from claim(); a reaped+re-claimed row refuses the stale owner).
+    `version` is the claim generation, left untouched here."""
+    with _lock():
         recs = _load()
         for r in recs:
             if r["task_id"] == task_id:
@@ -171,6 +303,9 @@ def _locked_update(task_id: str, expect_status: str,
                     return False
                 if claimant is not None \
                         and r.get("claimed_by") != claimant:
+                    return False
+                if expected_version is not None \
+                        and int(r.get("version", 0)) != expected_version:
                     return False
                 r.update(fields)
                 _save(recs)
@@ -209,16 +344,20 @@ def drain(governor, limit: int = 10,
     claimant = f"drain-{os.getpid()}-{threading.get_ident()}"
     # Recovery completion: claimed rows that already have an open
     # dispatch (owner died after create_dispatch) are finished here.
+    open_dispatch_ids = set()
     for rec in _load():
         if rec.get("status") == "claimed":
             open_id = R.open_dispatch_for(rec["task_id"])
             if open_id is not None:
+                open_dispatch_ids.add(rec["task_id"])
                 _locked_update(rec["task_id"], "claimed", None,
                                status="dispatched",
                                dispatch_id=open_id)
+    reap_expired(exclude_task_ids=open_dispatch_ids)
     done = []
     for rec in pending()[:limit]:
-        if claim(rec["task_id"], claimant) is None:
+        version = claim(rec["task_id"], claimant)
+        if version is None:
             continue  # CAS lost: another drain owns this row now.
         try:
             g = G.govern(to_features(rec), proposer="queue")
@@ -241,10 +380,12 @@ def drain(governor, limit: int = 10,
                 # write (backward compatible: old rows lack the keys).
                 _locked_update(
                     rec["task_id"], "claimed", claimant,
+                    expected_version=version,
                     status="dispatched", dispatch_id=dispatch_id,
                     decision_hash=receipt.get("decision_hash", ""))
             else:
                 _locked_update(rec["task_id"], "claimed", claimant,
+                               expected_version=version,
                                status="blocked")
                 dispatch_id = ""
         except BaseException:
@@ -257,7 +398,9 @@ def drain(governor, limit: int = 10,
                 has_dispatch = True  # unknown: do not risk re-dispatch
             if not has_dispatch:
                 _locked_update(rec["task_id"], "claimed", claimant,
-                               status="queued", claimed_by="")
+                               expected_version=version,
+                               status="queued", claimed_by="",
+                               claimed_at=None, lease_expires_at=None)
             raise
         done.append({"task_id": rec["task_id"],
                      "chosen": d.chosen_source,
