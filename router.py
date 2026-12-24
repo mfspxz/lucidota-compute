@@ -849,8 +849,11 @@ def execute_war_room(decision: RoutingDecision, task: TaskFeatures,
     if len(models) >= 2:
         plan.append(("nvidia", models[1]))
     else:
-        ai_feas = sorted(k for k in decision.feasible_sources
-                         if k.startswith("ai-router/"))
+        _fs = decision.feasible_sources
+        ai_feas = sorted(k for k in (_fs if isinstance(_fs, (list, tuple))
+                                     else [])
+                         if isinstance(k, str)
+                         and k.startswith("ai-router/"))
         if ai_feas:
             plan.append(("ai-router", ai_feas[0]))
 
@@ -967,7 +970,11 @@ def execute_cross_check(decision: RoutingDecision, task: TaskFeatures,
     # Hoist selection, dispatch both concurrently, gate afterwards.
     # RT5-2026-10-08-XCHECK-MALFORMED: feasible_sources may be None or
     # carry non-string entries. Fail closed: coerce, keep strings only.
-    feasible = decision.feasible_sources or []
+    # FSX-102 residual: a non-iterable scalar (e.g. 42) or a bare string
+    # also escaped — only a real list/tuple of entries is iterable input;
+    # anything else coerces to no candidates.
+    _fs = decision.feasible_sources
+    feasible = list(_fs) if isinstance(_fs, (list, tuple)) else []
     cands = [k for k in feasible
              if isinstance(k, str)
              and not k.startswith("nvidia/")

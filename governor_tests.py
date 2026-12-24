@@ -19,6 +19,23 @@ from ledger import request_hash_for as _rhf
 import governor as G
 import router
 
+# BUG-N2 adjudication (2026-12-01): hermetic budget state. These tests
+# prove ALLOCATION POLICY against the real registry, but they previously
+# read the live NVIDIA spend counter (~/workspace/nvidia-usage/
+# calls.jsonl) through budget.check, so the suite's verdict depended on
+# world state: it was green 2026-10-09 at 2,960 logged calls, the
+# normal-operations band (0.60 x 5000 estimate) was crossed 2026-10-26,
+# and the full-estimate hard cap was crossed 2026-11-24 (8,036 real
+# logged calls by 2026-12-02) — at which point every NVIDIA expectation
+# failed on budget refusal, not on policy. The expectations themselves
+# were verified correct: with the counter in the state the suite
+# assumes, all seven (B, C, D, F, G, J, R) hold exactly as written,
+# including R's eliminator flag. Pin the counter through budget.py's
+# documented test seam ("Monkeypatch seam for tests": used_calls).
+# The live budget enforcer is untouched and still fails closed.
+import budget as _budget
+_budget.used_calls = lambda: 0
+
 PASS, FAIL = "PASS", "FAIL"
 results = []
 

@@ -5,7 +5,7 @@ Enforces the NVIDIA scarce-compute budget (~/workspace/nvidia-usage/budget.json)
 every call needs a classification and a purpose, and non-emergency calls may
 never touch the emergency reserve.
 
-Budget model (estimate = provider_budget_estimate, currently 5000):
+Budget model (estimate = provider_budget_estimate; null = cap UNKNOWN):
   bands are stacked bottom-up, ceilings are cumulative spend limits:
     [0.0, 0.6)  normal_operations       ceiling 0.60
     [0.6, 0.8)  catastrophic_debugging  ceiling 0.80
@@ -20,6 +20,15 @@ important one: unprivileged categories cannot enter the reserve.
 
 The 5000 is an UNVERIFIED estimate (see budget.json notes). It is never
 treated as authoritative capacity — only as the governor for spending.
+
+Operator ruling (2026-12-01, via main chat): the authorized NVIDIA cap
+is UNKNOWN. While budget.json carries provider_budget_estimate = null,
+check() enforces classification and counter integrity only — no
+estimate-based refusal (no hard cap, no band ceilings; the bands above
+are fractions of an estimate and apply only when one is in force).
+Eligible work is sent when ready; the provider's own rate-limit
+responses (402/429, handled at the RPM limiter and the client) are the
+capacity signal — back off on those and only those.
 """
 from __future__ import annotations
 
@@ -54,9 +63,15 @@ def _load_budget() -> dict:
         return json.load(f)
 
 
-def estimate() -> int:
-    """The provider budget estimate. UNVERIFIED — governor, not capacity."""
-    return int(_load_budget()["provider_budget_estimate"])
+def estimate() -> int | None:
+    """The provider budget estimate, or None when the cap is UNKNOWN.
+
+    Operator ruling (2026-12-01): the authorized NVIDIA cap is UNKNOWN —
+    budget.json carries null, and no estimate-based refusal applies.
+    A missing key still raises (callers fail closed on unreadable
+    budgets); null is a deliberate value, not an error."""
+    raw = _load_budget()["provider_budget_estimate"]
+    return None if raw is None else int(raw)
 
 
 def used_calls() -> int:
@@ -71,10 +86,15 @@ def used_calls() -> int:
     return n
 
 
-def remaining_estimate() -> int:
-    """Estimated calls remaining. Fail closed: 0 when the budget is unreadable."""
+def remaining_estimate() -> int | None:
+    """Estimated calls remaining; None when the cap is UNKNOWN (operator
+    ruling 2026-12-01 — remaining is undefined without a cap).
+    Fail closed: 0 when the budget is unreadable."""
     try:
-        return max(0, estimate() - used_calls())
+        est = estimate()
+        if est is None:
+            return None
+        return max(0, est - used_calls())
     except (OSError, ValueError, KeyError):
         return 0
 
@@ -121,7 +141,8 @@ def check(source_id: str, task, used: int | None = None) -> tuple[bool, str]:
 
     try:
         budget = _load_budget()
-        est = int(budget["provider_budget_estimate"])
+        raw_est = budget["provider_budget_estimate"]
+        est = None if raw_est is None else int(raw_est)
     except (OSError, ValueError, KeyError) as e:
         return False, f"budget unreadable, refusing closed: {e}"
 
@@ -140,6 +161,15 @@ def check(source_id: str, task, used: int | None = None) -> tuple[bool, str]:
         n_used = used if used is not None else used_calls()
     except (OSError, ValueError) as e:
         return False, f"refused: spend counter unreadable, closed: {e}"
+    if est is None:
+        # Operator ruling (2026-12-01): cap UNKNOWN. No estimate-based
+        # refusal — no hard cap and no band ceilings (bands are fractions
+        # of an estimate; none is in force). Classification (rule a) and
+        # counter integrity above still enforce. Capacity is governed by
+        # the provider's own 402/429 responses (RPM limiter / client).
+        return True, (f"allowed: provider cap UNKNOWN (operator ruling "
+                      f"2026-12-01); {n_used} calls logged; capacity "
+                      f"governed by provider rate-limit responses")
     if n_used >= est:
         return False, f"refused: budget exhausted ({n_used}/{est} estimated)"
 
@@ -207,11 +237,29 @@ def quota_state() -> dict:
     time_remaining is UNKNOWN — no published expiry; never invented."""
     est = estimate()
     used = used_calls()
+    if est is None:
+        # Cap UNKNOWN (operator ruling 2026-12-01): remaining is
+        # undefined -> None; cap_status carries that truth. utilization
+        # is reported as 0.0 solely as a numeric compat value for
+        # consumers that compare it (router waste-avoidance, burn band
+        # guard): 0.0 is the value that never holds eligible work back,
+        # which is what the ruling requires. It is NOT a measured
+        # fraction of any cap.
+        return {
+            "estimate": None,
+            "used": used,
+            "remaining_estimate": None,
+            "utilization": 0.0,
+            "cap_status": "UNKNOWN",
+            "expiry": "UNKNOWN",
+            "expiry_evidence": "none published; ToS confirms trial may end, no date",
+        }
     return {
         "estimate": est,
         "used": used,
         "remaining_estimate": max(0, est - used),
         "utilization": (used / est) if est else 1.0,
+        "cap_status": "ESTIMATE_IN_FORCE",
         "expiry": "UNKNOWN",
         "expiry_evidence": "none published; ToS confirms trial may end, no date",
     }

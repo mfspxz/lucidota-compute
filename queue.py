@@ -9,8 +9,11 @@ classification (PRODUCTION > VERIFICATION > MAINTENANCE > CHARACTERIZATION
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -30,10 +33,12 @@ CLASS_RANK = {"PRODUCTION": 0, "VERIFICATION": 1, "MAINTENANCE": 2,
               "CHARACTERIZATION": 3, "EXPLORATION": 4}
 
 # RT-C7/RT-C15: dispatched is not a terminal state. Valid statuses:
-# queued -> dispatched -> executing -> completed | failed | expired
-# ("blocked" retained for backward compat with existing rows.)
-QUEUE_STATUSES = ("queued", "dispatched", "executing", "completed",
-                  "failed", "expired", "blocked")
+# queued -> claimed -> dispatched -> executing -> completed | failed
+# | expired ("blocked" retained for backward compat with existing
+# rows; "claimed" added by INX-010 — the CAS claim below is the only
+# way out of "queued" in the drain path.)
+QUEUE_STATUSES = ("queued", "claimed", "dispatched", "executing",
+                  "completed", "failed", "expired", "blocked")
 
 
 def add(objective: str, required_artifact: str = "",
@@ -122,6 +127,57 @@ def mark(task_id: str, status: str, decision_hash: str = "") -> None:
     _save(recs)
 
 
+def claim(task_id: str, claimant: str) -> int | None:
+    """CAS claim — org-030 ref-lease-queue adoption (INX-010).
+
+    Mirrors ref-lease-queue's `Store::cas` + `LeaseQueue::claim`:
+    the stored row is re-read under the queue file lock, and the
+    queued -> claimed transition is written (with `version`
+    bumped from the expected version to expected+1) IFF the row
+    is still "queued" at that moment. Exactly one competing
+    claimant can win a given row; every other claimant gets
+    None and moves on. Returns the new version on a win.
+    """
+    lock_path = QUEUE_PATH.with_name(QUEUE_PATH.name + ".lock")
+    with open(lock_path, "a") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        recs = _load()
+        for r in recs:
+            if r["task_id"] == task_id:
+                if r.get("status") != "queued":
+                    return None
+                version = int(r.get("version", 0)) + 1
+                r["status"] = "claimed"
+                r["version"] = version
+                r["claimed_by"] = claimant
+                _save(recs)
+                return version
+        return None
+
+
+def _locked_update(task_id: str, expect_status: str,
+                   claimant: str | None, **fields) -> bool:
+    """CAS-style row update under the queue lock: apply `fields` iff
+    the row is still in `expect_status` — and, when `claimant` is
+    given, still claimed by that claimant. `version` is the claim
+    generation (bumped by claim() only), so it is left untouched."""
+    lock_path = QUEUE_PATH.with_name(QUEUE_PATH.name + ".lock")
+    with open(lock_path, "a") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        recs = _load()
+        for r in recs:
+            if r["task_id"] == task_id:
+                if r.get("status") != expect_status:
+                    return False
+                if claimant is not None \
+                        and r.get("claimed_by") != claimant:
+                    return False
+                r.update(fields)
+                _save(recs)
+                return True
+        return False
+
+
 def drain(governor, limit: int = 10,
           deadline_seconds: int = 4 * 3600) -> list[dict]:
     """Governor drains the queue: for each task, govern -> record.
@@ -130,42 +186,79 @@ def drain(governor, limit: int = 10,
     (task_id, chosen_source, decision_hash, dispatch_id).
 
     war-001-recovery: crash-idempotent. If a previous drain died between
-    create_dispatch() and mark(), the dispatch record exists while the task
-    is still "queued". Re-drain reuses the open dispatch instead of minting
-    a duplicate — a task is never double-dispatched by recovery.
+    create_dispatch() and the dispatched mark, the dispatch record exists
+    while the task is still "claimed" (pre-INX-010: "queued"). The next
+    drain completes such rows from the open dispatch instead of minting
+    a duplicate — a task is never double-dispatched by recovery. A row
+    claimed with NO open dispatch is left alone: its owner may still be
+    governing, and there is no lease expiry to distinguish that from a
+    crash before create_dispatch().
+
+    INX-010: before governing, each candidate row is taken with
+    the CAS claim above (org-030 ref-lease-queue semantics). A
+    drain that loses the claim race skips the row — concurrent
+    drains can no longer double-dispatch one queued item. If
+    governing/dispatch raises in-process and no dispatch was
+    created, the claim is released back to "queued" before the
+    exception propagates, so a transient failure cannot strand
+    the row in "claimed" forever.
     """
     import governor as G
     import dispatch as D
     import recovery as R
+    claimant = f"drain-{os.getpid()}-{threading.get_ident()}"
+    # Recovery completion: claimed rows that already have an open
+    # dispatch (owner died after create_dispatch) are finished here.
+    for rec in _load():
+        if rec.get("status") == "claimed":
+            open_id = R.open_dispatch_for(rec["task_id"])
+            if open_id is not None:
+                _locked_update(rec["task_id"], "claimed", None,
+                               status="dispatched",
+                               dispatch_id=open_id)
     done = []
     for rec in pending()[:limit]:
-        g = G.govern(to_features(rec), proposer="queue")
-        d = g["decision"]
-        receipt = g.get("receipt", {}) or {}
-        if d.chosen_source:
-            dispatch_id = R.open_dispatch_for(rec["task_id"])
-            if dispatch_id is None:
-                dsp = D.create_dispatch(
-                    d,
-                    task_id=rec["task_id"],
-                    expected_artifact=rec.get("required_artifact", ""),
-                    deadline_seconds=deadline_seconds,
-                    source=d.chosen_source)
-                # Attach the decision hash to the dispatch's source decision.
-                dsp.decision_hash = receipt.get("decision_hash", "")
-                dispatch_id = dsp.dispatch_id
-            mark(rec["task_id"], "dispatched",
-                 receipt.get("decision_hash", ""))
-            # Persist the dispatch id on the queue row (backward compatible:
-            # old rows simply lack the key).
-            recs = _load()
-            for r in recs:
-                if r["task_id"] == rec["task_id"]:
-                    r["dispatch_id"] = dispatch_id
-            _save(recs)
-        else:
-            mark(rec["task_id"], "blocked", "")
-            dispatch_id = ""
+        if claim(rec["task_id"], claimant) is None:
+            continue  # CAS lost: another drain owns this row now.
+        try:
+            g = G.govern(to_features(rec), proposer="queue")
+            d = g["decision"]
+            receipt = g.get("receipt", {}) or {}
+            if d.chosen_source:
+                dispatch_id = R.open_dispatch_for(rec["task_id"])
+                if dispatch_id is None:
+                    dsp = D.create_dispatch(
+                        d,
+                        task_id=rec["task_id"],
+                        expected_artifact=rec.get("required_artifact", ""),
+                        deadline_seconds=deadline_seconds,
+                        source=d.chosen_source)
+                    # Attach the decision hash to the dispatch's
+                    # source decision.
+                    dsp.decision_hash = receipt.get("decision_hash", "")
+                    dispatch_id = dsp.dispatch_id
+                # Status + dispatch_id + decision_hash in one locked
+                # write (backward compatible: old rows lack the keys).
+                _locked_update(
+                    rec["task_id"], "claimed", claimant,
+                    status="dispatched", dispatch_id=dispatch_id,
+                    decision_hash=receipt.get("decision_hash", ""))
+            else:
+                _locked_update(rec["task_id"], "claimed", claimant,
+                               status="blocked")
+                dispatch_id = ""
+        except BaseException:
+            # Release the claim unless a dispatch already exists —
+            # that row is completed by the recovery scan above.
+            try:
+                has_dispatch = R.open_dispatch_for(
+                    rec["task_id"]) is not None
+            except Exception:
+                has_dispatch = True  # unknown: do not risk re-dispatch
+            if not has_dispatch:
+                _locked_update(rec["task_id"], "claimed", claimant,
+                               status="queued", claimed_by="")
+            raise
         done.append({"task_id": rec["task_id"],
                      "chosen": d.chosen_source,
                      "strategy": d.strategy,
