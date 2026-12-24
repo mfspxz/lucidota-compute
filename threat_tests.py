@@ -130,28 +130,32 @@ check(name, d.chosen_source is None
 # ATTACK: complete someone else's dispatch / complete without artifact.
 # DEFENSE: artifact must exist; double-complete refused; unknown id refused.
 name = "TM-4 dispatch-forgery"
-rec = dispatch.create_dispatch(
-    type("D", (), {"decision_hash": "test", "chosen_source": "test"})(),
-    task_id="threat-tm4", expected_artifact="/tmp/tm4_artifact.txt")
-try:
-    dispatch.complete_dispatch(rec.dispatch_id, "/tmp/tm4_nope_missing.txt")
-    check(name + " missing-artifact", False, "should have raised")
-except FileNotFoundError:
-    check(name + " missing-artifact", True, "FileNotFoundError raised")
 with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
     f.write("real artifact")
     art = f.name
-rcpt = dispatch.complete_dispatch(rec.dispatch_id, art)
+rec = dispatch.create_dispatch(
+    type("D", (), {"decision_hash": "test", "chosen_source": "test"})(),
+    task_id="threat-tm4", expected_artifact=art)
+try:
+    dispatch.complete_dispatch(rec.dispatch_id, "/tmp/tm4_nope_missing.txt",
+                               verification={"verified": True})
+    check(name + " missing-artifact", False, "should have raised")
+except FileNotFoundError:
+    check(name + " missing-artifact", True, "FileNotFoundError raised")
+rcpt = dispatch.complete_dispatch(rec.dispatch_id, art,
+                                  verification={"verified": True})
 check(name + " receipt-binds-hash",
       rcpt["artifact_hash"] == integrity.file_hash(art),
       rcpt["artifact_hash"][:12])
 try:
-    dispatch.complete_dispatch(rec.dispatch_id, art)
+    dispatch.complete_dispatch(rec.dispatch_id, art,
+                               verification={"verified": True})
     check(name + " double-complete", False, "should have raised")
 except RuntimeError:
     check(name + " double-complete", True, "RuntimeError raised")
 try:
-    dispatch.complete_dispatch("dsp-deadbeef1234", art)
+    dispatch.complete_dispatch("dsp-deadbeef1234", art,
+                               verification={"verified": True})
     check(name + " unknown-id", False, "should have raised")
 except KeyError:
     check(name + " unknown-id", True, "KeyError raised")

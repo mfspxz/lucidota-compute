@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import unicodedata
 from pathlib import Path
@@ -72,12 +73,32 @@ def _check_envelope_integrity(env: dict) -> None:
         raise E.EnvelopeError("envelope: seal mismatch — envelope tampered")
 
 
+def _outbox_path() -> Path:
+    """Outbox intent log beside the envelopes file (derived from
+    ENVELOPES_PATH so path redirection isolates it too)."""
+    return Path(ENVELOPES_PATH).with_name("envelopes-outbox.jsonl")
+
+
+def _append_fsync(path: Path, line: str) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def _emit_envelope(rec: dict) -> dict:
-    """Seal the chained record into envelopes.jsonl. Returns the envelope."""
+    """Seal the chained record into envelopes.jsonl. Returns the envelope.
+
+    Idempotent by execution_id (claim_id): if an envelope for this
+    execution already exists it is returned unchanged — reconcile /
+    retry can never create a second envelope for one execution."""
     p = Path(ENVELOPES_PATH)
     lk = integrity._locked(p)
     try:
         envs = E.read_envelopes(p)
+        for env in envs:
+            if env.get("claim_id") == rec.get("execution_id"):
+                return env
         prev = envs[-1]["seal"] if envs else E.GENESIS
         status = "claimed" if rec.get("status") == "invalid" else "established"
         env = E.wrap(actor=rec.get("source_id") or "unknown",
@@ -85,11 +106,79 @@ def _emit_envelope(rec: dict) -> dict:
                      status=status,
                      payload=rec,
                      prev_hash=prev)
-        with open(p, "a") as f:
-            f.write(E.canonical(env) + "\n")
+        _append_fsync(p, E.canonical(env))
         return env
     finally:
         lk.close()
+
+
+def reconcile_outbox() -> dict:
+    """Close every record-without-envelope gap (row 224).
+
+    For each outbox intent not marked done: if the chained record is
+    absent (crash before append), chain it from the intent; then emit
+    its envelope (idempotent by execution_id) and mark done. Also
+    backfills envelopes for pre-outbox chained records that lack one.
+    Never creates a second execution or a second envelope. Returns
+    counts {intents_completed, records_chained, envelopes_backfilled}."""
+    out = {"intents_completed": 0, "records_chained": 0,
+           "envelopes_backfilled": 0}
+    ledger_p, env_p, outbox_p = Path(LEDGER_PATH), Path(ENVELOPES_PATH), _outbox_path()
+
+    def chained_records() -> dict:
+        recs = {}
+        if ledger_p.exists():
+            for line in ledger_p.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(r, dict) and r.get("execution_id"):
+                    recs.setdefault(r["execution_id"], r)
+        return recs
+
+    def enveloped_ids() -> set:
+        return {e.get("claim_id") for e in E.read_envelopes(env_p)}
+
+    intents, done = {}, set()
+    if outbox_p.exists():
+        for line in outbox_p.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if row.get("done"):
+                done.add(row.get("execution_id"))
+            elif row.get("execution_id"):
+                intents[row["execution_id"]] = row.get("record") or {}
+
+    for execution_id, intent_rec in intents.items():
+        if execution_id in done:
+            continue
+        recs = chained_records()
+        if execution_id not in recs:
+            rec = integrity.append_chained(ledger_p, dict(intent_rec))
+            out["records_chained"] += 1
+        else:
+            rec = recs[execution_id]
+        if execution_id not in enveloped_ids():
+            _emit_envelope(rec)
+            out["envelopes_backfilled"] += 1
+        _append_fsync(outbox_p, json.dumps(
+            {"execution_id": execution_id, "done": True}, sort_keys=True))
+        out["intents_completed"] += 1
+
+    # Pre-outbox split-append survivors: chained, never enveloped.
+    have = enveloped_ids()
+    for execution_id, rec in chained_records().items():
+        if execution_id not in have:
+            _emit_envelope(rec)
+            out["envelopes_backfilled"] += 1
+    return out
 
 
 # Float codec lives in integrity.py (wave-37 pl-chained-parity-decisions moved
@@ -143,12 +232,24 @@ def record(execution: Execution) -> dict:
             "ledger.record: output without input_ref — provenance unbound, "
             "rejected at ingest")
     rec = execution.to_dict()
+    # Atomic commit via outbox (row 224): the intent (full record,
+    # keyed execution_id) is fsynced BEFORE the chained append, so a
+    # kill at any point leaves either nothing, an intent reconcile can
+    # chain+envelope, or a chained record reconcile can envelope —
+    # never a silent record-without-envelope. _emit_envelope is
+    # idempotent by execution_id; the done marker closes the intent.
+    _append_fsync(_outbox_path(), json.dumps(
+        {"execution_id": rec.get("execution_id"), "record": rec},
+        sort_keys=True, default=str))
     # Float encoding + i64 pin happen inside integrity.append_chained
     # (wave-37: LEDGER-FLOAT-1 boundary moved to the chain so every chained
     # log is covered). _encode_floats is idempotent; the chained record and
     # the envelope payload stay byte-identical.
     rec = integrity.append_chained(LEDGER_PATH, rec)
     _emit_envelope(rec)
+    _append_fsync(_outbox_path(), json.dumps(
+        {"execution_id": rec.get("execution_id"), "done": True},
+        sort_keys=True))
     return rec
 
 

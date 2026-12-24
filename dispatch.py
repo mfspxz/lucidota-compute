@@ -76,7 +76,10 @@ class DispatchRecord:
 
 # ---------------------------------------------------------------- events
 
-def _append_event(event: str, dispatch_id: str, **kw) -> dict:
+def _append_event_locked(event: str, dispatch_id: str, **kw) -> dict:
+    """Append one event. Caller MUST hold the dispatches lock, so a
+    fold-check-append sequence is one atomic transition (row 226:
+    terminal transitions are CAS under this lock, not check-then-race)."""
     rec = {"event": event, "dispatch_id": dispatch_id,
            "at": _now_iso(), "epoch": time.time()}
     rec.update(kw)
@@ -91,12 +94,16 @@ def _append_event(event: str, dispatch_id: str, **kw) -> dict:
             st = {}
         if st.get("run_id"):
             rec["run_id"] = st["run_id"]
-    # Crash-atomic append (factory-fix-002 F1): tmp + fsync + rename under
-    # an inter-process lock. A SIGKILL mid-append leaves the old file or
-    # the new file — never a torn line, never a lost middle record.
+    # Crash-atomic append (factory-fix-002 F1): tmp + fsync + rename.
+    # A SIGKILL mid-append leaves the old file or the new file — never
+    # a torn line, never a lost middle record.
+    return atomic_append_jsonl(DISPATCHES_PATH, rec)
+
+
+def _append_event(event: str, dispatch_id: str, **kw) -> dict:
     lock = _integrity_lock(DISPATCHES_PATH)
     try:
-        return atomic_append_jsonl(DISPATCHES_PATH, rec)
+        return _append_event_locked(event, dispatch_id, **kw)
     finally:
         lock.close()
 
@@ -158,6 +165,11 @@ def _fold_state() -> dict[str, dict]:
             }
         elif did in state:
             s = state[did]
+            # Terminal states are sticky (row 226): a later event can
+            # never resurrect or flip a completed/failed/expired
+            # dispatch, even if a buggy or hostile writer appends one.
+            if s["status"] in ("completed", "failed", "expired"):
+                continue
             if e == "executing":
                 if s["status"] in ("dispatched",):
                     s["status"] = "executing"
@@ -167,6 +179,7 @@ def _fold_state() -> dict[str, dict]:
                 s["artifact_path"] = ev.get("artifact_path", "")
                 s["artifact_hash"] = ev.get("artifact_hash", "")
                 s["verification"] = ev.get("verification")
+                s["receipt_id"] = ev.get("receipt_id", "")
                 s["late"] = ev.get("late", False)
             elif e == "failed":
                 s["status"] = "failed"
@@ -216,56 +229,109 @@ def create_dispatch(decision, task_id: str = "",
 
 
 def mark_executing(dispatch_id: str) -> None:
-    st = get_dispatch(dispatch_id)
-    if st is None:
-        raise KeyError(f"unknown dispatch_id: {dispatch_id}")
-    if st["status"] not in ("dispatched",):
-        raise RuntimeError(
-            f"cannot mark executing from status {st['status']}")
-    _append_event("executing", dispatch_id)
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        st = get_dispatch(dispatch_id)
+        if st is None:
+            raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+        if st["status"] not in ("dispatched",):
+            raise RuntimeError(
+                f"cannot mark executing from status {st['status']}")
+        _append_event_locked("executing", dispatch_id)
+    finally:
+        lock.close()
+
+
+def _check_verification(verification: dict | None) -> None:
+    """Completion requires a verification record (row 226). Shape:
+    non-empty dict; an explicit `verified` must be True; an explicit
+    `violations` list must be empty. The pipeline worker's envelope
+    verification ({envelope_id, envelope_sha256, prompt_ref,
+    violations: []}) satisfies this; absent/empty/failed does not."""
+    if not isinstance(verification, dict) or not verification:
+        raise ValueError(
+            "completion refused: verification record required")
+    if "verified" in verification and verification["verified"] is not True:
+        raise ValueError(
+            "completion refused: verification.verified is not True")
+    violations = verification.get("violations")
+    if violations:
+        raise ValueError(
+            f"completion refused: verification violations: {violations!r}")
 
 
 def complete_dispatch(dispatch_id: str, artifact_path: str,
                       verification: dict | None = None) -> dict:
     """
-    The worker calls this on completion. The artifact MUST exist — it is
-    hashed and the hash goes into the receipt. No artifact, no completion
-    (loud failure, per the constitution).
-    Returns the completion receipt.
+    The worker calls this on completion. Rules (row 226):
+      - only a dispatched/executing dispatch can complete; completed,
+        failed, and expired are terminal and refuse;
+      - the artifact MUST exist, is hashed, and — when the dispatch
+        declared an expected_artifact — must be that exact path;
+      - a verification record is required (see _check_verification);
+      - the receipt id is deterministic: sha256(dispatch_id, artifact
+        hash), so a duplicate callback recomputes the same id instead
+        of minting a second receipt identity.
+    Check + append run under the dispatches lock: one atomic
+    transition. Returns the completion receipt.
     """
-    st = get_dispatch(dispatch_id)
-    if st is None:
-        raise KeyError(f"unknown dispatch_id: {dispatch_id}")
-    if st["status"] in ("completed",):
-        raise RuntimeError(f"dispatch {dispatch_id} already completed")
-    p = Path(artifact_path)
-    if not p.is_file():
-        raise FileNotFoundError(
-            f"completion refused: artifact does not exist: {artifact_path}")
-    ahash = _sha256_file(p)
-    now = time.time()
-    late = now > st["deadline"]
-    _append_event("completed", dispatch_id, artifact_path=str(p),
-                  artifact_hash=ahash, verification=verification,
-                  late=late)
-    return {
-        "receipt_id": f"dcpt-{uuid.uuid4().hex[:12]}",
-        "dispatch_id": dispatch_id,
-        "task_id": st["task_id"],
-        "artifact_path": str(p),
-        "artifact_hash": ahash,
-        "verification": verification,
-        "late": late,
-        "completed_at": _now_iso(),
-        "status": "completed",
-    }
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        st = get_dispatch(dispatch_id)
+        if st is None:
+            raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+        if st["status"] not in ("dispatched", "executing"):
+            raise RuntimeError(
+                f"dispatch {dispatch_id} cannot complete from "
+                f"terminal status {st['status']}")
+        _check_verification(verification)
+        p = Path(artifact_path)
+        if not p.is_file():
+            raise FileNotFoundError(
+                f"completion refused: artifact does not exist: "
+                f"{artifact_path}")
+        expected = st.get("expected_artifact") or ""
+        if expected and p.resolve() != Path(expected).resolve():
+            raise ValueError(
+                f"completion refused: artifact {artifact_path} does "
+                f"not match expected_artifact {expected}")
+        ahash = _sha256_file(p)
+        receipt_id = "dcpt-" + hashlib.sha256(
+            f"{dispatch_id}\x00{ahash}".encode()).hexdigest()[:24]
+        now = time.time()
+        late = now > st["deadline"]
+        _append_event_locked("completed", dispatch_id,
+                             artifact_path=str(p), artifact_hash=ahash,
+                             verification=verification,
+                             receipt_id=receipt_id, late=late)
+        return {
+            "receipt_id": receipt_id,
+            "dispatch_id": dispatch_id,
+            "task_id": st["task_id"],
+            "artifact_path": str(p),
+            "artifact_hash": ahash,
+            "verification": verification,
+            "late": late,
+            "completed_at": _now_iso(),
+            "status": "completed",
+        }
+    finally:
+        lock.close()
 
 
 def fail_dispatch(dispatch_id: str, reason: str) -> None:
-    st = get_dispatch(dispatch_id)
-    if st is None:
-        raise KeyError(f"unknown dispatch_id: {dispatch_id}")
-    _append_event("failed", dispatch_id, reason=reason)
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        st = get_dispatch(dispatch_id)
+        if st is None:
+            raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+        if st["status"] not in ("dispatched", "executing"):
+            raise RuntimeError(
+                f"dispatch {dispatch_id} cannot fail from "
+                f"terminal status {st['status']}")
+        _append_event_locked("failed", dispatch_id, reason=reason)
+    finally:
+        lock.close()
 
 
 def supervised_execute(decision, payload: dict,

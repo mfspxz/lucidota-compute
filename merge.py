@@ -7,7 +7,13 @@ vibes. This script is the pipeline. It merges NOTHING unless every gate passes.
 
 Usage:
     python3 merge.py check war-<task>    # run all gates, merge nothing
-    python3 merge.py merge  war-<task>   # run gates, then merge --no-ff
+    python3 merge.py merge  war-<task>   # DRY-RUN (default): gates + pinned
+                                         # receipt, merges nothing
+    python3 merge.py merge  war-<task> --execute [--delete-branch]
+                                         # gates, CAS re-check of pinned
+                                         # source+target+diff, then merge
+                                         # --no-ff; donor branch kept unless
+                                         # --delete-branch
     python3 merge.py owners              # print the ownership map
 
 Gates:
@@ -23,6 +29,9 @@ Any gate failure -> loud refusal on stderr, exit 1, nothing merged.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import platform
 import re
 import shutil
 import subprocess
@@ -53,7 +62,7 @@ OWNERSHIP: dict[str, list[str]] = {
     "war-recovery": ["recovery.py", "recovery_tests.py"],
     "war-threat": ["THREAT-MODEL.md", "threat_tests.py"],
     "war-bench": ["bench_router.py", "bench_results.json"],
-    "war-merge": ["merge.py", "MERGE-PROTOCOL.md", ".gitignore"],
+    "war-merge": ["merge.py", "merge_tests.py", "MERGE-PROTOCOL.md", ".gitignore"],
     "war-probe": ["probe_target.py", "probe_c.py", "probe_d.py"],
     "war-conflict-a": ["probe_a.py"],
     "war-conflict-b": ["probe_b.py"],
@@ -228,7 +237,25 @@ def gate_freshness(branch: str) -> bool:
     return True
 
 
-def check(branch: str) -> bool:
+def pin(branch: str) -> dict:
+    """Pin source+target commits, diff hash, toolchain (row 230 receipt)."""
+    def rev(ref: str) -> str:
+        return run("git", "rev-parse", ref).stdout.strip()
+    diff = run("git", "diff", f"main...{branch}").stdout
+    return {
+        "branch": branch,
+        "source": rev(branch),
+        "target": rev("main"),
+        "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
+        "toolchain": {
+            "git": run("git", "--version").stdout.strip(),
+            "python": platform.python_version(),
+        },
+    }
+
+
+def check_pinned(branch: str) -> tuple[bool, dict]:
+    pinned = pin(branch)
     print(f"merge gates for {branch}:")
     ok = gate_naming(branch)
     ok = gate_tests(branch) and ok
@@ -239,10 +266,23 @@ def check(branch: str) -> bool:
     # Run cheap gates even if an early one failed, so the builder gets the
     # full refusal list in one pass. (G2/G4 use worktrees; order kept cheap-last
     # is not critical here.)
-    return ok
+    return ok, pinned
 
 
-def do_merge(branch: str) -> int:
+def check(branch: str) -> bool:
+    return check_pinned(branch)[0]
+
+
+def cas_still_valid(pinned: dict) -> bool:
+    """Compare-and-swap guard: pinned source, target and diff must still
+    be exactly what the gates verified. Target advancing (or the donor
+    moving) between check and merge invalidates the receipt."""
+    now = pin(pinned["branch"])
+    return all(now[k] == pinned[k] for k in ("source", "target", "diff_sha256"))
+
+
+def do_merge(branch: str, execute: bool = False,
+             delete_branch: bool = False) -> int:
     cur = run("git", "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if cur != "main":
         refuse("precondition", f"not on main (on {cur})",
@@ -252,18 +292,35 @@ def do_merge(branch: str) -> int:
         refuse("precondition", "working tree is dirty",
                "commit or stash, then merge")
         return 1
-    if not check(branch):
+    ok, pinned = check_pinned(branch)
+    print("receipt: " + json.dumps({**pinned, "gates_green": ok,
+                                     "dry_run": not execute}, sort_keys=True))
+    if not ok:
         print(f"\n{branch}: NOT MERGED", file=sys.stderr)
         return 1
-    r = run("git", "merge", "--no-ff", branch,
-            "-m", f"merge: {branch} (gates G1-G6 green)")
+    if not execute:
+        print(f"\n{branch}: DRY-RUN only — nothing merged. "
+              f"Re-run with --execute to merge {pinned['source'][:8]} "
+              f"into {pinned['target'][:8]}.")
+        return 0
+    if not cas_still_valid(pinned):
+        refuse("CAS", "source/target/diff moved between gate check and merge; "
+                      "pinned receipt no longer describes this merge",
+               "re-run check against the new tips, then merge")
+        return 1
+    r = run("git", "merge", "--no-ff", pinned["source"],
+            "-m", f"merge: {branch} (gates G1-G6 green, "
+                  f"src {pinned['source'][:8]} dst {pinned['target'][:8]} "
+                  f"diff {pinned['diff_sha256'][:12]})")
     if r.returncode != 0:
         refuse("merge", f"git merge failed: {r.stderr.strip()[:200]}",
                "resolve manually; the gates passed so this is unexpected")
         return 1
-    run("git", "branch", "-d", branch)
+    if delete_branch:
+        run("git", "branch", "-d", branch)
     print(f"\n{branch}: MERGED into main "
-          f"({run('git', 'rev-parse', '--short', 'HEAD').stdout.strip()})")
+          f"({run('git', 'rev-parse', '--short', 'HEAD').stdout.strip()}); "
+          f"donor branch {'deleted' if delete_branch else 'kept'}")
     return 0
 
 
@@ -279,7 +336,8 @@ def main(argv: list[str]) -> int:
     branch = argv[1]
     if argv[0] == "check":
         return 0 if check(branch) else 1
-    return do_merge(branch)
+    return do_merge(branch, execute="--execute" in argv[2:],
+                    delete_branch="--delete-branch" in argv[2:])
 
 
 if __name__ == "__main__":

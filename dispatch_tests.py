@@ -94,7 +94,8 @@ except RuntimeError:
 # missing artifact -> loud refusal, no silent completion
 dsp2 = D.create_dispatch(fake_decision(task_id="t2"), task_id="t2")
 try:
-    D.complete_dispatch(dsp2.dispatch_id, str(_tmp / "nope.txt"))
+    D.complete_dispatch(dsp2.dispatch_id, str(_tmp / "nope.txt"),
+                        verification={"verified": True})
     check("missing-artifact-refused", False, "no error raised")
 except FileNotFoundError:
     check("missing-artifact-refused", True, "FileNotFoundError")
@@ -166,7 +167,8 @@ except Exception as e:
           type(e).__name__ == "OperatorDispatch" and hasattr(e, "dispatch"),
           type(e).__name__)
     # worker completes through the attached dispatch
-    r = D.complete_dispatch(od.dispatch.dispatch_id, str(art))
+    r = D.complete_dispatch(od.dispatch.dispatch_id, str(art),
+                            verification={"verified": True})
     check("supervised-complete", r["status"] == "completed"
           and r["task_id"] == "t5", r["dispatch_id"][:12])
 
