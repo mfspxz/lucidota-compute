@@ -84,6 +84,11 @@ check("reap exclude_task_ids protects open-dispatch rows",
       Q.reap_expired(now=10**9, exclude_task_ids={a}) == []
       and rows()[a]["status"] == "claimed")
 
+# WAVE7: re-claim with a LIVE lease (real clock) — the fixture
+# leases above are epoch-1970 and now correctly fence owner marks.
+Q.reap_expired(now=10**9)
+Q.claim(a, "w1", ttl_seconds=3600)
+
 # --- atomic save: crash at replace leaves old file intact ----------------
 before = Q.QUEUE_PATH.read_bytes()
 real_replace = os.replace
@@ -112,12 +117,13 @@ finally:
 check("atomic save fsyncs file + directory", len(fsyncs) >= 2,
       f"fsyncs={len(fsyncs)}")
 check("mark missing row returns False, no rewrite needed",
-      Q.mark("task-nope", "blocked") is False)
+      Q.mark("task-nope", "blocked", claimant="w1") is False)
 check("mark_many batch (fenced dict + missing row)",
       Q.mark_many([{"task_id": a, "status": "queued",
                     "claimant": "w1",
                     "expected_version": rows()[a]["version"]},
-                   ("task-nope", "queued", "")]) == 1
+                   {"task_id": "task-nope", "status": "queued",
+                    "claimant": "w1"}]) == 1
       and rows()[a]["status"] == "queued")
 
 # --- concurrent producers vs mark/claim rewrites (lost-update hunt) ------
@@ -141,7 +147,8 @@ def marker(n):
         barrier.wait(timeout=30)
         for i in range(100):
             Q.mark(seed_ids[(n + i) % len(seed_ids)],
-                   "blocked" if i % 2 else "queued")
+                   "blocked" if i % 2 else "queued",
+                   claimant=f"marker-{n}")
     except Exception as e:
         errors.append(f"marker{n}: {e!r}")
 
@@ -179,7 +186,7 @@ procs = [subprocess.Popen(
     for n in range(4)]
 # parent marks concurrently while children produce
 for i in range(60):
-    Q.mark(seed_ids[i % len(seed_ids)], "queued")
+    Q.mark(seed_ids[i % len(seed_ids)], "queued", claimant="parent")
 outs = [p.communicate(timeout=120) for p in procs]
 check("multi-process producers + parent marks: no lost rows",
       all(p.returncode == 0 for p in procs)
@@ -210,12 +217,18 @@ check("16-thread claim race: exactly one winner with lease",
 
 # --- WAVE6 mark fencing ---------------------------------------------------
 mf = Q.add("mark-fence")["task_id"]
-check("unfenced mark on never-claimed queued row applies",
-      Q.mark(mf, "blocked") and rows()[mf]["status"] == "blocked")
-Q.mark(mf, "queued")
+check("named-claimant mark on never-claimed queued row applies",
+      Q.mark(mf, "blocked", claimant="burn-test")
+      and rows()[mf]["status"] == "blocked"
+      and rows()[mf]["marked_by"] == "burn-test")
+Q.mark(mf, "queued", claimant="burn-test")
 vmf = Q.claim(mf, "owner", ttl_seconds=60)
-check("unfenced stale mark refused on claimed row",
-      not Q.mark(mf, "completed") and rows()[mf]["status"] == "claimed")
+check("anonymous mark refused on claimed row (claimant required)",
+      not Q.mark(mf, "completed", claimant="")
+      and rows()[mf]["status"] == "claimed")
+check("claimant without expected_version refused on claimed row",
+      not Q.mark(mf, "completed", claimant="owner")
+      and rows()[mf]["status"] == "claimed")
 check("fenced mark wrong claimant/version refused",
       not Q.mark(mf, "completed", claimant="other",
                  expected_version=vmf)
@@ -229,15 +242,16 @@ for rec in recs:
 with Q._lock():
     Q._save(recs)
 Q.reap_expired(now=10**9)
-check("stale unfenced mark refused after reap to queued",
+check("stale named mark refused after reap to queued",
       rows()[mf]["status"] == "queued"
-      and not Q.mark(mf, "completed")
+      and not Q.mark(mf, "completed", claimant="burn-test")
       and rows()[mf]["status"] == "queued")
 term = Q.add("terminal")["task_id"]
-Q.mark(term, "completed")
+Q.mark(term, "completed", claimant="burn-test")
 check("terminal row refuses every mark (no resurrection)",
-      not Q.mark(term, "queued")
-      and not Q.mark(term, "failed", expected_version=0)
+      not Q.mark(term, "queued", claimant="burn-test")
+      and not Q.mark(term, "failed", claimant="burn-test",
+                     expected_version=0)
       and rows()[term]["status"] == "completed")
 
 # --- WAVE6 atomic dispatch check-and-create -------------------------------
@@ -360,6 +374,55 @@ check("lease lost during govern: no dispatch created, fenced report",
       and D.open_dispatch_for(lost) is None
       and rows()[lost]["claimed_by"] == "rival",
       f"out={out}")
+
+
+# --- WAVE7 claimant required / heartbeat expiry ---------------------------
+anon = Q.add("anon-mark")["task_id"]
+check("anonymous mark refused on never-claimed row",
+      not Q.mark(anon, "blocked", claimant="")
+      and rows()[anon]["status"] == "queued")
+try:
+    Q.mark_many([(anon, "blocked", "")])
+    tuple_refused = False
+except ValueError:
+    tuple_refused = True
+check("mark_many tuple form refused (no claimant carrier)",
+      tuple_refused and rows()[anon]["status"] == "queued")
+check("mark_many dict without claimant refused, not applied",
+      Q.mark_many([{"task_id": anon, "status": "blocked"}]) == 0
+      and rows()[anon]["status"] == "queued")
+
+exp = Q.add("expiry-fence")["task_id"]
+vexp = Q.claim(exp, "owner", ttl_seconds=10, now=1000.0)
+check("renew after expiry refused even unreaped (no resurrection)",
+      not Q.renew_claim(exp, "owner", vexp, ttl_seconds=60, now=1011.0)
+      and rows()[exp]["lease_expires_at"] == 1010.0)
+check("renew before expiry still extends (negative control)",
+      Q.renew_claim(exp, "owner", vexp, ttl_seconds=60, now=1009.0))
+# force lapse again, then owner mark/update must refuse pre-reap
+recs = Q._load()
+for rec in recs:
+    if rec["task_id"] == exp:
+        rec["lease_expires_at"] = 1.0
+with Q._lock():
+    Q._save(recs)
+check("fenced mark refused on expired lease pre-reap",
+      not Q.mark(exp, "completed", claimant="owner",
+                 expected_version=vexp)
+      and rows()[exp]["status"] == "claimed")
+check("locked owner update refused on expired lease pre-reap",
+      not Q._locked_update(exp, "claimed", "owner",
+                           expected_version=vexp, status="blocked")
+      and rows()[exp]["status"] == "claimed")
+hb_row = Q.add("heartbeat-clamp")["task_id"]
+vhb = Q.claim(hb_row, "owner", ttl_seconds=0.3)
+with Q._claim_heartbeat(hb_row, "owner", vhb, 0.3,
+                        interval_seconds=10) as hb_state:
+    _time.sleep(0.45)  # > TTL: only a clamped interval keeps it live
+check("heartbeat interval clamped below TTL: lease kept live",
+      not hb_state["lost"] and hb_state["renews"] >= 1
+      and rows()[hb_row]["status"] == "claimed",
+      f"hb={hb_state}")
 
 
 n_pass = sum(1 for _, ok in results if ok)

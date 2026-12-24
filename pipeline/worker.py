@@ -757,7 +757,13 @@ def run_unit(envelope: dict, allocation: dict, adapter,
         }
 
     def fail(reason: str, violations: list[str] | None = None) -> AttemptRecord:
-        disp.fail_dispatch(dispatch_id, reason)
+        try:
+            disp.fail_dispatch(dispatch_id, reason)
+        except RuntimeError:
+            # WAVE7: dispatch already terminal (e.g. expired past
+            # deadline) — terminal state stands, attempt still
+            # seals its failed receipt below.
+            pass
         receipt = seal_receipt("timeout" if reason.startswith("timeout:") else "failed",
                                "", "", reason, None)
         if violations:
@@ -915,8 +921,15 @@ def run_unit(envelope: dict, allocation: dict, adapter,
                        "sha256": pin_tuple[2]},
         "violations": [],
     }
-    dispatch_receipt = disp.complete_dispatch(
-        dispatch_id, str(artifact_path), verification=verification)
+    try:
+        dispatch_receipt = disp.complete_dispatch(
+            dispatch_id, str(artifact_path), verification=verification)
+    except RuntimeError as exc:
+        # WAVE7 deadline/terminal: a past-deadline dispatch expired
+        # terminally; the artifact exists but completion is refused.
+        # Named failed attempt with sealed receipt, never a raw
+        # escape and never a late "completed".
+        return fail(f"dispatch_terminal_refused: {exc}")
     receipt = seal_receipt("completed", str(artifact_path), artifact_sha,
                            None, dispatch_receipt)
     receipt["provider_invocations"] = invocations

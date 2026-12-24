@@ -241,6 +241,55 @@ for _bad in ({"source_id": "   ", "request_hash": "abc"},
     except UnidentifiedExecutionError:
         check("negative: unidentified rejected", True, "rejected")
 
+# (g) WAVE7 deadline/terminal: late lifecycle calls expire, never win ----
+late = D.create_dispatch(fake_decision(task_id="t-late"), task_id="t-late",
+                         expected_artifact=str(art), deadline_seconds=-1)
+try:
+    D.complete_dispatch(late.dispatch_id, str(art),
+                        verification={"verified": True})
+    check("late-complete-refused", False, "no error raised")
+except RuntimeError:
+    check("late-complete-refused", True, "RuntimeError")
+check("late-complete-expired-terminal",
+      D.get_dispatch(late.dispatch_id)["status"] == "expired")
+try:
+    D.fail_dispatch(late.dispatch_id, "too late")
+    check("fail-after-expired-refused", False, "no error raised")
+except RuntimeError:
+    check("fail-after-expired-refused", True, "RuntimeError")
+check("expired-sticky-after-fail-attempt",
+      D.get_dispatch(late.dispatch_id)["status"] == "expired")
+
+late2 = D.create_dispatch(fake_decision(task_id="t-late2"),
+                          task_id="t-late2", deadline_seconds=-1)
+try:
+    D.mark_executing(late2.dispatch_id)
+    check("late-executing-refused", False, "no error raised")
+except RuntimeError:
+    check("late-executing-refused", True, "RuntimeError")
+check("late-executing-expired-terminal",
+      D.get_dispatch(late2.dispatch_id)["status"] == "expired")
+
+# past-deadline open dispatch does not block re-dispatch of the task
+old_id, created_old = D.create_dispatch_if_no_open(
+    fake_decision(task_id="t-redispatch"), task_id="t-redispatch",
+    deadline_seconds=-1)
+new_id, created_new = D.create_dispatch_if_no_open(
+    fake_decision(task_id="t-redispatch"), task_id="t-redispatch",
+    deadline_seconds=3600)
+check("past-deadline-open-expired-and-redispatched",
+      created_old and created_new and new_id != old_id
+      and D.get_dispatch(old_id)["status"] == "expired"
+      and D.get_dispatch(new_id)["status"] == "dispatched",
+      f"old={old_id} new={new_id}")
+# on-time completion still works (negative control)
+receipt_new = D.complete_dispatch(new_id, str(art),
+                                  verification={"verified": True})
+check("on-time-complete-after-redispatch",
+      receipt_new["status"] == "completed"
+      and receipt_new["late"] is False)
+
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} dispatch tests pass")

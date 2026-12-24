@@ -463,7 +463,13 @@ def _shq(s: str) -> str:
 
 # ---------------------------------------------------------------- dispatch
 
-_mark_batch: list[tuple[str, str, str]] = []  # (task_id, status, decision_hash)
+_mark_batch: list[dict] = []  # fenced mark dicts (claimant required)
+# WAVE7: burn claims its own rows at add time and marks fenced
+# (claimant + version). Anonymous/tuple marks are refused by
+# queue.mark_many; a queued burn row can also no longer be stolen
+# by a concurrent drain between add and completion mark.
+_BURN_CLAIMANT = f"burn-{os.getpid()}"
+_claim_versions: dict[str, int] = {}
 
 
 def _queue_add(spec: dict) -> dict:
@@ -473,12 +479,22 @@ def _queue_add(spec: dict) -> dict:
     if spec.get("campaign"):
         extra["campaign"] = spec["campaign"]
     with _lock:
-        return Q.add(spec["objective"],
-                     required_artifact=spec.get("required_artifact", ""),
-                     priority=spec["priority"],
-                     classification=spec["classification"],
-                     task_class=spec["task_class"],
-                     input_size=spec["input_size"], extra=extra)
+        rec = Q.add(spec["objective"],
+                    required_artifact=spec.get("required_artifact", ""),
+                    priority=spec["priority"],
+                    classification=spec["classification"],
+                    task_class=spec["task_class"],
+                    input_size=spec["input_size"], extra=extra)
+        version = Q.claim(rec["task_id"], _BURN_CLAIMANT,
+                          ttl_seconds=4 * 3600)
+        if version is None:
+            log(f"MARK-FENCED burn claim lost for {rec['task_id']}; "
+                "completion mark will be refused")
+        else:
+            _claim_versions[rec["task_id"]] = version
+            rec = {**rec, "status": "claimed", "version": version,
+                   "claimed_by": _BURN_CLAIMANT}
+        return rec
 
 
 def _spec_queue_record(spec: dict, lane: str) -> dict:
@@ -505,7 +521,16 @@ def _spec_queue_record(spec: dict, lane: str) -> dict:
 
 def _queue_mark(task_id: str, status: str, decision_hash: str = "") -> None:
     with _lock:
-        _mark_batch.append((task_id, status, decision_hash))
+        version = _claim_versions.pop(task_id, None)
+        if version is not None:
+            # Keep the lease live across the batching delay; an
+            # expired lease refuses the mark (queue WAVE7 fence).
+            Q.renew_claim(task_id, _BURN_CLAIMANT, version,
+                          ttl_seconds=4 * 3600)
+        _mark_batch.append({"task_id": task_id, "status": status,
+                            "decision_hash": decision_hash,
+                            "claimant": _BURN_CLAIMANT,
+                            "expected_version": version})
         if len(_mark_batch) >= 25:
             _flush_marks_locked()
 

@@ -247,7 +247,16 @@ def create_dispatch_if_no_open(decision, task_id: str,
     try:
         existing = open_dispatch_for(task_id)
         if existing is not None:
-            return existing, False
+            st = get_dispatch(existing) or {}
+            if time.time() > st.get("deadline", 0):
+                # WAVE7 deadline/terminal: a past-deadline open
+                # dispatch is expired, not reusable — expire it
+                # terminally under the lock and mint a fresh one
+                # instead of blocking the task until reconcile.
+                _append_event_locked("expired", existing,
+                                     deadline=st.get("deadline"))
+            else:
+                return existing, False
         rec = _create_dispatch_locked(
             decision, task_id, expected_artifact, deadline_seconds,
             source, run_id, decision_hash)
@@ -279,12 +288,32 @@ def create_dispatch(decision, task_id: str = "",
         lock.close()
 
 
+def _expire_if_past_deadline_locked(st: dict) -> bool:
+    """WAVE7 deadline/terminal: deadline breach is a terminal
+    transition, decided under the dispatches lock at the moment
+    any lifecycle call touches the dispatch — not only when
+    reconcile() happens to run. Returns True (and appends the
+    terminal expired event) iff the dispatch was open and past
+    deadline; the caller must then refuse its transition. A late
+    completion can no longer win the race against expiry."""
+    if st["status"] in ("dispatched", "executing") \
+            and time.time() > st.get("deadline", 0):
+        _append_event_locked("expired", st["dispatch_id"],
+                             deadline=st.get("deadline"))
+        return True
+    return False
+
+
 def mark_executing(dispatch_id: str) -> None:
     lock = _integrity_lock(DISPATCHES_PATH)
     try:
         st = get_dispatch(dispatch_id)
         if st is None:
             raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+        if _expire_if_past_deadline_locked(st):
+            raise RuntimeError(
+                f"dispatch {dispatch_id} past deadline: expired "
+                "(terminal), cannot mark executing")
         if st["status"] not in ("dispatched",):
             raise RuntimeError(
                 f"cannot mark executing from status {st['status']}")
@@ -331,6 +360,10 @@ def complete_dispatch(dispatch_id: str, artifact_path: str,
         st = get_dispatch(dispatch_id)
         if st is None:
             raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+        if _expire_if_past_deadline_locked(st):
+            raise RuntimeError(
+                f"dispatch {dispatch_id} past deadline: expired "
+                "(terminal), late completion refused")
         if st["status"] not in ("dispatched", "executing"):
             raise RuntimeError(
                 f"dispatch {dispatch_id} cannot complete from "
@@ -349,8 +382,10 @@ def complete_dispatch(dispatch_id: str, artifact_path: str,
         ahash = _sha256_file(p)
         receipt_id = "dcpt-" + hashlib.sha256(
             f"{dispatch_id}\x00{ahash}".encode()).hexdigest()[:24]
-        now = time.time()
-        late = now > st["deadline"]
+        # Deadline already fenced above: completion here is on
+        # time by construction. `late` retained in the event/receipt
+        # shape for historical readers; it is always False now.
+        late = False
         _append_event_locked("completed", dispatch_id,
                              artifact_path=str(p), artifact_hash=ahash,
                              verification=verification,
@@ -376,6 +411,10 @@ def fail_dispatch(dispatch_id: str, reason: str) -> None:
         st = get_dispatch(dispatch_id)
         if st is None:
             raise KeyError(f"unknown dispatch_id: {dispatch_id}")
+        if _expire_if_past_deadline_locked(st):
+            raise RuntimeError(
+                f"dispatch {dispatch_id} past deadline: expired "
+                "(terminal), cannot fail")
         if st["status"] not in ("dispatched", "executing"):
             raise RuntimeError(
                 f"dispatch {dispatch_id} cannot fail from "
@@ -421,21 +460,29 @@ def reconcile(now: float | None = None,
     expired + falsification record. Dispatched/executing older than
     stale_hours with no completion -> flagged once (falsification record,
     MEDIUM). Returns the report.
+
+    WAVE7: fold + terminal appends run under ONE dispatches lock
+    hold, so reconcile cannot expire a dispatch that completed
+    after an unlocked snapshot (or double-expire against a
+    lifecycle call expiring it first). Falsification records are
+    filed after the lock is released.
     """
     now = time.time() if now is None else now
     try:
         import court
     except Exception:
         court = None  # type: ignore
-    state = _fold_state()
-    expired, stale = [], []
-    for did, s in state.items():
-        if s["status"] in ("dispatched", "executing"):
-            if now > s["deadline"]:
-                _append_event("expired", did, deadline=s["deadline"])
-                expired.append(did)
-                if court:
-                    court.record_falsification(
+    expired, stale, filings = [], [], []
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        state = _fold_state()
+        for did, s in state.items():
+            if s["status"] in ("dispatched", "executing"):
+                if now > s["deadline"]:
+                    _append_event_locked("expired", did,
+                                         deadline=s["deadline"])
+                    expired.append(did)
+                    filings.append(dict(
                         claim_id="dispatch-supervision",
                         attack_id=f"reconcile-expired-{did}",
                         attacker="lucidota/dispatch-reconcile",
@@ -446,14 +493,15 @@ def reconcile(now: float | None = None,
                             f"expected artifact: {s['expected_artifact'] or 'unspecified'}"),
                         severity="HIGH",
                         evidence=f"dispatches.jsonl event log; deadline "
-                                 f"{s['deadline']}, now {now}")
-            elif (now - s["dispatched_at"] > stale_hours * 3600
-                    and not s.get("stale_flagged")):
-                _append_event("stale_flagged", did,
-                              age_hours=round((now - s["dispatched_at"]) / 3600, 1))
-                stale.append(did)
-                if court:
-                    court.record_falsification(
+                                 f"{s['deadline']}, now {now}"))
+                elif (now - s["dispatched_at"] > stale_hours * 3600
+                        and not s.get("stale_flagged")):
+                    _append_event_locked(
+                        "stale_flagged", did,
+                        age_hours=round(
+                            (now - s["dispatched_at"]) / 3600, 1))
+                    stale.append(did)
+                    filings.append(dict(
                         claim_id="dispatch-supervision",
                         attack_id=f"reconcile-stale-{did}",
                         attacker="lucidota/dispatch-reconcile",
@@ -464,7 +512,12 @@ def reconcile(now: float | None = None,
                             f"{round((now - s['dispatched_at']) / 3600, 1)}h "
                             f"with no completion"),
                         severity="MEDIUM",
-                        evidence="dispatches.jsonl event log")
+                        evidence="dispatches.jsonl event log"))
+    finally:
+        lock.close()
+    if court:
+        for filing in filings:
+            court.record_falsification(**filing)
     return {"expired": expired, "stale_flagged": stale,
             "checked": len(state), "at": _now_iso()}
 

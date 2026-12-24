@@ -164,15 +164,30 @@ def to_features(rec: dict) -> TaskFeatures:
                         input_size=rec["input_size"], extra=extra)
 
 
-# WAVE6 mark fencing: mark/mark_many are the legacy UNCLAIMED path
-# (burn rows: added queued, never claimed, version 0). They may only
-# move queued/blocked rows, and only while version is still 0 — once
-# a row has been claimed (version >= 1, even if later reaped back to
-# queued) an unfenced stale mark is refused, so burn's batched
-# completion can never overwrite a reaped/re-dispatched row. Owners
-# mark through the fenced form (claimant + expected_version), which
-# additionally permits claimed/dispatched/executing exits. Terminal
-# rows (completed/failed/expired) refuse every mark.
+def _lease_expired(row: dict, now: float) -> bool:
+    """True iff a claimed row's lease has lapsed (or is unprovable:
+    legacy claimed row with no claimed_at/lease_expires_at has
+    UNKNOWN age and cannot prove a live lease — WAVE7 heartbeat
+    expiry: expired-but-unreaped is still expired)."""
+    expires = row.get("lease_expires_at")
+    if expires is None:
+        claimed_at = row.get("claimed_at")
+        if claimed_at is None:
+            return True
+        expires = float(claimed_at) + DEFAULT_CLAIM_TTL_SECONDS
+    return float(expires) <= now
+
+
+# WAVE7 mark claimant REQUIRED: every mark names its claimant.
+# Anonymous marks (no claimant, tuple form) are refused outright.
+# A claimed row (version >= 1 or claimed_by set) additionally
+# requires expected_version, claimant == claimed_by, and a live
+# lease. A never-claimed queued/blocked row (version 0) may be
+# marked by a named claimant, recorded as marked_by; once claimed
+# (even if later reaped back to queued) that path closes, so a
+# stale batched completion can never overwrite a re-dispatched
+# row. Burn now claims its rows at add time and marks fenced.
+# Terminal rows (completed/failed/expired) refuse every mark.
 _MARK_TRANSITIONS = {
     "queued": ("queued", "blocked", "completed", "failed", "expired"),
     "blocked": ("queued", "blocked", "completed", "failed", "expired"),
@@ -186,26 +201,35 @@ _MARK_TRANSITIONS = {
 
 
 def _mark_allowed(row: dict, status: str, claimant: str | None,
-                  expected_version: int | None) -> bool:
+                  expected_version: int | None,
+                  now: float | None = None) -> bool:
+    if not claimant:
+        return False  # WAVE7: claimant required, no anonymous marks
     cur = row.get("status", "")
     if status not in _MARK_TRANSITIONS.get(cur, ()):
         return False
-    if expected_version is None:
-        # Unfenced legacy path: never-claimed rows only.
-        return cur in ("queued", "blocked") \
-            and int(row.get("version", 0)) == 0
-    if int(row.get("version", 0)) != expected_version:
+    version = int(row.get("version", 0))
+    if version == 0 and not row.get("claimed_by"):
+        # Never-claimed row: named claimant only; a supplied
+        # expected_version must still match.
+        return cur in ("queued", "blocked") and (
+            expected_version is None or expected_version == 0)
+    # Claimed (or once-claimed) row: full fence.
+    if expected_version is None or version != expected_version:
         return False
-    if claimant is not None and row.get("claimed_by") != claimant:
+    if row.get("claimed_by") != claimant:
         return False
+    if cur == "claimed" and _lease_expired(
+            row, time.time() if now is None else now):
+        return False  # expired lease: owner no longer owns the row
     return True
 
 
 def mark(task_id: str, status: str, decision_hash: str = "", *,
-         claimant: str | None = None,
+         claimant: str,
          expected_version: int | None = None) -> bool:
-    """Fenced status mark. Returns True iff the mark was applied
-    (row exists AND transition/fence allowed it)."""
+    """Claimant-required fenced status mark. Returns True iff the
+    mark was applied (row exists AND transition/fence allowed it)."""
     return mark_many([{"task_id": task_id, "status": status,
                        "decision_hash": decision_hash,
                        "claimant": claimant,
@@ -214,8 +238,8 @@ def mark(task_id: str, status: str, decision_hash: str = "", *,
 
 def mark_many(marks: list) -> int:
     """Batch mark under one lock + one atomic save (burn flush path).
-    Items are (task_id, status, decision_hash) tuples (unfenced
-    legacy) or dicts with claimant/expected_version fencing.
+    Items are dicts; claimant is REQUIRED on every item (tuple form
+    retired WAVE7 — it cannot carry a claimant and is refused).
     Returns how many marks were APPLIED (refused marks not counted)."""
     norm = []
     for m in marks:
@@ -224,8 +248,9 @@ def mark_many(marks: list) -> int:
                          m.get("decision_hash", ""),
                          m.get("claimant"), m.get("expected_version")))
         else:
-            task_id, status, decision_hash = m
-            norm.append((task_id, status, decision_hash, None, None))
+            raise ValueError(
+                "mark_many tuple form retired: claimant required, "
+                f"use dict marks (got {m!r})")
     for _, status, _, _, _ in norm:
         assert status in QUEUE_STATUSES, f"unknown queue status: {status}"
     if not norm:
@@ -240,6 +265,7 @@ def mark_many(marks: list) -> int:
                                               exp_ver):
                 continue
             r["status"] = status
+            r["marked_by"] = claimant
             if decision_hash:
                 r["decision_hash"] = decision_hash
             applied += 1
@@ -288,8 +314,12 @@ def renew_claim(task_id: str, claimant: str, version: int,
                 ttl_seconds: float = DEFAULT_CLAIM_TTL_SECONDS,
                 now: float | None = None) -> bool:
     """Extend a live claim lease. Fenced by claimant + version:
-    a reaped/re-claimed row refuses the stale owner."""
+    a reaped/re-claimed row refuses the stale owner. WAVE7: an
+    EXPIRED lease cannot be renewed even if no reaper has run —
+    expiry is the fence, reap is only cleanup; a presumed-dead
+    owner cannot resurrect itself."""
     assert ttl_seconds > 0, ttl_seconds
+    assert claimant, "renew_claim requires claimant"
     now = time.time() if now is None else now
     with _lock():
         recs = _load()
@@ -297,7 +327,8 @@ def renew_claim(task_id: str, claimant: str, version: int,
             if r["task_id"] == task_id:
                 if (r.get("status") != "claimed"
                         or r.get("claimed_by") != claimant
-                        or int(r.get("version", 0)) != version):
+                        or int(r.get("version", 0)) != version
+                        or _lease_expired(r, now)):
                     return False
                 r["lease_expires_at"] = now + ttl_seconds
                 _save(recs)
@@ -349,7 +380,11 @@ def _locked_update(task_id: str, expect_status: str,
     the row is still in `expect_status` — and, when given, still
     claimed by `claimant` at `expected_version` (the fencing token
     from claim(); a reaped+re-claimed row refuses the stale owner).
-    `version` is the claim generation, left untouched here."""
+    `version` is the claim generation, left untouched here.
+    WAVE7: a claimed row whose lease expired refuses owner updates
+    (expiry fences before reap); recovery completion with an open
+    dispatch passes allow_expired_lease=True explicitly."""
+    allow_expired_lease = fields.pop("allow_expired_lease", False)
     with _lock():
         recs = _load()
         for r in recs:
@@ -361,6 +396,10 @@ def _locked_update(task_id: str, expect_status: str,
                     return False
                 if expected_version is not None \
                         and int(r.get("version", 0)) != expected_version:
+                    return False
+                if (expect_status == "claimed"
+                        and not allow_expired_lease
+                        and _lease_expired(r, time.time())):
                     return False
                 r.update(fields)
                 _save(recs)
@@ -375,14 +414,24 @@ def _claim_heartbeat(task_id: str, claimant: str, version: int,
     """WAVE6 production renew caller: while the owner governs (which
     is unbounded vs the claim TTL), a daemon thread renew_claim()s
     every ttl/3. Yields a dict; state["lost"] flips True if a renew
-    is refused (reaped/re-claimed) or errors — the owner must then
-    NOT create a dispatch or mark the row. Renewal stops on exit."""
+    is refused (reaped/re-claimed/expired) or errors — the owner
+    must then NOT create a dispatch or mark the row. WAVE7: the
+    interval is clamped below the TTL (an interval >= TTL would
+    let the lease lapse between beats), and lost also flips if no
+    renew has succeeded within one TTL, even if a later renew
+    would succeed (renew_claim now refuses expired leases, so a
+    lapsed heartbeat can never resurrect the claim)."""
     interval = interval_seconds or max(0.05, ttl_seconds / 3.0)
+    interval = min(interval, max(0.01, ttl_seconds / 3.0))
     state = {"lost": False, "renews": 0}
     stop = threading.Event()
+    last_ok = [time.monotonic()]
 
     def beat():
         while not stop.wait(interval):
+            if time.monotonic() - last_ok[0] > ttl_seconds:
+                state["lost"] = True
+                return
             try:
                 ok = renew_claim(task_id, claimant, version,
                                  ttl_seconds=ttl_seconds)
@@ -391,6 +440,7 @@ def _claim_heartbeat(task_id: str, claimant: str, version: int,
             if not ok:
                 state["lost"] = True
                 return
+            last_ok[0] = time.monotonic()
             state["renews"] += 1
 
     t = threading.Thread(target=beat, daemon=True,
@@ -451,7 +501,8 @@ def drain(governor, limit: int = 10,
                                expected_version=int(
                                    rec.get("version", 0)),
                                status="dispatched",
-                               dispatch_id=open_id)
+                               dispatch_id=open_id,
+                               allow_expired_lease=True)
     reap_expired(exclude_task_ids=open_dispatch_ids)
     done = []
     for rec in pending()[:limit]:
