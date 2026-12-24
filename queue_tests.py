@@ -90,7 +90,8 @@ real_replace = os.replace
 os.replace = lambda *x: (_ for _ in ()).throw(OSError("crash"))
 try:
     try:
-        Q.mark(a, "blocked")
+        Q.mark(a, "blocked", claimant="w1",
+               expected_version=rows()[a]["version"])
         crashed = False
     except OSError:
         crashed = True
@@ -103,15 +104,20 @@ fsyncs = []
 real_fsync = os.fsync
 os.fsync = lambda fd: fsyncs.append(fd)
 try:
-    check("mark returns True for existing row", Q.mark(a, "blocked"))
+    check("fenced mark returns True for claimed row",
+          Q.mark(a, "blocked", claimant="w1",
+                 expected_version=rows()[a]["version"]))
 finally:
     os.fsync = real_fsync
 check("atomic save fsyncs file + directory", len(fsyncs) >= 2,
       f"fsyncs={len(fsyncs)}")
 check("mark missing row returns False, no rewrite needed",
       Q.mark("task-nope", "blocked") is False)
-check("mark_many batch", Q.mark_many([(a, "queued", ""),
-                                      ("task-nope", "queued", "")]) == 1
+check("mark_many batch (fenced dict + missing row)",
+      Q.mark_many([{"task_id": a, "status": "queued",
+                    "claimant": "w1",
+                    "expected_version": rows()[a]["version"]},
+                   ("task-nope", "queued", "")]) == 1
       and rows()[a]["status"] == "queued")
 
 # --- concurrent producers vs mark/claim rewrites (lost-update hunt) ------
@@ -201,6 +207,160 @@ for t in ts:
     t.join(timeout=60)
 check("16-thread claim race: exactly one winner with lease",
       len(wins) == 1 and rows()[race]["claimed_at"] > 0)
+
+# --- WAVE6 mark fencing ---------------------------------------------------
+mf = Q.add("mark-fence")["task_id"]
+check("unfenced mark on never-claimed queued row applies",
+      Q.mark(mf, "blocked") and rows()[mf]["status"] == "blocked")
+Q.mark(mf, "queued")
+vmf = Q.claim(mf, "owner", ttl_seconds=60)
+check("unfenced stale mark refused on claimed row",
+      not Q.mark(mf, "completed") and rows()[mf]["status"] == "claimed")
+check("fenced mark wrong claimant/version refused",
+      not Q.mark(mf, "completed", claimant="other",
+                 expected_version=vmf)
+      and not Q.mark(mf, "completed", claimant="owner",
+                     expected_version=vmf + 1))
+# reap + requeue: version bumped, stale unfenced burn mark still refused
+recs = Q._load()
+for rec in recs:
+    if rec["task_id"] == mf:
+        rec["lease_expires_at"] = 1.0
+with Q._lock():
+    Q._save(recs)
+Q.reap_expired(now=10**9)
+check("stale unfenced mark refused after reap to queued",
+      rows()[mf]["status"] == "queued"
+      and not Q.mark(mf, "completed")
+      and rows()[mf]["status"] == "queued")
+term = Q.add("terminal")["task_id"]
+Q.mark(term, "completed")
+check("terminal row refuses every mark (no resurrection)",
+      not Q.mark(term, "queued")
+      and not Q.mark(term, "failed", expected_version=0)
+      and rows()[term]["status"] == "completed")
+
+# --- WAVE6 atomic dispatch check-and-create -------------------------------
+import dispatch as D
+D.DISPATCHES_PATH = _tmp / "dispatches.jsonl"
+
+
+class _Dec:
+    chosen_source = "local"
+    decision_hash = "dh"
+    strategy = "s"
+    reason = "r"
+
+
+created_flags: list[bool] = []
+created_ids: list[str] = []
+b3 = threading.Barrier(16)
+
+
+def creator():
+    b3.wait(timeout=30)
+    did, created = D.create_dispatch_if_no_open(_Dec(), task_id="atomic-1")
+    created_ids.append(did)
+    created_flags.append(created)
+
+
+ts = [threading.Thread(target=creator) for _ in range(16)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join(timeout=60)
+check("16-thread create_if_no_open: exactly one created, one id",
+      sum(created_flags) == 1 and len(set(created_ids)) == 1,
+      f"created={sum(created_flags)} ids={set(created_ids)}")
+
+# --- WAVE6 drain heartbeat renew + lease-lost fence -----------------------
+import time as _time
+import types as _types
+
+
+def _fake_modules(govern_fn):
+    gov = _types.ModuleType("governor")
+    gov.govern = govern_fn
+    rec = _types.ModuleType("recovery")
+    rec.open_dispatch_for = lambda tid: D.open_dispatch_for(tid)
+    old = {k: sys.modules.get(k) for k in ("governor", "recovery")}
+    sys.modules["governor"] = gov
+    sys.modules["recovery"] = rec
+    sys.modules["dispatch"] = D
+    return old
+
+
+def _restore(old):
+    for k, v in old.items():
+        if v is None:
+            sys.modules.pop(k, None)
+        else:
+            sys.modules[k] = v
+
+
+def _isolate(keep):
+    recs = Q._load()
+    for rec in recs:
+        if rec["task_id"] != keep and rec["status"] == "queued":
+            rec["status"] = "blocked"
+    with Q._lock():
+        Q._save(recs)
+
+
+slow = Q.add("slow-govern")["task_id"]
+_isolate(slow)
+reaped_during: list = []
+
+
+def slow_govern(task, proposer="queue"):
+    _time.sleep(0.45)  # > claim TTL 0.3; heartbeat must renew
+    reaped_during.extend(Q.reap_expired())
+    return {"decision": _Dec(), "receipt": {"decision_hash": "dh-slow"}}
+
+
+old = _fake_modules(slow_govern)
+try:
+    out = Q.drain(None, limit=1, claim_ttl_seconds=0.3,
+                  heartbeat_interval_seconds=0.05)
+finally:
+    _restore(old)
+check("heartbeat renews during slow govern: not reaped, dispatched",
+      slow not in reaped_during and out and out[0]["dispatch_id"]
+      and rows()[slow]["status"] == "dispatched",
+      f"reaped={reaped_during} out={out}")
+
+lost = Q.add("lease-lost")["task_id"]
+_isolate(lost)
+
+
+def stealing_govern(task, proposer="queue"):
+    # Simulate lease expiry + reap + rival claim mid-govern.
+    recs = Q._load()
+    for rec in recs:
+        if rec["task_id"] == lost:
+            rec["lease_expires_at"] = 1.0
+    with Q._lock():
+        Q._save(recs)
+    Q.reap_expired(now=10**9)
+    Q.claim(lost, "rival", ttl_seconds=60)
+    return {"decision": _Dec(), "receipt": {"decision_hash": "dh-lost"}}
+
+
+old = _fake_modules(stealing_govern)
+try:
+    # Long heartbeat interval: final renew fence is under test,
+    # not a heartbeat racing the simulated reap.
+    out = Q.drain(None, limit=1, claim_ttl_seconds=60,
+                  heartbeat_interval_seconds=10)
+finally:
+    _restore(old)
+check("lease lost during govern: no dispatch created, fenced report",
+      out and out[0]["dispatch_id"] == ""
+      and "fenced" in out[0]["reason"]
+      and D.open_dispatch_for(lost) is None
+      and rows()[lost]["claimed_by"] == "rival",
+      f"out={out}")
+
 
 n_pass = sum(1 for _, ok in results if ok)
 print(f"\n{n_pass}/{len(results)} queue tests pass")

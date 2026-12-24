@@ -198,10 +198,69 @@ def get_dispatch(dispatch_id: str) -> dict | None:
 
 # ---------------------------------------------------------------- lifecycle
 
+def _create_dispatch_locked(decision, task_id, expected_artifact,
+                            deadline_seconds, source, run_id,
+                            decision_hash="") -> DispatchRecord:
+    """Append a dispatched event. Caller holds the dispatches lock."""
+    now = time.time()
+    rec = DispatchRecord(
+        dispatch_id=f"dsp-{uuid.uuid4().hex[:12]}",
+        decision_hash=decision_hash
+        or getattr(decision, "decision_hash", "") or "",
+        task_id=task_id,
+        source=source or (getattr(decision, "chosen_source", "") or ""),
+        dispatched_at=now,
+        deadline=now + deadline_seconds,
+        expected_artifact=expected_artifact,
+    )
+    _append_event_locked("dispatched", rec.dispatch_id,
+                         decision_hash=rec.decision_hash, task_id=task_id,
+                         source=rec.source, deadline=rec.deadline,
+                         expected_artifact=expected_artifact, run_id=run_id)
+    return rec
+
+
+def open_dispatch_for(task_id: str) -> str | None:
+    """Non-terminal dispatch id for task_id, or None (unlocked read;
+    use create_dispatch_if_no_open for check-and-create)."""
+    for s in _fold_state().values():
+        if (s.get("task_id") == task_id
+                and s.get("status") in ("dispatched", "executing")):
+            return s["dispatch_id"]
+    return None
+
+
+def create_dispatch_if_no_open(decision, task_id: str,
+                               expected_artifact: str = "",
+                               deadline_seconds: int =
+                               DEFAULT_DEADLINE_SECONDS,
+                               source: str = "", run_id: str = "",
+                               decision_hash: str = "",
+                               ) -> tuple[str, bool]:
+    """Atomic check-and-create (WAVE6): fold-check for an open
+    dispatch for task_id and append a new one under ONE dispatches
+    lock hold, so concurrent drains/recovery cannot both pass the
+    check and mint duplicates. Returns (dispatch_id, created);
+    created=False means the existing open dispatch was reused."""
+    assert task_id, "create_dispatch_if_no_open requires task_id"
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        existing = open_dispatch_for(task_id)
+        if existing is not None:
+            return existing, False
+        rec = _create_dispatch_locked(
+            decision, task_id, expected_artifact, deadline_seconds,
+            source, run_id, decision_hash)
+        return rec.dispatch_id, True
+    finally:
+        lock.close()
+
+
 def create_dispatch(decision, task_id: str = "",
                     expected_artifact: str = "",
                     deadline_seconds: int = DEFAULT_DEADLINE_SECONDS,
-                    source: str = "", run_id: str = "") -> DispatchRecord:
+                    source: str = "", run_id: str = "",
+                    decision_hash: str = "") -> DispatchRecord:
     """Create a supervised dispatch. Called when the governor allocates work
     that a worker must complete asynchronously (operator dispatch).
 
@@ -211,21 +270,13 @@ def create_dispatch(decision, task_id: str = "",
     attributable only by expected_artifact path parsing. Empty preserves
     legacy callers.
     """
-    now = time.time()
-    rec = DispatchRecord(
-        dispatch_id=f"dsp-{uuid.uuid4().hex[:12]}",
-        decision_hash=getattr(decision, "decision_hash", "") or "",
-        task_id=task_id,
-        source=source or (getattr(decision, "chosen_source", "") or ""),
-        dispatched_at=now,
-        deadline=now + deadline_seconds,
-        expected_artifact=expected_artifact,
-    )
-    _append_event("dispatched", rec.dispatch_id,
-                  decision_hash=rec.decision_hash, task_id=task_id,
-                  source=rec.source, deadline=rec.deadline,
-                  expected_artifact=expected_artifact, run_id=run_id)
-    return rec
+    lock = _integrity_lock(DISPATCHES_PATH)
+    try:
+        return _create_dispatch_locked(
+            decision, task_id, expected_artifact, deadline_seconds,
+            source, run_id, decision_hash)
+    finally:
+        lock.close()
 
 
 def mark_executing(dispatch_id: str) -> None:

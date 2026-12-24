@@ -516,7 +516,12 @@ def _flush_marks_locked() -> None:
     try:
         # WAVE5-3: locked batch mark; unlocked load+_save raced
         # concurrent producers/claims and lost rows.
-        Q.mark_many(list(_mark_batch))
+        applied = Q.mark_many(list(_mark_batch))
+        if applied < len(_mark_batch):
+            # WAVE6 fencing refused stale marks (row claimed/reaped/
+            # terminal since) — loud, never silently overwritten.
+            log(f"MARK-FENCED {len(_mark_batch) - applied} of "
+                f"{len(_mark_batch)} marks refused")
     except Exception as e:
         log(f"MARK-FLUSH-WARN {e}")
     _mark_batch.clear()

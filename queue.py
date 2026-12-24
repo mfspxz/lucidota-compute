@@ -164,33 +164,88 @@ def to_features(rec: dict) -> TaskFeatures:
                         input_size=rec["input_size"], extra=extra)
 
 
-def mark(task_id: str, status: str, decision_hash: str = "") -> bool:
-    """Locked status mark. Returns True iff the row exists."""
-    return mark_many([(task_id, status, decision_hash)]) == 1
+# WAVE6 mark fencing: mark/mark_many are the legacy UNCLAIMED path
+# (burn rows: added queued, never claimed, version 0). They may only
+# move queued/blocked rows, and only while version is still 0 — once
+# a row has been claimed (version >= 1, even if later reaped back to
+# queued) an unfenced stale mark is refused, so burn's batched
+# completion can never overwrite a reaped/re-dispatched row. Owners
+# mark through the fenced form (claimant + expected_version), which
+# additionally permits claimed/dispatched/executing exits. Terminal
+# rows (completed/failed/expired) refuse every mark.
+_MARK_TRANSITIONS = {
+    "queued": ("queued", "blocked", "completed", "failed", "expired"),
+    "blocked": ("queued", "blocked", "completed", "failed", "expired"),
+    "claimed": ("queued", "blocked", "completed", "failed", "expired"),
+    "dispatched": ("completed", "failed", "expired"),
+    "executing": ("completed", "failed", "expired"),
+    "completed": (),
+    "failed": (),
+    "expired": (),
+}
 
 
-def mark_many(marks: list[tuple[str, str, str]]) -> int:
+def _mark_allowed(row: dict, status: str, claimant: str | None,
+                  expected_version: int | None) -> bool:
+    cur = row.get("status", "")
+    if status not in _MARK_TRANSITIONS.get(cur, ()):
+        return False
+    if expected_version is None:
+        # Unfenced legacy path: never-claimed rows only.
+        return cur in ("queued", "blocked") \
+            and int(row.get("version", 0)) == 0
+    if int(row.get("version", 0)) != expected_version:
+        return False
+    if claimant is not None and row.get("claimed_by") != claimant:
+        return False
+    return True
+
+
+def mark(task_id: str, status: str, decision_hash: str = "", *,
+         claimant: str | None = None,
+         expected_version: int | None = None) -> bool:
+    """Fenced status mark. Returns True iff the mark was applied
+    (row exists AND transition/fence allowed it)."""
+    return mark_many([{"task_id": task_id, "status": status,
+                       "decision_hash": decision_hash,
+                       "claimant": claimant,
+                       "expected_version": expected_version}]) == 1
+
+
+def mark_many(marks: list) -> int:
     """Batch mark under one lock + one atomic save (burn flush path).
-    Returns how many rows were found and marked."""
-    for _, status, _ in marks:
+    Items are (task_id, status, decision_hash) tuples (unfenced
+    legacy) or dicts with claimant/expected_version fencing.
+    Returns how many marks were APPLIED (refused marks not counted)."""
+    norm = []
+    for m in marks:
+        if isinstance(m, dict):
+            norm.append((m["task_id"], m["status"],
+                         m.get("decision_hash", ""),
+                         m.get("claimant"), m.get("expected_version")))
+        else:
+            task_id, status, decision_hash = m
+            norm.append((task_id, status, decision_hash, None, None))
+    for _, status, _, _, _ in norm:
         assert status in QUEUE_STATUSES, f"unknown queue status: {status}"
-    if not marks:
+    if not norm:
         return 0
     with _lock():
         recs = _load()
         by_id = {r["task_id"]: r for r in recs}
-        found = 0
-        for task_id, status, decision_hash in marks:
+        applied = 0
+        for task_id, status, decision_hash, claimant, exp_ver in norm:
             r = by_id.get(task_id)
-            if r is None:
+            if r is None or not _mark_allowed(r, status, claimant,
+                                              exp_ver):
                 continue
             r["status"] = status
             if decision_hash:
                 r["decision_hash"] = decision_hash
-            found += 1
-        if found:
+            applied += 1
+        if applied:
             _save(recs)
-        return found
+        return applied
 
 
 def claim(task_id: str, claimant: str,
@@ -313,8 +368,46 @@ def _locked_update(task_id: str, expect_status: str,
         return False
 
 
+@contextlib.contextmanager
+def _claim_heartbeat(task_id: str, claimant: str, version: int,
+                     ttl_seconds: float,
+                     interval_seconds: float | None = None):
+    """WAVE6 production renew caller: while the owner governs (which
+    is unbounded vs the claim TTL), a daemon thread renew_claim()s
+    every ttl/3. Yields a dict; state["lost"] flips True if a renew
+    is refused (reaped/re-claimed) or errors — the owner must then
+    NOT create a dispatch or mark the row. Renewal stops on exit."""
+    interval = interval_seconds or max(0.05, ttl_seconds / 3.0)
+    state = {"lost": False, "renews": 0}
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(interval):
+            try:
+                ok = renew_claim(task_id, claimant, version,
+                                 ttl_seconds=ttl_seconds)
+            except Exception:
+                ok = False
+            if not ok:
+                state["lost"] = True
+                return
+            state["renews"] += 1
+
+    t = threading.Thread(target=beat, daemon=True,
+                         name=f"claim-heartbeat-{task_id}")
+    t.start()
+    try:
+        yield state
+    finally:
+        stop.set()
+        t.join(timeout=interval + 5)
+
+
+
 def drain(governor, limit: int = 10,
-          deadline_seconds: int = 4 * 3600) -> list[dict]:
+          deadline_seconds: int = 4 * 3600,
+          claim_ttl_seconds: float = DEFAULT_CLAIM_TTL_SECONDS,
+          heartbeat_interval_seconds: float | None = None) -> list[dict]:
     """Governor drains the queue: for each task, govern -> record.
     RT-C7: every dispatched task gets a DispatchRecord (supervision) instead
     of a bare "dispatched" mark. Returns list of
@@ -350,43 +443,73 @@ def drain(governor, limit: int = 10,
             open_id = R.open_dispatch_for(rec["task_id"])
             if open_id is not None:
                 open_dispatch_ids.add(rec["task_id"])
-                _locked_update(rec["task_id"], "claimed", None,
+                # Fenced by the claim generation we read; a row
+                # reaped/re-claimed since the scan refuses (the new
+                # owner / next recovery pass completes it instead).
+                _locked_update(rec["task_id"], "claimed",
+                               rec.get("claimed_by"),
+                               expected_version=int(
+                                   rec.get("version", 0)),
                                status="dispatched",
                                dispatch_id=open_id)
     reap_expired(exclude_task_ids=open_dispatch_ids)
     done = []
     for rec in pending()[:limit]:
-        version = claim(rec["task_id"], claimant)
+        version = claim(rec["task_id"], claimant,
+                        ttl_seconds=claim_ttl_seconds)
         if version is None:
             continue  # CAS lost: another drain owns this row now.
+        dispatch_id = ""
+        fenced = False
         try:
-            g = G.govern(to_features(rec), proposer="queue")
+            # Govern is unbounded vs the claim TTL: heartbeat renews
+            # the lease while it runs (WAVE6 production renew caller).
+            with _claim_heartbeat(rec["task_id"], claimant, version,
+                                  claim_ttl_seconds,
+                                  heartbeat_interval_seconds) as hb:
+                g = G.govern(to_features(rec), proposer="queue")
             d = g["decision"]
             receipt = g.get("receipt", {}) or {}
+            # Final fence before any effect: if the lease was lost
+            # (heartbeat refused) or a last renew fails, another
+            # owner may hold the row — create nothing, mark nothing.
+            if hb["lost"] or not renew_claim(
+                    rec["task_id"], claimant, version,
+                    ttl_seconds=claim_ttl_seconds):
+                done.append({"task_id": rec["task_id"], "chosen": "",
+                             "strategy": getattr(d, "strategy", ""),
+                             "reason": "fenced: claim lease lost "
+                                       "during govern; no dispatch "
+                                       "created",
+                             "dispatch_id": ""})
+                continue
             if d.chosen_source:
-                dispatch_id = R.open_dispatch_for(rec["task_id"])
-                if dispatch_id is None:
-                    dsp = D.create_dispatch(
-                        d,
-                        task_id=rec["task_id"],
-                        expected_artifact=rec.get("required_artifact", ""),
-                        deadline_seconds=deadline_seconds,
-                        source=d.chosen_source)
-                    # Attach the decision hash to the dispatch's
-                    # source decision.
-                    dsp.decision_hash = receipt.get("decision_hash", "")
-                    dispatch_id = dsp.dispatch_id
-                # Status + dispatch_id + decision_hash in one locked
-                # write (backward compatible: old rows lack the keys).
-                _locked_update(
-                    rec["task_id"], "claimed", claimant,
-                    expected_version=version,
-                    status="dispatched", dispatch_id=dispatch_id,
+                # Atomic check-and-create under the dispatches lock:
+                # no window where a concurrent drain/recovery also
+                # sees "no open dispatch" and mints a duplicate.
+                dispatch_id, _created = D.create_dispatch_if_no_open(
+                    d,
+                    task_id=rec["task_id"],
+                    expected_artifact=rec.get("required_artifact", ""),
+                    deadline_seconds=deadline_seconds,
+                    source=d.chosen_source,
                     decision_hash=receipt.get("decision_hash", ""))
+                # Status + dispatch_id + decision_hash in one locked
+                # write. Checked: if fenced out, the dispatch still
+                # exists and recovery completion finishes the row —
+                # report that honestly instead of claiming success.
+                if not _locked_update(
+                        rec["task_id"], "claimed", claimant,
+                        expected_version=version,
+                        status="dispatched", dispatch_id=dispatch_id,
+                        decision_hash=receipt.get("decision_hash", "")):
+                    fenced = True
             else:
-                _locked_update(rec["task_id"], "claimed", claimant,
-                               expected_version=version,
-                               status="blocked")
+                if not _locked_update(rec["task_id"], "claimed",
+                                      claimant,
+                                      expected_version=version,
+                                      status="blocked"):
+                    fenced = True
                 dispatch_id = ""
         except BaseException:
             # Release the claim unless a dispatch already exists —
@@ -397,6 +520,8 @@ def drain(governor, limit: int = 10,
             except Exception:
                 has_dispatch = True  # unknown: do not risk re-dispatch
             if not has_dispatch:
+                # Checked release: False = row already reaped/
+                # re-claimed; the new owner governs its fate.
                 _locked_update(rec["task_id"], "claimed", claimant,
                                expected_version=version,
                                status="queued", claimed_by="",
@@ -405,6 +530,9 @@ def drain(governor, limit: int = 10,
         done.append({"task_id": rec["task_id"],
                      "chosen": d.chosen_source,
                      "strategy": d.strategy,
-                     "reason": d.reason[:120],
+                     "reason": (("fenced: row update refused; "
+                                 "recovery completes from open "
+                                 "dispatch. " if fenced else "")
+                                + d.reason[:120]),
                      "dispatch_id": dispatch_id})
     return done
