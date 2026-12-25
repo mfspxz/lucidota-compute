@@ -425,6 +425,27 @@ check("heartbeat interval clamped below TTL: lease kept live",
       f"hb={hb_state}")
 
 
+# --- WAVE8 H2 expired lease fences dispatched/executing marks ---
+for _st in ("dispatched", "executing"):
+    _t = Q.add(f"wave8-exp-{_st}")["task_id"]
+    _v = Q.claim(_t, "owner", ttl_seconds=3600)
+    recs = Q._load()
+    for rec in recs:
+        if rec["task_id"] == _t:
+            rec["status"] = _st; rec["lease_expires_at"] = 1.0
+    with Q._lock(): Q._save(recs)
+    check(f"wave8 expired-lease {_st} terminal mark refused",
+          not Q.mark(_t, "completed", claimant="owner", expected_version=_v)
+          and rows()[_t]["status"] == _st)
+    # live-lease control: same mark applies
+    recs = Q._load()
+    for rec in recs:
+        if rec["task_id"] == _t: rec["lease_expires_at"] = _time.time() + 3600
+    with Q._lock(): Q._save(recs)
+    check(f"wave8 live-lease {_st} terminal mark applies (control)",
+          Q.mark(_t, "completed", claimant="owner", expected_version=_v))
+
+
 n_pass = sum(1 for _, ok in results if ok)
 print(f"\n{n_pass}/{len(results)} queue tests pass")
 sys.exit(0 if n_pass == len(results) else 1)

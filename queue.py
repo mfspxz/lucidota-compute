@@ -219,8 +219,10 @@ def _mark_allowed(row: dict, status: str, claimant: str | None,
         return False
     if row.get("claimed_by") != claimant:
         return False
-    if cur == "claimed" and _lease_expired(
-            row, time.time() if now is None else now):
+    if _lease_expired(row, time.time() if now is None else now):
+        # WAVE8 H2: fence every claimed-by state, not just claimed —
+        # dispatched/executing rows with a lapsed lease are exactly
+        # where a stale owner could terminal-mark in-flight work.
         return False  # expired lease: owner no longer owns the row
     return True
 

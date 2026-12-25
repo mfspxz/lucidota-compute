@@ -380,6 +380,14 @@ def complete_dispatch(dispatch_id: str, artifact_path: str,
                 f"completion refused: artifact {artifact_path} does "
                 f"not match expected_artifact {expected}")
         ahash = _sha256_file(p)
+        # WAVE8 H3: hashing is unbounded; re-fence the deadline after
+        # it, immediately before append, so a completion that crossed
+        # the deadline while hashing expires instead of landing
+        # late=False.
+        if _expire_if_past_deadline_locked(st):
+            raise RuntimeError(
+                f"dispatch {dispatch_id} past deadline: expired "
+                "(terminal), late completion refused")
         receipt_id = "dcpt-" + hashlib.sha256(
             f"{dispatch_id}\x00{ahash}".encode()).hexdigest()[:24]
         # Deadline already fenced above: completion here is on

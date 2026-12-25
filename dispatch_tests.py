@@ -290,6 +290,26 @@ check("on-time-complete-after-redispatch",
       and receipt_new["late"] is False)
 
 
+# (h) WAVE8 H3 deadline crossed DURING artifact hashing expires
+slow = D.create_dispatch(fake_decision(task_id="t-slow-hash"),
+                         task_id="t-slow-hash", expected_artifact=str(art),
+                         deadline_seconds=1)
+_real_sha = D._sha256_file
+def _slow_sha(path):
+    time.sleep(1.2); return _real_sha(path)
+D._sha256_file = _slow_sha
+try:
+    D.complete_dispatch(slow.dispatch_id, str(art),
+                        verification={"verified": True})
+    check("wave8 hash-crosses-deadline-refused", False, "completed late")
+except RuntimeError:
+    check("wave8 hash-crosses-deadline-refused", True, "RuntimeError")
+finally:
+    D._sha256_file = _real_sha
+check("wave8 hash-crosses-deadline-expired-terminal",
+      D.get_dispatch(slow.dispatch_id)["status"] == "expired")
+
+
 print()
 n_pass = sum(1 for r, _, _ in results if r == PASS)
 print(f"{n_pass}/{len(results)} dispatch tests pass")
