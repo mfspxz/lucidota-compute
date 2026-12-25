@@ -89,7 +89,7 @@ def _load() -> dict:
         events = state.get("events")
         last_seen = state.get("last_seen", 0.0)
         if not (isinstance(rpm, int) and not isinstance(rpm, bool)
-                and rpm >= 1):
+                and 1 <= rpm <= DEFAULT_RPM):
             raise CorruptState("bad rpm_limit")
         if not (isinstance(events, list)
                 and all(_is_num(e) for e in events)):
@@ -104,7 +104,7 @@ def _load() -> dict:
         rpm, tokens, last = (state["rpm_limit"], state["tokens"],
                              state["last_refill"])
         if not (isinstance(rpm, int) and not isinstance(rpm, bool)
-                and rpm >= 1 and _is_num(tokens) and _is_num(last)
+                and 1 <= rpm <= DEFAULT_RPM and _is_num(tokens) and _is_num(last)
                 and 0 <= tokens <= rpm):
             raise CorruptState("bad legacy state")
         spent = math.ceil(rpm - tokens)
@@ -222,7 +222,7 @@ def set_rpm_limit(rpm: int, reason: str = "",
     """Obey a lower discovered limit. Records why. Same lock as
     acquire; corrupt state raises instead of being overwritten."""
     if not (isinstance(rpm, int) and not isinstance(rpm, bool)
-            and rpm >= 1):
+            and 1 <= rpm <= DEFAULT_RPM):
         raise ValueError(f"invalid rpm: {rpm!r}")
     fh = _locked()
     try:
