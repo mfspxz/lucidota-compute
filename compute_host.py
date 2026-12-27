@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Production composition root for compute (root) rows 218-231
-(nim296 wire/production-E2E, night lane M).
+"""Production composition root for compute (root) rows 218-231 +
+233/234 (nim296 wire/production-E2E, night lanes M/N).
 
 One dispatch, two transports: `compute_host.py call --op OP
 --input JSON` (argv) and `compute_host.py serve` (stdin JSONL)
@@ -50,6 +50,25 @@ import merge as merge_mod
 import queue as queue_mod
 import registry as registry_mod
 import router
+import nvidia_rpm
+from adapters import ai_router as ai_router_adapter
+from adapters import gemini as gemini_adapter
+from adapters import gemini_rpm
+from adapters import litebox as litebox_adapter
+from adapters import nvidia as nvidia_adapter
+from adapters import subprocess_adapter
+
+_ADAPTERS = {
+    "subprocess": subprocess_adapter,
+    "nvidia": nvidia_adapter,
+    "gemini": gemini_adapter,
+    "ai_router": ai_router_adapter,
+    "litebox": litebox_adapter,
+}
+# Row 233: fixed executable allowlist at the composition boundary.
+# Caller text is argv only, never shell-interpreted; anything else
+# is a receipted denial before the owner adapter runs.
+_EXEC_ALLOWLIST = {"python3", "echo", "true", "false"}
 
 
 def configure_state(state_dir: Path) -> Path:
@@ -61,6 +80,17 @@ def configure_state(state_dir: Path) -> Path:
     court.CLAIMS_PATH = state_dir / "claims.jsonl"
     # Never the proof-ledger repo: absent index => evidence unbound.
     court.PL_LEDGER_PATH = state_dir / "pl-absent.jsonl"
+    # Rows 233/234: adapter registry/raw output + rate-limiter state
+    # are composition-owned too (never the live provider buckets).
+    registry_mod.REGISTRY_PATH = state_dir / "registry.json"
+    registry_mod.REGISTRY_CHANGES = state_dir / "registry-changes.jsonl"
+    registry_mod.EXECUTIONS_PATH = state_dir / "executions.jsonl"
+    subprocess_adapter.RAW_DIR = state_dir / "raw"
+    litebox_adapter.RAW_DIR = state_dir / "raw"
+    nvidia_rpm.STATE_PATH = state_dir / "nvidia_rpm_state.json"
+    nvidia_rpm.LOCK_PATH = state_dir / "nvidia_rpm_state.json.lock"
+    gemini_rpm.STATE_PATH = state_dir / "gemini_rpm_state.json"
+    gemini_rpm.LOCK_PATH = state_dir / "gemini_rpm_state.json.lock"
     return state_dir
 
 
@@ -202,6 +232,103 @@ def run_op(op: str, inp: dict, state_dir: Path):
         value, warns = errors_mod.load_json(state_dir / name)
         out = {"value": value,
                "warnings": [{"kind": w.kind, "message": w.message} for w in warns]}
+        return out, out
+    if op == "adapter.describe":  # row 233 describe per source
+        name = _str(inp, "adapter")
+        mod = _ADAPTERS.get(name)
+        if mod is None:
+            raise ValueError(f"unknown adapter {name!r}")
+        src = mod.describe()
+        caps = sorted(
+            ({"name": c.name, "status": c.status}
+             for c in src.capabilities.values()),
+            key=lambda c: c["name"])
+        out = {"adapter": name, "source_id": src.identity.source_id,
+               "provider_id": src.identity.provider_id,
+               "adapter_id": src.identity.adapter_id,
+               "capabilities": caps,
+               "authority": {"can_compute": src.authority.can_compute,
+                             "can_execute": src.authority.can_execute,
+                             "can_write": src.authority.can_write,
+                             "can_network": src.authority.can_network}}
+        # Capability sets can grow with evidence files; identity +
+        # authority are the stable receipt projection.
+        stable = {k: out[k] for k in
+                  ("adapter", "source_id", "provider_id", "adapter_id",
+                   "authority")}
+        return out, stable
+    if op == "adapter.register":  # row 233 register_<name>
+        name = _str(inp, "adapter")
+        mod = _ADAPTERS.get(name)
+        if mod is None:
+            raise ValueError(f"unknown adapter {name!r}")
+        key = getattr(mod, f"register_{name}")()
+        out = {"adapter": name, "registered_key": key,
+               "registered": key in registry_mod.load()}
+        return out, out
+    if op == "adapter.execute_subprocess":  # row 233 local execute
+        argv = inp.get("argv")
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(a, str) and a for a in argv)):
+            raise ValueError("input.argv must be a non-empty string list")
+        exe = Path(argv[0]).name
+        if exe not in _EXEC_ALLOWLIST or "/" in argv[0]:
+            raise ValueError(
+                f"executable {argv[0]!r} not in allowlist "
+                f"{sorted(_EXEC_ALLOWLIST)}")
+        timeout = int(inp.get("timeout_s", 10))
+        if not 1 <= timeout <= 30:
+            raise ValueError("input.timeout_s must be in 1..30")
+        ex = subprocess_adapter.execute(argv, timeout=timeout)
+        raw = ""
+        if ex.raw_output_ref and Path(ex.raw_output_ref).exists():
+            raw = Path(ex.raw_output_ref).read_text(errors="replace")
+        out = {"status": ex.status, "source_id": ex.source_id,
+               "request_hash": ex.request_hash,
+               "input_ref": ex.input_ref, "raw_output": raw,
+               "error": ex.error}
+        stable = {"status": ex.status, "source_id": ex.source_id,
+                  "request_hash": ex.request_hash, "raw_output": raw}
+        if ex.status != "success":
+            raise ValueError(f"subprocess execution {ex.status}: {ex.error}")
+        return out, stable
+    if op == "adapter.litebox_admissible":  # row 233 admission gate
+        ok, reason = litebox_adapter.admissible(_task(inp))
+        out = {"admissible": ok, "reason": reason}
+        if not ok:
+            raise ValueError(reason)
+        return out, out
+    if op in ("rpm.acquire", "rpm.peek", "rpm.set_limit"):  # row 234
+        provider = _str(inp, "provider")
+        mod = {"nvidia": nvidia_rpm, "gemini": gemini_rpm}.get(provider)
+        if mod is None:
+            raise ValueError(f"unknown rpm provider {provider!r}")
+        now = inp.get("now")
+        now = float(now) if now is not None else None
+        if op == "rpm.acquire":
+            allowed, state = mod.acquire(int(inp.get("n", 1)), now=now)
+            out = {"provider": provider, "allowed": allowed,
+                   "rpm_limit": state.get("rpm_limit"),
+                   "window_events": state.get("window_events"),
+                   "tokens_available": state.get("tokens_available"),
+                   "error": state.get("error")}
+            if not allowed:
+                raise ValueError(
+                    f"rate limit denial for {provider}: {state}")
+            return out, out
+        if op == "rpm.peek":
+            state = mod.peek(now=now)
+            out = {"provider": provider,
+                   "rpm_limit": state.get("rpm_limit"),
+                   "window_events": state.get("window_events"),
+                   "tokens_available": state.get("tokens_available"),
+                   "error": state.get("error")}
+            return out, out
+        state = mod.set_rpm_limit(int(inp["rpm"]),
+                                  reason=str(inp.get("reason", "")),
+                                  now=now)
+        out = {"provider": provider, "rpm_limit": state.get("rpm_limit"),
+               "window_events": state.get("window_events")}
         return out, out
     raise ValueError(f"unknown op {op!r}")
 
