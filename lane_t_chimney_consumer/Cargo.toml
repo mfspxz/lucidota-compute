@@ -1,0 +1,18 @@
+[package]
+name = "lane-t-chimney-consumer"
+version = "0.1.0"
+edition = "2021"
+description = "Night lane T wired consumer: chimney-etl stages (rows 195-196). Separate crate: chimney tree carries its own organelles copy (lockfile collision with graphapp consumer). No NIM, no provider call."
+
+[dependencies]
+etl-exchange = { path = "../../full-send/projects/krampus-chimney/chimney-etl/etl-exchange" }
+etl-parse = { path = "../../full-send/projects/krampus-chimney/chimney-etl/etl-parse" }
+etl-extract = { path = "../../full-send/projects/krampus-chimney/chimney-etl/etl-extract" }
+serde_json = "1"
+etl-retrieve = { path = "../../full-send/projects/krampus-chimney/chimney-etl/etl-retrieve", optional = true }
+organelle-contracts = { path = "../../full-send/projects/krampus-chimney/ingest-etl/organelle-contracts" }
+organelle-core-adapter = { path = "../../full-send/projects/krampus-chimney/chimney-etl/organelle-core-adapter" }
+
+[features]
+default = ["retrieve"]
+retrieve = ["dep:etl-retrieve"]
