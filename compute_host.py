@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Production composition root for compute (root) rows 218-231 +
-233/234 (nim296 wire/production-E2E, night lanes M/N).
+233/234 (nim296 wire/production-E2E, night lanes M/N) and
+compute/pipeline rows 236-238/241-250 (night lane P).
 
 One dispatch, two transports: `compute_host.py call --op OP
 --input JSON` (argv) and `compute_host.py serve` (stdin JSONL)
@@ -57,6 +58,25 @@ from adapters import gemini_rpm
 from adapters import litebox as litebox_adapter
 from adapters import nvidia as nvidia_adapter
 from adapters import subprocess_adapter
+from pipeline import allocate as pipe_allocate
+from pipeline import artifact_cache as pipe_cache
+from pipeline import checks as pipe_checks
+from pipeline import code_snapshot as pipe_snapshot
+from pipeline import dispatch as pipe_dispatch
+from pipeline import driver as pipe_driver
+from pipeline import falsification as pipe_falsification
+from pipeline import flags as pipe_flags
+from pipeline import prompts as pipe_prompts
+from pipeline import receipt_export as pipe_receipt_export
+from pipeline import retry as pipe_retry
+from pipeline import shadow as pipe_shadow
+from pipeline import workorder as pipe_workorder
+
+# Row 247: import-time live-module audit, taken before configure_state
+# relocates module state paths (that relocation is legitimate
+# composition and the audit correctly reports it as object drift
+# afterwards; the import-time audit is the code-identity evidence).
+_IMPORT_AUDIT = pipe_snapshot._audit_live_modules()
 
 _ADAPTERS = {
     "subprocess": subprocess_adapter,
@@ -106,6 +126,63 @@ def _str(inp: dict, key: str) -> str:
     if not isinstance(v, str) or not v:
         raise ValueError(f"input.{key} must be a non-empty string")
     return v
+
+
+def _env_override(overrides: dict):
+    """Set env vars for one op, return a restore callable. Pipeline
+    flags/scope read env at call time by design; the composition
+    boundary supplies them explicitly instead of inheriting ambient
+    process state, and always restores."""
+    saved = {k: os.environ.get(k) for k in overrides}
+    for k, v in overrides.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = str(v)
+
+    def restore():
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return restore
+
+
+def _fixed_now(inp: dict):
+    from datetime import datetime, timezone
+    raw = str(inp.get("now_iso", "2026-12-27T00:00:00Z"))
+    dt = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+    return dt, raw
+
+
+def _shadow_govern(proposal: dict) -> dict:
+    """govern_fn adapter for shadow plans: the real governor over the
+    queue record carried in the proposal (same composition glue as
+    burn.py._shadow_govern). Fail-closed: any problem denies."""
+    rec = proposal.get("queue_record") or {}
+    try:
+        extra = dict(rec.get("extra") or {})
+        extra.setdefault("task_id", rec.get("task_id", ""))
+        extra.setdefault("purpose", "shadow-plan")
+        d = governor.govern(contracts.TaskFeatures(
+            task_class=str(rec.get("task_class", "inference")),
+            input_size=int(rec.get("input_size", 10)),
+            extra=extra), proposer="shadow")
+        dec = d.get("decision")
+        src = getattr(dec, "chosen_source", None)
+        if not src:
+            return {"allowed": False, "reason_code": "UNAVAILABLE",
+                    "governor_receipt_ref": "",
+                    "detail": str(getattr(dec, "reason", ""))[:120]}
+        return {"allowed": True,
+                "governor_receipt_ref": getattr(dec, "decision_id", ""),
+                "reason_code": "ALLOW", "chosen_source": src}
+    except Exception as exc:
+        return {"allowed": False, "reason_code": "UNAVAILABLE",
+                "governor_receipt_ref": "",
+                "detail": f"{type(exc).__name__}: {exc}"[:120]}
 
 
 # Each op returns (output, stable_projection).
@@ -329,6 +406,342 @@ def run_op(op: str, inp: dict, state_dir: Path):
                                   now=now)
         out = {"provider": provider, "rpm_limit": state.get("rpm_limit"),
                "window_events": state.get("window_events")}
+        return out, out
+    if op == "pipeline.flags":  # row 236 mode + kill switch, call-time env
+        restore = _env_override({
+            "PIPELINE_MODE": inp.get("mode_env"),
+            "PIPELINE_KILL": inp.get("kill_env")})
+        try:
+            out = {"mode": pipe_flags.mode(),
+                   "killed": pipe_flags.killed(),
+                   "enabled": pipe_flags.enabled()}
+        finally:
+            restore()
+        return out, out
+    if op in ("pipeline.allocate_reserve", "pipeline.allocate_snapshot"):
+        # row 237 tiered quota allocator, log under state, fixed clock
+        dt, _ = _fixed_now(inp)
+        log_path = state_dir / "pipeline-reservations.jsonl"
+        # Kill-and-replay is the owner contract: a fresh coordinator
+        # does not read the log, replay_log() rebuilds accounting +
+        # idempotency index after a crash/restart.
+        if log_path.exists():
+            coord = pipe_allocate.QuotaCoordinator.replay_log(
+                str(log_path), now_fn=lambda: dt)
+        else:
+            coord = pipe_allocate.QuotaCoordinator(
+                log_path=str(log_path), now_fn=lambda: dt)
+        if op == "pipeline.allocate_snapshot":
+            out = {"snapshot": coord.snapshot()}
+            return out, out
+        provider = str(inp.get("provider", "nvidia"))
+        pool_id = pipe_allocate.pool_id_for_provider(provider)
+        if not pool_id:
+            raise ValueError(f"unknown provider {provider!r}: no pool")
+        req = {"task_id": _str(inp, "task_id"),
+               "attempt_id": _str(inp, "attempt_id"),
+               "units": int(inp.get("units", 1))}
+        if inp.get("idempotency_key"):
+            req["idempotency_key"] = str(inp["idempotency_key"])
+        res = coord.reserve(pool_id, req)
+        if res.get("refused"):
+            raise ValueError(
+                f"reserve refused {res.get('reason_code')}: "
+                f"{res.get('detail')}")
+        snap = coord.snapshot()
+        out = {"pool_id": pool_id, "task_id": res["task_id"],
+               "units": res["units"], "state": res["state"],
+               "expires_ts": res.get("expires_ts"),
+               "held": snap[pool_id]["held"],
+               "limit": snap[pool_id]["limit"]}
+        return out, out
+    if op == "pipeline.workorder_parse":  # row 238 structural parser
+        text = _str(inp, "text")
+        pw, errors = pipe_workorder.parse_workorder(
+            text, created_at="2026-12-27T00:00:00Z",
+            created_by="compute-host")
+        if errors or pw is None:
+            raise ValueError(f"workorder parse refused: {errors}")
+        d = pw.to_dict()
+        ok, verrs = pipe_workorder.validate_parsed(d)
+        if not ok:
+            raise ValueError(f"workorder validate refused: {verrs}")
+        out = {"work_order_id": d["work_order_id"],
+               "objective": d["objective"],
+               "goals": [g["n"] for g in d["goals"]],
+               "goal_types": [g["type"] for g in d["goals"]],
+               "schema": d["schema"], "valid": True}
+        return out, out
+    if op == "pipeline.driver_plan":  # row 241 dry-run plan, no dispatch
+        text = _str(inp, "text")
+        plan = pipe_driver.plan_dry_run(
+            text, hashlib.sha256(text.encode()).hexdigest(),
+            str(inp.get("run_id", "run-host")))
+        if not plan.get("ok"):
+            raise ValueError(f"driver plan refused: {plan.get('errors')}")
+        out = {"ok": True, "work_order_id": plan["work_order_id"],
+               "objective": plan["objective"], "n_goals": plan["n_goals"],
+               "t3_units": plan["t3_units"], "t2_bundles": plan["t2_bundles"],
+               "allocations": len(plan["allocations"]),
+               "alloc_tiers": sorted(a["tier"] for a in plan["allocations"]),
+               "refusals": len(plan.get("refusals") or [])}
+        return out, out
+    if op == "pipeline.checks_compare":  # row 242 deterministic check gate
+        content = _str(inp, "content")
+        expected = str(inp.get(
+            "expected_sha256",
+            hashlib.sha256(content.encode()).hexdigest()))
+        acceptance = {"expected_sha256": expected}
+        if inp.get("lines") is not None:
+            acceptance["checks"] = [{"field": "lines", "cmp": "eq",
+                                     "value": int(inp["lines"])}]
+        artifact = {"task_id": str(inp.get("task_id", "t-host")),
+                    "content": content,
+                    "measured": {"lines": int(inp.get("measured_lines",
+                                                      inp.get("lines", 0)))}}
+        result = pipe_checks.compare_calculate(artifact, acceptance)
+        out = {"passed": result.passed, "op": result.op,
+               "measured": result.measured}
+        if result.passed is not True:
+            raise ValueError(
+                f"check gate refused: passed={result.passed} "
+                f"measured={result.measured}")
+        return out, out
+    if op == "pipeline.retry_next":  # row 243 per-class retry + dead-letter
+        failure_class = _str(inp, "failure_class")
+        attempt = int(inp.get("attempt", 1))
+        tier = int(inp.get("tier", 3))
+        action = pipe_retry.next_action(failure_class, attempt, tier)
+        out = {"action": action,
+               "backoff_s": pipe_retry.backoff_for(
+                   failure_class, attempt, tier),
+               "failure_class": failure_class, "attempt": attempt,
+               "tier": tier}
+        if action == "dead_letter" and inp.get("task_id"):
+            _, ts = _fixed_now(inp)
+            pipe_retry.write_dead_letter(
+                str(inp["task_id"]), tier, failure_class, attempt,
+                str(inp.get("reason", "host wire")),
+                path=state_dir / "dead-letter.jsonl", ts=ts)
+            out["dead_letters"] = len(pipe_retry.read_dead_letters(
+                state_dir / "dead-letter.jsonl"))
+        return out, out
+    if op == "pipeline.shadow_plan_compare":  # row 244 shadow plan+compare
+        dt, _ = _fixed_now(inp)
+        records = inp.get("records")
+        if not isinstance(records, list) or not records:
+            raise ValueError("input.records must be a non-empty list")
+        shadow_dir = state_dir / "shadow"
+        shadow_dir.mkdir(parents=True, exist_ok=True)
+        # Composition: the governor dispositions over registered
+        # sources; a fresh state registry starts empty, so register
+        # the local + nvidia adapters (described/registered only,
+        # no provider call) before governing.
+        subprocess_adapter.register_subprocess()
+        nvidia_adapter.register_nvidia()
+        plan = pipe_shadow.build_shadow_plan(
+            queue_records=records,
+            quota_observation={"nvidia_paused": True},
+            govern_fn=_shadow_govern,
+            cycle=int(inp.get("cycle", 7)),
+            window_id=str(inp.get("window_id", "w-host")),
+            now_fn=lambda: dt,
+            plans_path=shadow_dir / "plans.jsonl",
+            shadow_log_dir=shadow_dir / "shq")
+        if plan.get("allocator_crashes"):
+            raise ValueError(
+                f"shadow allocator crash recorded: "
+                f"{plan.get('crash_detail')}")
+        actuals = []
+        for a in plan["allocations"]:
+            provider = str(inp.get("actual_provider", a["provider"]))
+            model = str(inp.get("actual_model", a["model"]))
+            actuals.append({"task_id": a["queue_task_id"],
+                            "provider": provider, "model": model,
+                            "ts": "2026-12-27T00:00:00Z"})
+        receipts = pipe_shadow.compare_shadow(
+            plan=plan, actual_dispatches=actuals,
+            window_id=str(inp.get("window_id", "w-host")),
+            cycle=int(inp.get("cycle", 7)), now_fn=lambda: dt,
+            receipts_path=shadow_dir / "receipts.jsonl")
+        verified = pipe_shadow.verify_receipts(
+            shadow_dir / "receipts.jsonl")
+        chain = pipe_shadow.verify_plan_chain(
+            pipe_shadow.load_verified_plans(shadow_dir / "plans.jsonl"))
+        out = {"plan_id": plan["plan_id"],
+               "allocations": len(plan["allocations"]),
+               "queue_task_ids": [a["queue_task_id"]
+                                  for a in plan["allocations"]],
+               "providers": [a["provider"] for a in plan["allocations"]],
+               "refusals": len(plan.get("refusals") or []),
+               "classes": [r["payload"]["class"] for r in receipts],
+               "receipts_verified": verified["receipts"],
+               "plan_chain_violations": chain}
+        return out, out
+    if op == "pipeline.dispatch_gate":  # row 245 canary gate + reconcile
+        _, ts = _fixed_now(inp)
+        spec = {"round": 7, "kind": "k",
+                "objective": str(inp.get("objective", "obj-0")),
+                "required_artifact": str(inp.get("required_artifact",
+                                                 "ra-0"))}
+        slot = pipe_shadow.slot_id_for("gemini", 7, spec)
+        plan = {"schema": "shadow-plan/1", "plan_id": "shplan-host",
+                "window_id": "w-host", "cycle": 1, "ts": ts,
+                "allocations": [{"task_id": "pa-0", "queue_task_id": "",
+                                 "stream_slot": slot, "tier": 3}]}
+        gate_path = state_dir / "dispatch-gate.jsonl"
+        restore = _env_override({
+            "PIPELINE_MODE": "enforced",
+            "PIPELINE_CANARY_SCOPE": pipe_dispatch.SCOPE_SYNTHETIC_STREAM,
+            "PIPELINE_KILL": None})
+        try:
+            request = {"task_id": "",
+                       "slot_id": str(inp.get("slot_id", slot)),
+                       "lane": "gemini", "source": "synthetic-dispatch"}
+            verdict = pipe_dispatch.check(
+                request, plan=plan, receipts_path=gate_path,
+                now_fn=lambda: ts)
+            recon = pipe_dispatch.reconcile(
+                fold=[{"key": slot, "slot_id": slot, "mode": "enforced",
+                       "terminal": "completed"}],
+                plan=plan, receipts_path=gate_path,
+                out_path=state_dir / "dispatch-reconcile.jsonl",
+                now_fn=lambda: ts)
+        finally:
+            restore()
+        gate = pipe_dispatch.verify_gate_receipts(gate_path)
+        out = {"allowed": verdict["allowed"], "mode": verdict["mode"],
+               "slot_id": slot, "gate_receipts": gate["receipts"],
+               "reconcile_ok": recon["ok"],
+               "reconcile_counts": recon["counts"]}
+        if not recon["ok"]:
+            raise ValueError(f"dispatch reconcile refused: {recon}")
+        return out, out
+    if op == "pipeline.falsification_append":  # row 246 chained log
+        log_path = state_dir / "falsification.jsonl"
+        if not log_path.exists():
+            log_path.write_text("", encoding="utf-8")
+        witness = state_dir / "falsification.witness.json"
+        fields = {"claim_id": _str(inp, "claim_id"),
+                  "severity": str(inp.get("severity", "HIGH"))}
+        entry = pipe_falsification.append(
+            log_path, fields, witness_path=witness)
+        report: list = []
+        violations = pipe_falsification.verify(
+            log_path, witness_path=witness, anchor_report=report)
+        out = {"seq": entry["seq"], "claim_id": fields["claim_id"],
+               "violations": violations,
+               "anchor_note": bool(report)}
+        if violations:
+            raise ValueError(f"falsification verify refused: {violations}")
+        return out, out
+    if op == "pipeline.falsification_verify":  # row 246 tamper control
+        content = _str(inp, "content")
+        log_path = state_dir / "falsification-verify.jsonl"
+        log_path.write_text(content, encoding="utf-8")
+        report = []
+        violations = pipe_falsification.verify(
+            log_path, witness_path=state_dir / "falsification.witness.json",
+            anchor_report=report)
+        out = {"violations": violations, "anchor_note": bool(report)}
+        if violations:
+            raise ValueError(f"falsification verify refused: {violations}")
+        return out, out
+    if op == "pipeline.code_snapshot_audit":  # row 247 drift audit
+        snap = pipe_snapshot._snapshot_import_time_digests()
+        digests = snap.get("digests") or {}
+        live = pipe_snapshot._audit_live_modules()
+        probe_file = str(inp.get("probe_file", "pipeline/flags.py"))
+        out = {"files": len(digests),
+               "import_drift": _IMPORT_AUDIT.get("drift"),
+               "live_drift_count": len(live.get("drift") or []),
+               "audited": len(_IMPORT_AUDIT.get("audited") or []),
+               "probe_file": probe_file,
+               "probe_digest": digests.get(probe_file)}
+        if _IMPORT_AUDIT.get("drift"):
+            raise ValueError(
+                f"code snapshot import drift: {_IMPORT_AUDIT['drift']}")
+        expected = inp.get("expected_digest")
+        if expected is not None and expected != digests.get(probe_file):
+            raise ValueError(
+                f"code snapshot digest mismatch for {probe_file}")
+        stable = {"files": out["files"],
+                  "import_drift": out["import_drift"],
+                  "probe_file": probe_file}
+        return out, stable
+    if op == "pipeline.prompts_register_pin":  # row 248 prompt registry
+        # Owner registry is process-memory; the composition instance
+        # owns its registrations under --state and rehydrates the
+        # owner PromptRegistry per op (immutability/sha validation
+        # stay in the owner module).
+        prompt_id = _str(inp, "prompt_id")
+        version = str(inp.get("version", "1"))
+        text = _str(inp, "text")
+        digest = str(inp.get(
+            "sha256", hashlib.sha256(text.encode()).hexdigest()))
+        store_path = state_dir / "prompts.json"
+        stored = []
+        if store_path.exists():
+            stored = json.loads(store_path.read_text(encoding="utf-8"))
+        registry = pipe_prompts.PromptRegistry()
+        for entry in stored:
+            registry.register(entry["prompt_id"], entry["version"],
+                              entry["text"], entry["sha256"])
+        registry.register(prompt_id, version, text, digest)
+        if not any(e["prompt_id"] == prompt_id
+                   and e["version"] == version for e in stored):
+            stored.append({"prompt_id": prompt_id, "version": version,
+                           "text": text, "sha256": digest})
+            store_path.write_text(json.dumps(stored, sort_keys=True),
+                                  encoding="utf-8")
+        pin_version, pin_digest = registry.pin(prompt_id)
+        out = {"prompt_id": prompt_id, "version": pin_version,
+               "sha256": pin_digest,
+               "text_matches": registry.get(prompt_id, version) == text,
+               "registered": len(stored),
+               "default_pin": list(pipe_prompts.pin(
+                   pipe_prompts.DEFAULT_PROMPT_ID))}
+        return out, out
+    if op in ("pipeline.artifact_cache_store",
+              "pipeline.artifact_cache_lookup"):  # row 249 content cache
+        key = pipe_cache.cache_key(
+            _str(inp, "goal"), _str(inp, "relpath"),
+            _str(inp, "code_digest"))
+        base = state_dir / "artifact-cache"
+        base.mkdir(parents=True, exist_ok=True)
+        if op == "pipeline.artifact_cache_store":
+            before = pipe_cache.lookup(key, base=base)
+            pipe_cache.store(key, _str(inp, "artifact").encode(),
+                             {}, base=base)
+            after = pipe_cache.lookup(key, base=base)
+            out = {"key": key, "hit_before": before is not None,
+                   "hit_after": after is not None,
+                   "artifact": after.decode() if after else None}
+            return out, out
+        hit = pipe_cache.lookup(key, base=base)
+        out = {"key": key, "hit": hit is not None,
+               "artifact": hit.decode() if hit else None}
+        if inp.get("expect_hit") and hit is None:
+            raise ValueError("artifact cache miss (corrupt or absent "
+                             "entry is never served)")
+        return out, out
+    if op == "pipeline.receipt_export":  # row 250 in-toto/SLSA export
+        receipt = inp.get("receipt")
+        if not isinstance(receipt, dict):
+            raise ValueError("input.receipt must be an object")
+        wo_sha = receipt.get("work_order_sha256") or ""
+        if len(str(wo_sha)) != 64:
+            raise ValueError("receipt.work_order_sha256 must be 64 hex")
+        receipt_path = state_dir / "run-receipt.json"
+        receipt_path.write_text(
+            json.dumps(receipt, sort_keys=True), encoding="utf-8")
+        export_path = pipe_receipt_export.write_export(receipt_path)
+        statement = json.loads(export_path.read_text(encoding="utf-8"))
+        out = {"statement_type": statement.get("_type"),
+               "subjects": [s.get("name")
+                            for s in statement.get("subject") or []],
+               "predicate_type": statement.get("predicateType"),
+               "export_file": export_path.name}
         return out, out
     raise ValueError(f"unknown op {op!r}")
 
