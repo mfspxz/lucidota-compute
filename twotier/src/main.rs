@@ -17,6 +17,14 @@ use twotier::*;
 fn read_stdin() -> String {
     let mut s = String::new();
     io::stdin().read_to_string(&mut s).unwrap_or_default();
+    // Fail closed: malformed input must not silently default to the
+    // fast lane / clean pass (night lane Q wire found "not json"
+    // routing fast with exit 0).
+    let t = s.trim();
+    if !t.starts_with('{') || !t.ends_with('}') {
+        eprintln!("twotier: stdin is not a JSON object");
+        std::process::exit(2);
+    }
     s
 }
 
@@ -85,7 +93,11 @@ fn cmd_escalate() {
     let json = read_stdin();
     let status = match field(&json, "status") {
         Some("error") => AttemptStatus::Error,
-        _ => AttemptStatus::Success,
+        Some("success") | None => AttemptStatus::Success,
+        Some(other) => {
+            eprintln!("twotier: unknown status {other:?}");
+            std::process::exit(2);
+        }
     };
     let verifier = match field(&json, "verifier") {
         Some("reject") => Some(VerifierVerdict::Reject),
@@ -131,7 +143,11 @@ fn cmd_brief() {
         },
         Some("verifier_rejection") => EscalationReason::VerifierRejection,
         Some("budget_exhausted") => EscalationReason::BudgetExhausted,
-        _ => EscalationReason::CleanPass,
+        Some("clean_pass") | None => EscalationReason::CleanPass,
+        Some(other) => {
+            eprintln!("twotier: unknown reason {other:?}");
+            std::process::exit(2);
+        }
     };
     let note = field(&json, "failure_note");
     print!("{}", escalated_brief(brief, &reason, note));

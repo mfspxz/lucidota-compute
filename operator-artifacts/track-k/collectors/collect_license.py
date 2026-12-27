@@ -46,6 +46,9 @@ def classify(path):
 
 
 def main():
+    if len(sys.argv) < 3:
+        print('usage: collect_license.py <repo_path> <out_json> [timeout]', file=sys.stderr)
+        return 2
     repo = os.path.abspath(sys.argv[1])
     out = sys.argv[2]
     started = datetime.now(timezone.utc).isoformat()
@@ -135,4 +138,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

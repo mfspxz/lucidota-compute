@@ -12,7 +12,7 @@ PASS) still requires an explicit authorized release action, which this
 tool never takes.
 
 Usage: gate_runner.py <evidence_dir> <board_name> <board_verdict> <out_json>
-Exit 0 always (verdict is in the JSON).
+Exit 0 on a verdict (verdict is in the JSON); exit 2 on usage error.
 """
 import hashlib
 import json
@@ -150,6 +150,10 @@ def classify(evidence_dir):
 
 
 def main():
+    if len(sys.argv) < 5:
+        print('usage: gate_runner.py <evidence_dir> <board_name> '
+              '<board_verdict> <out_json>', file=sys.stderr)
+        return 2
     evidence_dir, board_name, board_verdict, out = sys.argv[1:5]
     started = datetime.now(timezone.utc).isoformat()
     statuses, overrides_applied = classify(evidence_dir)
@@ -183,4 +187,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

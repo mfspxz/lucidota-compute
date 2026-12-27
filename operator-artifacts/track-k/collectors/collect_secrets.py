@@ -121,6 +121,9 @@ def scan_text(text, scrub, source_label):
 
 
 def main():
+    if len(sys.argv) < 3:
+        print('usage: collect_secrets.py <repo_path> <out_json> [timeout]', file=sys.stderr)
+        return 2
     repo = os.path.abspath(sys.argv[1])
     out = sys.argv[2]
     scrub = load_scrub()
@@ -306,4 +309,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
