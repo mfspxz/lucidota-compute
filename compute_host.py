@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Production composition root for compute (root) rows 218-231 +
-233/234 (nim296 wire/production-E2E, night lanes M/N) and
-compute/pipeline rows 236-238/241-250 (night lane P).
+233/234 (nim296 wire/production-E2E, night lanes M/N),
+compute/pipeline rows 236-238/241-250 (night lane P), and rows
+222 (budget) + 235 (burn) + 239/240/251/252 (partition/worker/
+wave_reconcile/live_adapters) (night lane S).
 
 One dispatch, two transports: `compute_host.py call --op OP
 --input JSON` (argv) and `compute_host.py serve` (stdin JSONL)
@@ -29,6 +31,7 @@ Denials are receipted outcomes (ok=false), never silent.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -38,6 +41,7 @@ from pathlib import Path
 CDIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CDIR))
 
+import budget as budget_mod
 import contracts
 import court
 import dispatch as dispatch_mod
@@ -58,6 +62,7 @@ from adapters import gemini_rpm
 from adapters import litebox as litebox_adapter
 from adapters import nvidia as nvidia_adapter
 from adapters import subprocess_adapter
+import burn as burn_mod
 from pipeline import allocate as pipe_allocate
 from pipeline import artifact_cache as pipe_cache
 from pipeline import checks as pipe_checks
@@ -66,11 +71,21 @@ from pipeline import dispatch as pipe_dispatch
 from pipeline import driver as pipe_driver
 from pipeline import falsification as pipe_falsification
 from pipeline import flags as pipe_flags
+from pipeline import live_adapters as pipe_live
+from pipeline import partition as pipe_partition
 from pipeline import prompts as pipe_prompts
 from pipeline import receipt_export as pipe_receipt_export
 from pipeline import retry as pipe_retry
 from pipeline import shadow as pipe_shadow
+from pipeline import wave_reconcile as pipe_wave
+from pipeline import worker as pipe_worker
 from pipeline import workorder as pipe_workorder
+
+# Row 251: wave_reconcile.reconcile imports top-level `falsification`
+# from FALSIFICATION.parent/pipeline; the composition instance owns
+# its falsification log under --state, so bind the already-imported
+# owner module under that name instead of the live tree.
+sys.modules.setdefault("falsification", pipe_falsification)
 
 # Row 247: import-time live-module audit, taken before configure_state
 # relocates module state paths (that relocation is legitimate
@@ -111,6 +126,34 @@ def configure_state(state_dir: Path) -> Path:
     nvidia_rpm.LOCK_PATH = state_dir / "nvidia_rpm_state.json.lock"
     gemini_rpm.STATE_PATH = state_dir / "gemini_rpm_state.json"
     gemini_rpm.LOCK_PATH = state_dir / "gemini_rpm_state.json.lock"
+    # Row 222: scarce-budget files are composition-owned (never the
+    # live nvidia-usage counter/budget/quality files).
+    budget_mod.COMPUTE_DIR = state_dir
+    budget_mod.BUDGET_JSON = state_dir / "budget.json"
+    budget_mod.CALLS_JSONL = state_dir / "calls.jsonl"
+    budget_mod.QUALITY_JSON = state_dir / "capability.json"
+    # Row 235: burn engine state (status/stop/outputs/fold/queue) is
+    # composition-owned; its ledger_note subprocess is pointed at an
+    # absent script so this host never writes the operator ledger,
+    # and CDIR relocation keeps measured_rates on state executions.
+    burn_mod.CDIR = state_dir
+    burn_mod.OUTDIR = state_dir / "burn-outputs"
+    burn_mod.STOPFILE = state_dir / "burn.STOP"
+    burn_mod.STATUSPATH = state_dir / "burn.STATUS.json"
+    burn_mod.DISPATCH_FOLD_PATH = state_dir / "dispatch-fold.jsonl"
+    burn_mod.LEDGER_PY = state_dir / "ledger-absent.py"
+    burn_mod.Q.QUEUE_PATH = state_dir / "queue.jsonl"
+    # Row 240: worker's private supervision-dispatch instance shares
+    # the composition dispatch log.
+    pipe_worker._dispatch_module.DISPATCHES_PATH = (
+        state_dir / "dispatches.jsonl")
+    # Row 251: wave register/falsification/witness under state.
+    pipe_wave.REGISTER = state_dir / "defect-register.md"
+    pipe_wave.FALSIFICATION = state_dir / "wave-falsification.jsonl"
+    pipe_wave.WITNESS = state_dir / "wave-falsification.witness.json"
+    # Row 252: raw-output containment root under state (fake
+    # _generate seam only; no provider call from this host).
+    pipe_live.ADAPTERS_DIR = state_dir / "adapters"
     return state_dir
 
 
@@ -742,6 +785,301 @@ def run_op(op: str, inp: dict, state_dir: Path):
                             for s in statement.get("subject") or []],
                "predicate_type": statement.get("predicateType"),
                "export_file": export_path.name}
+        return out, out
+    if op == "budget.configure":  # row 222 composition-owned budget files
+        if inp.get("corrupt"):
+            (state_dir / "budget.json").write_text(
+                "{not json", encoding="utf-8")
+        else:
+            est = inp.get("estimate", None)
+            (state_dir / "budget.json").write_text(json.dumps(
+                {"provider_budget_estimate": est}), encoding="utf-8")
+        used = int(inp.get("used", 0))
+        (state_dir / "calls.jsonl").write_text(
+            "".join('{"call": %d}\n' % i for i in range(used)),
+            encoding="utf-8")
+        if inp.get("quality") is not None:
+            (state_dir / "capability.json").write_text(json.dumps(
+                {"quality": inp["quality"]}), encoding="utf-8")
+        out = {"estimate": inp.get("estimate"), "used": used,
+               "corrupt": bool(inp.get("corrupt"))}
+        return out, out
+    if op in ("budget.check", "budget.quota", "budget.boost",
+              "budget.suggest", "budget.propose"):  # row 222
+        task = contracts.TaskFeatures(
+            task_class=str(inp.get("task_class", "inference")),
+            extra=dict(inp.get("extra") or {}))
+        source = str(inp.get("source_id", "nvidia/test"))
+        if op == "budget.check":
+            used = inp.get("used")
+            allowed, reason = budget_mod.check(
+                source, task,
+                used=int(used) if used is not None else None)
+            out = {"allowed": allowed, "reason": reason,
+                   "category": budget_mod._category(task)}
+            if not allowed:
+                raise ValueError(f"budget check refused: {reason}")
+            return out, out
+        if op == "budget.quota":
+            out = {"quota": budget_mod.quota_state(),
+                   "ceilings": budget_mod.CEILINGS,
+                   "remaining": budget_mod.remaining_estimate()}
+            return out, out
+        if op == "budget.boost":
+            boost, why = budget_mod.strategic_boost(source, task)
+            info, info_why = budget_mod.information_value(task)
+            out = {"boost": boost, "why": why, "info": info,
+                   "info_why": info_why}
+            return out, out
+        if op == "budget.suggest":
+            s = budget_mod.suggest_quota_work()
+            out = {"remaining_estimate": s["remaining_estimate"],
+                   "utilization": s["utilization"],
+                   "expiry": s["expiry"],
+                   "suggestions": len(s["suggestions"]),
+                   "backlog": [b.get("description")
+                               for b in s["production_backlog"]]}
+            return out, out
+        rec = budget_mod.propose_quota_work(
+            _str(inp, "description"), float(inp.get("value", 0.5)),
+            list(inp.get("characterizes") or []))
+        out = {"description": rec["description"], "value": rec["value"],
+               "characterizes": rec["characterizes"]}
+        return out, out
+    if op == "burn.pipeline_cycle":  # row 235 dry-run pipeline cycle
+        text = _str(inp, "text")
+        wo_path = state_dir / "pipeline-workorder.txt"
+        wo_path.write_text(text, encoding="utf-8")
+        runs = state_dir / "burn-runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        run_dir = runs / f"run-{len(list(runs.iterdir())):03d}"
+        restore = _env_override({
+            "PIPELINE_MODE": inp.get("mode_env", "enforced"),
+            "PIPELINE_KILL": inp.get("kill_env")})
+        try:
+            # burn.log() prints to stdout; the serve transport owns
+            # stdout as JSONL, so owner log lines go to stderr.
+            with contextlib.redirect_stdout(sys.stderr):
+                result = burn_mod.run_pipeline_cycle(
+                    wo_path, run_dir=run_dir)
+        finally:
+            restore()
+        receipt = result.get("receipt") or {}
+        out = {"path": result["path"], "flags": result["flags"],
+               "partition": receipt.get("partition"),
+               "counts": receipt.get("counts"),
+               "refusals": len(receipt.get("refusals") or []),
+               "error": result.get("error")}
+        return out, out
+    if op == "burn.status":  # row 235 budget guard + status file
+        with contextlib.redirect_stdout(sys.stderr):
+            burn_mod.budget_guard()
+            burn_mod.write_status({"cycle": int(inp.get("cycle", 1))})
+        st = json.loads(burn_mod.STATUSPATH.read_text(encoding="utf-8"))
+        out = {"cycle": st.get("cycle"),
+               "nvidia_paused": st["nvidia_paused"],
+               "counts": st["counts"],
+               "queue_pending": st["queue_pending"],
+               "ai_router_live": st["ai_router_live"]}
+        return out, out
+    if op == "burn.ai_router_flip":  # row 235 unreachable => deregister
+        cf = inp.get("cf") or {"ai-router": {"reachable": False}}
+        with contextlib.redirect_stdout(sys.stderr):
+            msg = burn_mod.ai_router_flip(cf)
+        out = {"msg": msg,
+               "registered": burn_mod.AI_ROUTER_KEY
+               in registry_mod.load()}
+        return out, out
+    if op == "pipeline.partition":  # row 239 partition + group
+        pw = inp.get("pw")
+        if pw is None:
+            text = _str(inp, "text")
+            parsed, errors = pipe_workorder.parse_workorder(
+                text, created_at="2026-12-27T00:00:00Z",
+                created_by="compute-host")
+            if errors or parsed is None:
+                raise ValueError(f"workorder parse refused: {errors}")
+            pw = parsed.to_dict()
+        if not isinstance(pw, dict):
+            raise ValueError("input.pw must be an object")
+        units = pipe_partition.partition_checklist(pw)
+        bundles = pipe_partition.group_related(pw, units)
+        out = {"t3_units": len(units), "t2_bundles": len(bundles),
+               "unit_refs": sorted(str(u.get("goal_ref"))
+                                   for u in units),
+               "bundle_refs": sorted(
+                   str(b.get("bundle_id"))[:18] for b in bundles),
+               "partition_hash": pipe_partition.partition_hash(
+                   units, bundles),
+               "standalone": [pipe_partition.can_standalone(g, pw)
+                              for g in pw.get("goals") or []],
+               "estimate_tokens": pipe_partition.estimate_tokens(
+                   str(inp.get("probe_text", "hello world")))}
+        return out, out
+    if op == "pipeline.worker_run":  # row 240 supervised single unit
+        scenario = str(inp.get("scenario", "success"))
+        version, sha = pipe_prompts.pin(
+            pipe_prompts.DEFAULT_PROMPT_ID)
+        prompt_text = pipe_prompts.get(
+            pipe_prompts.DEFAULT_PROMPT_ID, version)
+        unit = {
+            "schema": "lucidota-sched/1#worker-assignment-envelope",
+            "unit_id": str(inp.get("unit_id", "t3-host0000001")),
+            "tier": 3,
+            "work_order_id": "wo-host-0001",
+            "goal_n": 1, "goal_ref": "1",
+            "inputs": {"title": str(inp.get("title", "Host unit")),
+                       "body": str(inp.get("body", "Do it.")),
+                       "context_refs": ["objective",
+                                        "development_rules"]},
+            "output": {"completion_command": "done"},
+            "completion": "done",
+            "prompt_ref": {"prompt_id": pipe_prompts.DEFAULT_PROMPT_ID,
+                           "version": version, "sha256": sha},
+        }
+        envelope = pipe_worker.t3_envelope(unit, prompt_text)
+        alloc = {"task_id": str(inp.get("task_id", "task-host-1")),
+                 "tier": int(inp.get("alloc_tier", 3)),
+                 "unit_ref": unit["unit_id"], "provider": "fake",
+                 "model": "fake-model", "reservation_id": "rsv-host",
+                 "quota_snapshot": {},
+                 "governor_receipt_ref": "gov-host",
+                 "decided_at": "2026-12-27T00:00:00Z"}
+
+        class _HostAdapter:
+            """Deterministic local adapter (0 provider calls)."""
+            def execute(self, env):
+                if scenario == "exception":
+                    raise RuntimeError("host adapter boom")
+                if scenario == "malformed":
+                    return "not-a-dict"
+                return {
+                    "artifact_text": str(inp.get(
+                        "artifact_text", "unit output")),
+                    "response": inp.get("response"),
+                    "elapsed_seconds": float(inp.get("elapsed", 0)),
+                }
+        attempt = pipe_worker.run_unit(
+            envelope, alloc, _HostAdapter(),
+            attempt_index=int(inp.get("attempt", 0)),
+            timeout_seconds=int(inp.get("timeout_s", 30)),
+            artifact_dir=state_dir / "worker-artifacts",
+            now_fn=lambda: "2026-12-27T00:00:00Z")
+        receipt = attempt.receipt or {}
+        verified = None
+        tamper_violations = None
+        if attempt.terminal_state == "completed":
+            artifact_bytes = Path(attempt.artifact_ref).read_bytes()
+            verified = pipe_worker.verify_receipt(
+                receipt, envelope, artifact_bytes)
+            tamper_violations = pipe_worker.verify_receipt(
+                receipt, envelope, artifact_bytes + b"tamper")
+        out = {"terminal_state": attempt.terminal_state,
+               "task_id": attempt.task_id, "tier": attempt.tier,
+               "attempt": attempt.attempt,
+               "envelope_sha256": receipt.get("envelope_sha256"),
+               "artifact_sha256": receipt.get("artifact_sha256"),
+               "failure_reason": receipt.get("failure_reason"),
+               "violations": receipt.get("violations"),
+               "content_flags": receipt.get("content_flags"),
+               "receipt_verified": verified,
+               "tamper_violations": tamper_violations,
+               "artifact_exists": bool(attempt.artifact_ref)
+               and Path(attempt.artifact_ref).exists()}
+        return out, out
+    if op == "pipeline.wave_reconcile":  # row 251 separate counts
+        if inp.get("register") is not None:
+            pipe_wave.REGISTER.write_text(
+                str(inp["register"]), encoding="utf-8")
+        if inp.get("falsification") is not None:
+            pipe_wave.FALSIFICATION.write_text(
+                str(inp["falsification"]), encoding="utf-8")
+        wave = int(inp.get("wave", 7))
+        table = pipe_wave.reconcile(wave)
+        md = pipe_wave.render_md(table)
+        out = {"wave": wave,
+               "new_defects": table["new_defects"],
+               "verified_closures": {
+                   k: table["verified_closures"][k]
+                   for k in ("fix_claim_proven",
+                             "register_closure_claims")},
+               "reopened": table["reopened_defects"],
+               "standing_high": table["standing_high"],
+               "coverage_scopes":
+                   table["class_level_coverage"]["scopes"],
+               "integrity_failures":
+                   table["integrity_failures"]["count"],
+               "unknown_claims": table["unknown_claims"],
+               "md_sha256": hashlib.sha256(md.encode()).hexdigest(),
+               "md_has_separate_counts": "never collapsed" in md}
+        return out, out
+    if op == "pipeline.live_adapter":  # row 252 fake _generate seam
+        provider = str(inp.get("provider", "gemini"))
+        scenario = str(inp.get("scenario", "success"))
+        usage_log = state_dir / "live-usage.jsonl"
+
+        def fake_generate(prompt, max_tokens):
+            if scenario == "raise":
+                raise RuntimeError("429 rate limited (fake)")
+            if scenario == "malformed":
+                return "not-a-dict"
+            if scenario == "error_status":
+                return {"status": "error",
+                        "error": {"message": "fake provider error"}}
+            if scenario == "outside_raw":
+                return {"status": "success",
+                        "raw_output_ref": "/etc/passwd",
+                        "output_tokens": 3,
+                        "cost": {"prompt_tokens": 5,
+                                 "total_tokens": 8}}
+            return {"status": "success",
+                    "raw_output_ref": "",
+                    "output_tokens": 3,
+                    "cost": {"prompt_tokens": 5, "total_tokens": 8},
+                    "execution_id": "exec-host-1",
+                    "text": str(inp.get("artifact_text",
+                                        "live artifact"))}
+        # _read_text returns "" without a raw ref; success text rides
+        # the raw file inside the adapter raw dir for gemini/deepseek.
+        envelope = {"envelope_id": "env-host-1", "tier": 3,
+                    "unit_ref": "t3-host", "run_id": "run-host",
+                    "prompt_text": str(inp.get("prompt_text",
+                                               "pinned prompt")),
+                    "context_scope": {"objective": "host objective"}}
+        if scenario == "success":
+            raw_dir = pipe_live._raw_dir()
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            raw_file = raw_dir / "lane-s-host-raw.txt"
+            raw_file.write_text(
+                str(inp.get("artifact_text", "live artifact")),
+                encoding="utf-8")
+
+            def fake_generate(prompt, max_tokens, _f=str(raw_file)):
+                return {"status": "success", "raw_output_ref": _f,
+                        "output_tokens": 3,
+                        "cost": {"prompt_tokens": 5,
+                                 "total_tokens": 8},
+                        "execution_id": "exec-host-1"}
+        cls = {"gemini": pipe_live.GeminiDirectAdapter,
+               "deepseek": pipe_live.DeepSeekDirectAdapter}.get(provider)
+        if cls is None:
+            raise ValueError(f"unknown live provider {provider!r}")
+        kwargs = {"_generate": fake_generate, "usage_log": usage_log}
+        if provider == "deepseek":
+            kwargs.update({"now_fn": lambda: 1000.0,
+                           "sleep_fn": lambda s: None})
+        adapter = cls(**kwargs)
+        result = adapter.execute(envelope)
+        usage_lines = usage_log.read_text(
+            encoding="utf-8").splitlines() if usage_log.exists() else []
+        last = json.loads(usage_lines[-1]) if usage_lines else {}
+        out = {"provider": provider,
+               "artifact_text": result["artifact_text"],
+               "model": result["response"]["model"],
+               "usage": result["response"]["usage"],
+               "usage_log_lines": len(usage_lines),
+               "usage_status": last.get("status"),
+               "calls": adapter.calls}
         return out, out
     raise ValueError(f"unknown op {op!r}")
 

@@ -38,6 +38,7 @@ from pathlib import Path
 COMPUTE_DIR = Path(__file__).resolve().parent
 BUDGET_JSON = Path.home() / "workspace/nvidia-usage/budget.json"
 CALLS_JSONL = Path.home() / "workspace/nvidia-usage/calls.jsonl"
+QUALITY_JSON = Path.home() / "workspace/nvidia-usage/capability.json"
 
 # Category -> cumulative spend ceiling as a fraction of the estimate.
 CEILINGS = {
@@ -223,7 +224,7 @@ VALUE_BAR = 0.30
 
 
 def _load_quality() -> dict:
-    cap = Path.home() / "workspace/nvidia-usage/capability.json"
+    cap = QUALITY_JSON
     if not cap.exists():
         return {}
     try:
