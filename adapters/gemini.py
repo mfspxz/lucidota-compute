@@ -76,7 +76,10 @@ def _provenance_for() -> Provenance:
         source="empirical_probe", confidence=confidence,
         evidence_ref="+".join(str(p) for p in EVIDENCE_FILES),
         verified_by="adapters.gemini:_provenance_for",
-        verified_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        # Evidence age, not now: stamping now would re-date stale probes.
+        verified_at=time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime(min(p.stat().st_mtime for p in EVIDENCE_FILES))))
 
 
 def _measured_caps() -> dict[str, Capability]:

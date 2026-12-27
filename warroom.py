@@ -64,7 +64,11 @@ def _render_value(value) -> str | None:
         text = value.strip()
         return text if text else None
     if isinstance(value, dict):
-        lines = [f"{k}: {v}" for k, v in value.items()]
+        lines = []
+        for k, v in value.items():
+            rendered = _render_value(v)
+            if rendered is not None:
+                lines.append(f"{k}: {rendered}")
         text = "\n".join(lines).strip()
         return text if text else None
     if isinstance(value, (list, tuple)):
@@ -90,10 +94,14 @@ def _render_evidence(evidence) -> str | None:
         if isinstance(item, (list, tuple)):
             if len(item) == 3:
                 eid, label, text = item
-                blocks.append(f"[{eid}] {label}\n{str(text).strip()}")
+                body = "" if text is None else str(text).strip()
+                if body:
+                    blocks.append(f"[{eid}] {label}\n{body}")
             elif len(item) == 2:
                 eid, text = item
-                blocks.append(f"[{eid}]\n{str(text).strip()}")
+                body = "" if text is None else str(text).strip()
+                if body:
+                    blocks.append(f"[{eid}]\n{body}")
             else:
                 blocks.append(str(item).strip())
         else:

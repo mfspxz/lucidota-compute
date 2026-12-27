@@ -18,10 +18,10 @@
    "scarce_selection_rate": 0.41,
    "trivia_burn_rate": 0.3919,
    "trivia_tasks": 74,
-   "mean_effective_quality": 0.633,
+   "mean_effective_quality": 0.6291,
    "mean_cost_rank": 0.41,
-   "decision_latency_ms_p50": 0.019,
-   "decision_latency_ms_p99": 1.378,
+   "decision_latency_ms_p50": 0.017,
+   "decision_latency_ms_p99": 0.921,
    "deterministic": true
   },
   "cheapest_first": {
@@ -31,10 +31,10 @@
    "scarce_selection_rate": 0.0,
    "trivia_burn_rate": 0.0,
    "trivia_tasks": 74,
-   "mean_effective_quality": 0.5257,
+   "mean_effective_quality": 0.5,
    "mean_cost_rank": 0.0,
    "decision_latency_ms_p50": 0.005,
-   "decision_latency_ms_p99": 2.651,
+   "decision_latency_ms_p99": 0.046,
    "deterministic": true
   },
   "always_nvidia": {
@@ -44,10 +44,10 @@
    "scarce_selection_rate": 0.795,
    "trivia_burn_rate": 0.7703,
    "trivia_tasks": 74,
-   "mean_effective_quality": 0.7697,
+   "mean_effective_quality": 0.744,
    "mean_cost_rank": 0.795,
    "decision_latency_ms_p50": 0.002,
-   "decision_latency_ms_p99": 0.042,
+   "decision_latency_ms_p99": 0.012,
    "deterministic": true
   },
   "governor": {
@@ -57,10 +57,10 @@
    "scarce_selection_rate": 0.51,
    "trivia_burn_rate": 0.0,
    "trivia_tasks": 74,
-   "mean_effective_quality": 0.6885,
+   "mean_effective_quality": 0.6627,
    "mean_cost_rank": 0.51,
-   "decision_latency_ms_p50": 12.544,
-   "decision_latency_ms_p99": 113.066,
+   "decision_latency_ms_p50": 0.898,
+   "decision_latency_ms_p99": 58.962,
    "deterministic": true
   }
  },
@@ -81,5 +81,5 @@
    "cost": "GOVERNOR_BEATS"
   }
  },
- "generated_at": "2026-10-09T09:11:56Z"
+ "generated_at": "2026-11-24T23:24:11Z"
 }

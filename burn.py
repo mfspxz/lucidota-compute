@@ -548,7 +548,12 @@ def _flush_marks_locked() -> None:
             log(f"MARK-FENCED {len(_mark_batch) - applied} of "
                 f"{len(_mark_batch)} marks refused")
     except Exception as e:
-        log(f"MARK-FLUSH-WARN {e}")
+        # Residual 32: retain the batch on flush failure — clearing
+        # here silently lost every queued mark on a transient error.
+        # mark_many is one locked atomic save, so a raise means the
+        # batch did not land; the next flush retries it whole.
+        log(f"MARK-FLUSH-WARN {e} (batch of {len(_mark_batch)} retained)")
+        return
     _mark_batch.clear()
 
 

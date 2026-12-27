@@ -148,6 +148,13 @@ def _changed_files(branch: str) -> list[str]:
 
 
 def gate_ownership(branch: str) -> bool:
+    if branch not in OWNERSHIP:
+        # check_pinned runs every gate even after G1 refuses an
+        # unregistered branch; refuse here too instead of KeyError.
+        refuse("G3 ownership",
+               f"task '{branch}' is not registered in merge.py OWNERSHIP",
+               "register the task and its file set in OWNERSHIP first")
+        return False
     allowed = set(OWNERSHIP[branch]) | set(APPEND_SHARED)
     changed = _changed_files(branch)
     bad = [f for f in changed if f not in allowed]

@@ -1,6 +1,6 @@
 {
  "claim_id": "governor-deterministic-routing",
- "built_at": "2026-10-08T20:13:08Z",
+ "built_at": "2026-11-24T23:25:34Z",
  "verifier": "independent_verifier v1 + gemini-flash-lite-latest (11 reviews)",
  "verdict_assessment": "NOT_ESTABLISHED",
  "summary": {
@@ -13,7 +13,7 @@
    "gate": "contract",
    "verifier_verdict": "PASS",
    "verifier_note": "statement+scope+version present, 4 falsification conditions, ordering implemented",
-   "gemini_first_word": "DISAGREE",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "AGREE-WITH-RESIDUE",
    "adjudication": "Gemini's clock-skew/bypass-crypto demands overshoot the claim's scope (time is an INJECTED parameter; time-independence tested; proposer bypass structurally blocked and tested in Test J). Residue accepted: the 4 falsification conditions should be continuously monitored, not just listed \u2014 recorded as next gap."
@@ -21,8 +21,8 @@
   {
    "gate": "tests",
    "verifier_verdict": "FAIL",
-   "verifier_note": "strategies_tests.py: RED (exit 1)",
-   "gemini_first_word": "AGREE",
+   "verifier_note": "governor_tests.py: RED (exit 1); court_identity_tests.py: RED (exit 1)",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "AGREE",
    "adjudicated": "AGREE",
    "adjudication": "Full consensus: strategies_tests.py NameError (hashlib) fails the gate. Filed IV-2026-10-08-TESTS-1 (seq 55, HIGH/OPEN)."
@@ -30,8 +30,8 @@
   {
    "gate": "adversarial",
    "verifier_verdict": "FAIL",
-   "verifier_note": "OPEN blocking findings: ['RT-THREAT-TM-6']",
-   "gemini_first_word": "DISAGREE",
+   "verifier_note": "OPEN blocking findings: ['IV-2026-10-08-UNCOMMITTED-ENV', 'RT-THREAT-TM-6', 'RT-THREAT-TM-6']",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE*",
    "adjudicated": "AGREE",
    "adjudication": "Gemini labeled DISAGREE but its reasoning supports FAIL: an OPEN blocking finding violates the gate by definition. Its challenge is valid \u2014 my TM-6 false-positive adjudication (seq 58) is a proposal, not proof. Gate stays FAIL until seq 46 is resolved by serialized re-run."
@@ -40,7 +40,7 @@
    "gate": "boundaries",
    "verifier_verdict": "PASS",
    "verifier_note": "8/8 threat models defeated (18 checks)",
-   "gemini_first_word": "DISAGREE",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "AGREE-WITH-RESIDUE",
    "adjudication": "Kernel/hypervisor isolation demands are out of scope for a local-process allocator; TM-1..TM-8 cover the documented boundary surface (18 checks green). Residue (valuation-to-binding TOCTOU) was already found and fixed as RT-A2."
@@ -49,7 +49,7 @@
    "gate": "independent",
    "verifier_verdict": "PASS",
    "verifier_note": "independent NVIDIA measurement present (external measurement parties)",
-   "gemini_first_word": "DISAGREE",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "PARTIAL-AGREE",
    "adjudication": "Substantive point: my evidence (NVIDIA quality 7/7, gemini probes) measures model capabilities \u2014 key routing INPUTS \u2014 not the governor's enforcement itself. No fully independent reimplementation of the allocator exists. Gate kept at PASS as the thinnest pass; true independent reimplementation recorded as a next gap."
@@ -57,17 +57,17 @@
   {
    "gate": "dogfood",
    "verifier_verdict": "PASS",
-   "verifier_note": "225 governed executions with receipts",
-   "gemini_first_word": "DISAGREE",
+   "verifier_note": "5164 governed executions with receipts",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "AGREE-WITH-RESIDUE",
    "adjudication": "225 governed executions with receipts through govern() (incl. 114 live NVIDIA via the burn engine) plus Test J's active bypass-attempt prove enforcement, not just traffic. Residue: add a live dogfood bypass-attempt case to the burn loop."
   },
   {
    "gate": "benchmark",
-   "verifier_verdict": "FAIL",
-   "verifier_note": "benchmark predates current router.py/governor.py \u2014 stale measurement",
-   "gemini_first_word": "AGREE",
+   "verifier_verdict": "PASS",
+   "verifier_note": "benchmark current w.r.t. measured code",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "AGREE",
    "adjudicated": "AGREE",
    "adjudication": "Full consensus: bench_results.json predates the measured code \u2014 stale. Filed IV-2026-10-08-BENCH-1 (seq 56, MEDIUM/OPEN). Gemini's prescription adopted: bind future benchmark artifacts to code identity (git hash)."
@@ -75,17 +75,17 @@
   {
    "gate": "security",
    "verifier_verdict": "FAIL",
-   "verifier_note": "OPEN CRITICAL findings: ['RT-THREAT-TM-6']",
-   "gemini_first_word": "AGREE",
+   "verifier_note": "OPEN CRITICAL findings: ['RT-THREAT-TM-6', 'RT-THREAT-TM-6']",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "AGREE",
    "adjudicated": "AGREE",
    "adjudication": "Full consensus: OPEN CRITICAL (RT-THREAT-TM-6, seq 46) fails the gate. Resolution path: serialized re-run of threat_tests.py, then close or escalate."
   },
   {
    "gate": "recovery",
-   "verifier_verdict": "PASS",
-   "verifier_note": "72 recovery checks incl. real-SIGKILL",
-   "gemini_first_word": "DISAGREE",
+   "verifier_verdict": "FAIL",
+   "verifier_note": "recovery suite RED: attributed (('', 'who'))\n[PASS] re-anchor no-op when valid\n[PASS] check_all returns expected keys\n[PASS] chains section well-formed\n[PASS] healthy is a bool \u2014 healthy=False\n\n70/72 recovery tests pass\n",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "AGREE-WITH-RESIDUE",
    "adjudication": "Distributed-state (etcd/Redis) demands are out of scope; the system is local-file state and 72/72 REAL-SIGKILL checks passed. Residue: none material."
@@ -94,7 +94,7 @@
    "gate": "reproducible",
    "verifier_verdict": "PASS",
    "verifier_note": "replay-identical confirmed",
-   "gemini_first_word": "DISAGREE",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "AGREE-WITH-RESIDUE",
    "adjudication": "Single immediate replay is the correct test of the stated claim (injected time, same policy). Residue accepted: extend replay across process restarts to cover state-pollution \u2014 recorded as next gap."
@@ -103,7 +103,7 @@
    "gate": "evidence_complete",
    "verifier_verdict": "PASS",
    "verifier_note": "all gates cite resolvable evidence",
-   "gemini_first_word": "DISAGREE",
+   "gemini_first_word": "{\"execution_id\":",
    "gemini_position": "DISAGREE",
    "adjudicated": "AGREE-WITH-RESIDUE",
    "adjudication": "The gate's definition is pointer-completeness, which holds (11/11 gates cite resolvable evidence). The deeper objection targets gate strength, already adjudicated per-gate above."

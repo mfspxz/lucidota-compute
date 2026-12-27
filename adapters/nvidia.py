@@ -50,14 +50,20 @@ def _provenance_for(model_id: str, m: dict) -> Provenance:
         source="empirical_probe", confidence=confidence,
         evidence_ref="+".join(str(p) for p in EVIDENCE_FILES),
         verified_by="adapters.nvidia:_provenance_for",
-        verified_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        # Evidence age, not now: stamping now would re-date stale probes.
+        verified_at=time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime(min(p.stat().st_mtime for p in EVIDENCE_FILES))))
 
 
 def _measured_caps() -> dict[str, Capability]:
     """Measured capabilities come from the empirical probe, never the brochure."""
     caps: dict[str, Capability] = {}
     if CAPABILITY_JSON.exists():
-        data = json.loads(CAPABILITY_JSON.read_text())
+        try:
+            data = json.loads(CAPABILITY_JSON.read_text())
+        except Exception:
+            return caps  # torn/corrupt capability file: fail closed
         for model_id, m in data.get("models", {}).items():
             obs = m.get("observed_hosted_max")
             if obs:

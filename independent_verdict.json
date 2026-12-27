@@ -1,7 +1,7 @@
 {
  "claim_id": "governor-deterministic-routing",
  "verifier": "independent_verifier v1",
- "ran_at": "2026-10-08T20:13:08Z",
+ "ran_at": "2026-11-24T23:25:34Z",
  "gates": [
   {
    "gate": "contract",
@@ -23,14 +23,14 @@
    "requirement": "Required test suites exist, cover the claim's scope, and pass with zero failures and zero masked skips. A red suite is a failed gate, whatever a prior verdict said.",
    "status": "FAIL",
    "evidence": [
-    "governor_tests.py: exit=0 pass=19 fail=0",
-    "registry_tests.py: exit=0 pass=22 fail=0",
-    "dispatch_tests.py: exit=0 pass=24 fail=0",
-    "integrity_tests.py: exit=0 pass=16 fail=0",
-    "strategies_tests.py: exit=1 pass=2 fail=4",
+    "governor_tests.py: exit=1 pass=12 fail=7",
+    "registry_tests.py: exit=0 pass=28 fail=0",
+    "dispatch_tests.py: exit=0 pass=27 fail=0",
+    "integrity_tests.py: exit=0 pass=42 fail=0",
+    "strategies_tests.py: exit=0 pass=26 fail=0",
     "errors_tests.py: exit=0 pass=18 fail=0",
     "mediums_tests.py: exit=0 pass=11 fail=0",
-    "court_identity_tests.py: exit=0 pass=22 fail=0"
+    "court_identity_tests.py: exit=1 pass=28 fail=7"
    ],
    "evidence_sources": [
     "governor_tests.py",
@@ -42,20 +42,20 @@
     "mediums_tests.py",
     "court_identity_tests.py"
    ],
-   "note": "strategies_tests.py: RED (exit 1)"
+   "note": "governor_tests.py: RED (exit 1); court_identity_tests.py: RED (exit 1)"
   },
   {
    "gate": "adversarial",
    "requirement": "Hostile attempts against the claim were executed with real attack power; every filed finding is resolved (fixed) or explicitly accepted with reason. Open blocking findings fail the gate.",
    "status": "FAIL",
    "evidence": [
-    "falsification.jsonl: 39 findings for claim"
+    "falsification.jsonl: 48 findings for claim"
    ],
    "evidence_sources": [
     "falsification.jsonl (claim-filtered)",
     "red-team campaign records"
    ],
-   "note": "OPEN blocking findings: ['RT-THREAT-TM-6']"
+   "note": "OPEN blocking findings: ['IV-2026-10-08-UNCOMMITTED-ENV', 'RT-THREAT-TM-6', 'RT-THREAT-TM-6']"
   },
   {
    "gate": "boundaries",
@@ -89,8 +89,8 @@
    "requirement": "The governed path executed real (non-synthetic) workloads through govern(), with receipts.",
    "status": "PASS",
    "evidence": [
-    "executions.jsonl: 225 execution records",
-    "burn-outputs/: 1 artifacts",
+    "executions.jsonl: 5164 execution records",
+    "burn-outputs/: 3 artifacts",
     "routing-observations.jsonl present"
    ],
    "evidence_sources": [
@@ -98,12 +98,12 @@
     "burn outputs",
     "routing-observations.jsonl"
    ],
-   "note": "225 governed executions with receipts"
+   "note": "5164 governed executions with receipts"
   },
   {
    "gate": "benchmark",
    "requirement": "Quality/performance measured against baselines or alternatives with a documented comparison class; results current w.r.t. the code under test.",
-   "status": "FAIL",
+   "status": "PASS",
    "evidence": [
     "bench_results.json present"
    ],
@@ -112,7 +112,7 @@
     "bench_router.py",
     "nvidia-usage/capability.json"
    ],
-   "note": "benchmark predates current router.py/governor.py \u2014 stale measurement"
+   "note": "benchmark current w.r.t. measured code"
   },
   {
    "gate": "security",
@@ -120,32 +120,32 @@
    "status": "FAIL",
    "evidence": [
     "threat_tests.py",
-    "falsification CRITICAL/OPEN: 1"
+    "falsification CRITICAL/OPEN: 2"
    ],
    "evidence_sources": [
     "threat_tests.py",
     "falsification.jsonl CRITICAL/OPEN"
    ],
-   "note": "OPEN CRITICAL findings: ['RT-THREAT-TM-6']"
+   "note": "OPEN CRITICAL findings: ['RT-THREAT-TM-6', 'RT-THREAT-TM-6']"
   },
   {
    "gate": "recovery",
    "requirement": "Crash/restart behavior proven, including REAL signal-kill (not simulated), with state recovery verified afterward.",
-   "status": "PASS",
+   "status": "FAIL",
    "evidence": [
     "recovery_tests.py"
    ],
    "evidence_sources": [
     "recovery_tests.py"
    ],
-   "note": "72 recovery checks incl. real-SIGKILL"
+   "note": "recovery suite RED: attributed (('', 'who'))\n[PASS] re-anchor no-op when valid\n[PASS] check_all returns expected keys\n[PASS] chains section well-formed\n[PASS] healthy is a bool \u2014 healthy=False\n\n70/72 recovery tests pass\n"
   },
   {
    "gate": "reproducible",
    "requirement": "Same inputs + policy + time produce the same decision (replay-identical); decision receipts bind inputs so replay can be checked by a third party.",
    "status": "PASS",
    "evidence": [
-    "replay decision_hash: 31dfeac9f851 vs 31dfeac9f851"
+    "replay decision_hash: b338da8ee49f vs b338da8ee49f"
    ],
    "evidence_sources": [
     "governor replay tests",

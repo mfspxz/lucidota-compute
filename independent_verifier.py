@@ -27,6 +27,7 @@ driver/court to consume. The court's own verdict is untouched.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -42,11 +43,15 @@ def _run_suite(path: str, timeout: int = 300) -> dict:
                        capture_output=True, text=True, timeout=timeout,
                        cwd=str(CDIR))
     out = (p.stdout or "") + (p.stderr or "")
-    passes = out.count("[PASS]")
-    fails = out.count("[FAIL]")
+    # Anchor to line-start: a suite quoting "[PASS]"/"[FAIL]" in prose or
+    # echoing another suite's output must not move the counts (round2
+    # id 135). Green additionally requires >=1 real pass and zero fails:
+    # exit 0 with printed failures, or an empty suite, is not green.
+    passes = len(re.findall(r"^\[PASS\]", out, re.M))
+    fails = len(re.findall(r"^\[FAIL\]", out, re.M))
     return {"suite": path, "exit": p.returncode, "passes": passes,
             "fails": fails, "tail": out[-600:],
-            "green": p.returncode == 0}
+            "green": p.returncode == 0 and fails == 0 and passes > 0}
 
 
 def _falsifications() -> list[dict]:

@@ -173,3 +173,4 @@
 {"attempts":5,"failure_class":"RETRYABLE","max_attempts":5,"reason":"x","task_id":"t","terminal":"dead_letter","tier":3,"ts":"2026-10-10T21:42:53Z","worker_taxonomy":"RETRYABLE_FAILURE"}
 {"attempts":5,"failure_class":"RETRYABLE","max_attempts":5,"reason":"x","task_id":"t","terminal":"dead_letter","tier":3,"ts":"2026-10-10T22:03:57Z","worker_taxonomy":"RETRYABLE_FAILURE"}
 {"attempts":5,"failure_class":"RETRYABLE","max_attempts":5,"reason":"x","task_id":"t","terminal":"dead_letter","tier":3,"ts":"2026-10-11T01:43:00Z","worker_taxonomy":"RETRYABLE_FAILURE"}
+{"attempts":5,"failure_class":"RETRYABLE","max_attempts":5,"reason":"x","task_id":"t","terminal":"dead_letter","tier":3,"ts":"2026-11-29T11:00:56Z","worker_taxonomy":"RETRYABLE_FAILURE"}
