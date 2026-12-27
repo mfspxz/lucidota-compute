@@ -4,7 +4,9 @@
 compute/pipeline rows 236-238/241-250 (night lane P), and rows
 222 (budget) + 235 (burn) + 239/240/251/252 (partition/worker/
 wave_reconcile/live_adapters) (night lane S), and rows
-184-188/195-197/202-204/232 (night lane T, lane_t_ops).
+184-188/195-197/202-204/232 (night lane T, lane_t_ops), and rows
+80/81/164/214 + 227 recovery admission gate (night lane U,
+lane_u_ops).
 
 One dispatch, two transports: `compute_host.py call --op OP
 --input JSON` (argv) and `compute_host.py serve` (stdin JSONL)
@@ -65,6 +67,7 @@ from adapters import nvidia as nvidia_adapter
 from adapters import subprocess_adapter
 import burn as burn_mod
 import lane_t_ops
+import lane_u_ops
 from pipeline import allocate as pipe_allocate
 from pipeline import artifact_cache as pipe_cache
 from pipeline import checks as pipe_checks
@@ -1087,6 +1090,10 @@ def run_op(op: str, inp: dict, state_dir: Path):
                             "exchange", "organeyes", "warroom"):
         # Night lane T rows 184-188/195-197/202-204/232.
         return lane_t_ops.run(op, inp, state_dir)
+    if op.split(".")[0] in ("leadtime", "evidence", "fullsend",
+                            "recovery"):
+        # Night lane U rows 80/81/164/214 + 227 gate ops.
+        return lane_u_ops.run(op, inp, state_dir)
     raise ValueError(f"unknown op {op!r}")
 
 
@@ -1100,6 +1107,10 @@ def dispatch(op: str, inp: dict, state_dir: Path) -> dict:
     if not isinstance(inp, dict):
         inp = {}
     try:
+        # Row 227: startup recovery admission gate — torn state
+        # logs / corrupt budget block every non-recovery op with a
+        # receipted denial until recovery.reconcile repairs them.
+        lane_u_ops.admission_gate(state_dir, op)
         output, stable = run_op(op, inp, state_dir)
         return {"ok": True, "op": op,
                 "receipt_hash": receipt_hash(op, inp, True, stable),

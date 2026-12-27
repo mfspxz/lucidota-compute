@@ -1,0 +1,13 @@
+[package]
+name = "lane-u-consumer"
+version = "0.1.0"
+edition = "2021"
+description = "Night lane U wired consumer: absurd-leadtime leadtime_analytics (row 80) owner dispatch through one binary. No provider call, no NIM."
+
+[dependencies]
+absurd-leadtime = { path = "../../absurd-leadtime" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2

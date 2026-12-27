@@ -23,3 +23,6 @@ runs/
 pipeline-shadow-receipts.jsonl
 dispatches.jsonl.tmp-*
 operator-artifacts/track-k/sealed/
+
+# Night lane U build cache (Rust target on real disk, never /tmp)
+.lane-u-build/
