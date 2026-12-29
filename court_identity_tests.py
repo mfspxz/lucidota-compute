@@ -45,21 +45,41 @@ def check(name: str, cond: bool, detail: str = ""):
 
 
 _tmp = Path(tempfile.mkdtemp(prefix="court-ident-rt-"))
+# Isolate canon: without this the suite verdicts under the real canon
+# binary (absent release build -> every verdict UNKNOWN, 28/35 on
+# 2026-12-29) instead of testing court logic. Fixture pattern mirrors
+# lucidota-workflow-system/host/host.py; production fail-closed intact.
+import os as _os
+_snap = _tmp / "canon-fixture"
+_snap.write_text("#!/bin/sh\necho '{\"canon_heads\":{\"rt\":\"local\"},"
+                 "\"context_hash\":\"rt-local\","
+                 "\"normative_basis_evidence\":[\"rt-fixture\"]}'\n")
+_snap.chmod(0o700)
+court.CANON_BIN = str(_snap)
+court.CANON_BIN_EXPLICIT = True
+_os.environ["CANON_DIR"] = str(_tmp)
 court.CLAIMS_PATH = _tmp / "claims.jsonl"
 court.PL_LEDGER_PATH = _tmp / "pl.jsonl"
 ledger.LEDGER_PATH = _tmp / "executions.jsonl"
 ledger.ENVELOPES_PATH = _tmp / "envelopes.jsonl"
 
 
-def _write_pl(records: list[dict]):
-    """Write a chained proof-ledger file. records: [{claim_id, hash}]."""
-    lines = []
+def _write_pl(records: list[dict]) -> list[str]:
+    """Write a chained proof-ledger file, minting canonical receipt
+    hashes (court.PL_CANONICAL_SPEC). records: [{claim_id}]; returns
+    the minted hashes in order. Invented hash strings no longer
+    resolve (lane B forgery fix 2026-12-29) — fixtures must mint."""
+    lines, hashes = [], []
     prev = "GENESIS"
     for r in records:
-        lines.append(json.dumps({"claim_id": r["claim_id"], "hash": r["hash"],
-                                 "prev_hash": prev, "kind": "verification"}))
-        prev = r["hash"]
+        rec = {"claim_id": r["claim_id"], "prev_hash": prev,
+               "kind": "verification"}
+        rec["hash"] = court.pl_record_hash(rec)
+        lines.append(json.dumps(rec))
+        hashes.append(rec["hash"])
+        prev = rec["hash"]
     court.PL_LEDGER_PATH.write_text("\n".join(lines) + "\n")
+    return hashes
 
 
 def _file_claim(claim_id: str, classification: int,
@@ -80,7 +100,7 @@ def _bound(pl_claim: str, pl_hash: str, status: bool = True) -> dict:
 # ---------------------------------------------------------------- NC1 ----
 # Fabricated all-True evidence @cls8 must NOT yield ESTABLISHED.
 _file_claim("nc1-claim", 8)
-_write_pl([{"claim_id": "pl-a", "hash": "h1"}])
+_write_pl([{"claim_id": "pl-a"}])
 fab = {g: True for g in court.REQUIRED_GATES[8]}
 r = court.request_completion_review("nc1-claim", fab)
 check("NC1 fabricated all-True @cls8 -> verdict UNKNOWN (not ESTABLISHED)",
@@ -110,8 +130,8 @@ except TypeError:
 check("NC2 caller policy kwarg rejected (TypeError)", not smuggled)
 # The verdict's classification comes from the filed claim, not the caller.
 _file_claim("nc2-claim", 2)
-_write_pl([{"claim_id": "pl-b", "hash": "h2"}])
-b = _bound("pl-b", "h2")
+_h2 = _write_pl([{"claim_id": "pl-b"}])[0]
+b = _bound("pl-b", _h2)
 r2 = court.derive_status({g: b for g in court.REQUIRED_GATES[2]}, "nc2-claim")
 check("NC2 classification comes from the filed claim",
       r2["classification"] == 2 and r2["verdict"] == "ESTABLISHED"
@@ -121,8 +141,8 @@ check("NC2 classification comes from the filed claim",
 # ---------------------------------------------------------------- NC3 ----
 # Honest partial evidence -> UNKNOWN with unknowns listed.
 _file_claim("nc3-claim", 2)
-_write_pl([{"claim_id": "pl-c", "hash": "h3"}])
-c3 = _bound("pl-c", "h3")
+_h3 = _write_pl([{"claim_id": "pl-c"}])[0]
+c3 = _bound("pl-c", _h3)
 r3 = court.request_completion_review("nc3-claim",
                                      {"contract": c3, "tests": c3})
 check("NC3 honest partial -> UNKNOWN",
@@ -147,15 +167,15 @@ check("NC4 empty falsification_conditions -> AssertionError guard holds",
 # ------------------------------------------------- positive controls ----
 # Fully bound evidence -> ESTABLISHED; bound contract=False -> DISPROVEN.
 _file_claim("pos-claim", 2)
-_write_pl([{"claim_id": "pl-d", "hash": "h4"}])
-d = _bound("pl-d", "h4")
+_h4 = _write_pl([{"claim_id": "pl-d"}])[0]
+d = _bound("pl-d", _h4)
 rp = court.request_completion_review(
     "pos-claim", {g: d for g in court.REQUIRED_GATES[2]})
 check("positive: fully receipt-bound evidence -> ESTABLISHED",
       rp["verdict"] == "ESTABLISHED" and rp["state"] == "GATE_COMPLETE",
       f"verdict={rp['verdict']}")
 bad = dict({g: d for g in court.REQUIRED_GATES[2]})
-bad["contract"] = _bound("pl-d", "h4", status=False)
+bad["contract"] = _bound("pl-d", _h4, status=False)
 rd = court.derive_status(bad, "pos-claim")
 check("positive: bound contract failure -> DISPROVEN",
       rd["verdict"] == "DISPROVEN" and rd["blocking"] == ["contract"],
@@ -165,13 +185,19 @@ ru = court.derive_status({}, "no-such-claim")
 check("positive: unfiled claim -> UNKNOWN",
       ru["verdict"] == "UNKNOWN" and "unfiled" in ru["note"],
       f"note={ru['note'][:60]}")
+_ru_state = court.request_completion_review("no-such-claim", {})
+check("positive: unfiled claim never GATE_COMPLETE (UNKNOWN trap)",
+      _ru_state["state"] == "RUNNING_ADVERSARIAL_GATE"
+      and _ru_state["complete"] is False,
+      f"state={_ru_state['state']} verdict={_ru_state['verdict']}")
 # Broken PL chain -> fail closed, nothing resolves.
-court.PL_LEDGER_PATH.write_text(
-    json.dumps({"claim_id": "pl-e", "hash": "h5", "prev_hash": "GENESIS",
-                "kind": "verification"}) + "\n"
-    + json.dumps({"claim_id": "pl-e", "hash": "h6", "prev_hash": "WRONG",
-                  "kind": "verification"}) + "\n")
-rb = court.derive_status({g: _bound("pl-e", "h5")
+_e1 = {"claim_id": "pl-e", "prev_hash": "GENESIS", "kind": "verification"}
+_e1["hash"] = court.pl_record_hash(_e1)
+_e2 = {"claim_id": "pl-e", "prev_hash": "WRONG", "kind": "verification"}
+_e2["hash"] = court.pl_record_hash(_e2)
+court.PL_LEDGER_PATH.write_text(json.dumps(_e1) + "\n"
+                                + json.dumps(_e2) + "\n")
+rb = court.derive_status({g: _bound("pl-e", _e1["hash"])
                           for g in court.REQUIRED_GATES[2]}, "pos-claim")
 check("positive: broken PL chain -> fail closed UNKNOWN",
       rb["verdict"] == "UNKNOWN" and rb["unbound"] == list(
